@@ -649,41 +649,50 @@ export async function fetchYahooIntradayBars(
   to?: string
 ): Promise<IntradayBar[]> {
   const secPerPoint = SECONDS_PER_POINT[interval];
-  const end = to ? Math.floor(new Date(to + "T23:59:59Z").getTime() / 1000) : Math.floor(Date.now() / 1000);
+  const end = to
+    ? Math.floor(new Date(to + "T00:00:00Z").getTime() / 1000) + 86400
+    : Math.floor(Date.now() / 1000);
   const start = from
     ? Math.floor(new Date(from + "T00:00:00Z").getTime() / 1000)
     : end - 7 * 24 * 3600; // default: last 7 days
-  const out: IntradayBar[] = [];
+  const out = new Map<string, IntradayBar>();
   let cur = start;
   const CHUNK = 1500;
   while (cur < end) {
-    const chunkEnd = Math.min(cur + CHUNK * secPerPoint, end);
-    const url = `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&period1=${cur}&period2=${chunkEnd}&includePrePost=false`;
+    const lo = cur;
+    const hi = Math.min(lo + CHUNK * secPerPoint, end);
+    const url = `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&period1=${lo}&period2=${hi}&includePrePost=false`;
     const resp = await httpJson<any>(url);
     if (resp.chart?.error) throw new Error(`yahoo chart: ${resp.chart.error.description}`);
-    const res = resp.chart?.result?.[0];
-    if (!res) break;
-    const q = res.indicators?.quote?.[0] ?? {};
-    for (let i = 0; i < (res.timestamp?.length ?? 0); i++) {
-      if (q.close?.[i] == null) continue;
-      out.push({
-        ts: new Date(res.timestamp[i] * 1000).toISOString().slice(0, 19) + "Z",
+    if (!resp.chart || !Array.isArray(resp.chart.result) || !resp.chart.result[0]) {
+      throw new Error("yahoo chart: missing result");
+    }
+    const res = resp.chart.result[0];
+    const timestamps = res.timestamp ?? [];
+    if (!Array.isArray(timestamps)) throw new Error("yahoo chart: invalid timestamps");
+    const q = res.indicators?.quote?.[0];
+    if (timestamps.length > 0 && (!q || typeof q !== "object")) {
+      throw new Error("yahoo chart: missing quote");
+    }
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      if (!Number.isSafeInteger(ts) || ts < lo || ts >= hi) continue;
+      const close = q.close?.[i];
+      if (typeof close !== "number" || !Number.isFinite(close)) continue;
+      const key = new Date(ts * 1000).toISOString().slice(0, 19) + "Z";
+      out.set(key, {
+        ts: key,
         open: q.open?.[i] ?? null,
         high: q.high?.[i] ?? null,
         low: q.low?.[i] ?? null,
-        close: q.close[i] ?? null,
+        close,
         volume: q.volume?.[i] ?? null,
         source: "yahoo",
       });
     }
-    const lastTs = res.timestamp?.[res.timestamp.length - 1];
-    if (!lastTs || lastTs <= cur) break;
-    cur = lastTs + secPerPoint;
+    cur = hi;
   }
-  // dedupe by ts (keep last)
-  const byTs = new Map<string, IntradayBar>();
-  for (const b of out) byTs.set(b.ts, b);
-  return [...byTs.values()];
+  return [...out.values()].sort((a, b) => a.ts.localeCompare(b.ts));
 }
 
 // ── sector data (ETF topHoldings) ──────────────────────────────

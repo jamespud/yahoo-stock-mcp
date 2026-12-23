@@ -62,7 +62,7 @@
     "test:indicators": "tsx scripts/test-indicators.ts",
     "test:mcp": "tsx scripts/test-mcp.ts",
     "test:plugin": "node scripts/test-plugin.mjs",
-    "test:providers": "tsx scripts/test-providers.ts",
+    "test:providers": "tsx scripts/test-providers.ts && tsx scripts/test-yahoo-correctness.ts",
     "test:skills": "npm run check:skill-references && tsx scripts/test-skills.ts",
     "test:sqlite-bootstrap": "tsx scripts/test-sqlite-bootstrap.ts",
     "test:sqlite-db": "tsx scripts/test-sqlite-db.ts",

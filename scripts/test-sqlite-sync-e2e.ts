@@ -43,6 +43,74 @@ function json(pool: ReturnType<MockAgent["get"]>, path: string | ((p: string) =>
     .persist();
 }
 
+function httpJsonReply(body: unknown, status = 200) {
+  return {
+    statusCode: status,
+    data: status === 200 ? JSON.stringify(body) : "fixture failure",
+    responseOptions: { headers: { "content-type": "application/json" } },
+  };
+}
+
+const intradayCapture = {
+  pages: [] as Array<[number, number]>,
+  expected: new Map<string, number>(),
+};
+
+function registerMainChart(pool: ReturnType<MockAgent["get"]>) {
+  pool
+    .intercept({
+      path: (path: string) => path.startsWith("/v8/finance/chart/"),
+      method: "GET",
+    })
+    .reply((opts: any) => {
+      const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
+      if (url.searchParams.get("interval") !== "1m") return httpJsonReply(FIXTURE.chart);
+
+      const lo = Number(url.searchParams.get("period1"));
+      const hi = Number(url.searchParams.get("period2"));
+      intradayCapture.pages.push([lo, hi]);
+      const now = new Date();
+      const windowEnd = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) / 1000;
+      const tail = windowEnd - 3600;
+      const pagePrice = 1000 + (Math.floor(lo / 60) % 100000);
+      const tailPrice = 5000 + (Math.floor(lo / 60) % 100000);
+      const points: Array<[number, number | null]> = [
+        [hi, pagePrice + 100],
+        [lo + 60, pagePrice - 1],
+        [lo - 1, 9000],
+        [lo + 60, null],
+        [lo + 60, pagePrice],
+        [tail, tailPrice],
+      ];
+      for (const [ts, close] of points) {
+        if (Number.isSafeInteger(ts) && ts >= lo && ts < hi && close != null && Number.isFinite(close)) {
+          const key = new Date(ts * 1000).toISOString().slice(0, 19) + "Z";
+          intradayCapture.expected.set(key, close);
+        }
+      }
+      const body = {
+        chart: {
+          result: [{
+            meta: { symbol: "FIX" },
+            timestamp: points.map((x) => x[0]),
+            indicators: {
+              quote: [{
+                open: points.map((x, i) => (x[1] == null ? null : x[1] - 1)),
+                high: points.map((x, i) => (x[1] == null ? null : x[1] + 1)),
+                low: points.map((x, i) => (x[1] == null ? null : x[1] - 2)),
+                close: points.map((x) => x[1]),
+                volume: points.map((_, i) => 100 + i),
+              }],
+            },
+          }],
+          error: null,
+        },
+      };
+      return httpJsonReply(body);
+    })
+    .persist();
+}
+
 const fc = agent.get("https://fc.yahoo.com");
 fc.intercept({ path: "/", method: "GET" })
   .reply(200, "", { headers: { "set-cookie": "A=1; Path=/", "content-type": "text/plain" } })
@@ -55,7 +123,7 @@ q2.intercept({ path: "/v1/test/getcrumb", method: "GET" })
 
 const q1 = agent.get("https://query1.finance.yahoo.com");
 // A path listed in `failure` is simply not intercepted, so the request fails offline.
-json(q1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
+registerMainChart(q1);
 json(q1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
 json(q1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
 json(q1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
@@ -142,6 +210,66 @@ if (process.argv.includes("--restart-child")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--intraday-failure-child")) {
+  const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH!;
+  const conn = openDatabase(dbPath);
+  applySqliteMigrations(conn);
+  conn.close();
+
+  const childAgent = new MockAgent();
+  childAgent.disableNetConnect();
+  setGlobalDispatcher(childAgent);
+  const pfc = childAgent.get("https://fc.yahoo.com");
+  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
+  const p2 = childAgent.get("https://query2.finance.yahoo.com");
+  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
+  const p1 = childAgent.get("https://query1.finance.yahoo.com");
+  let intradayCalls = 0;
+  p1.intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/"), method: "GET" })
+    .reply((opts: any) => {
+      const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
+      if (url.searchParams.get("interval") !== "1m") return httpJsonReply(FIXTURE.chart);
+      intradayCalls++;
+      if (intradayCalls === 1) {
+        const lo = Number(url.searchParams.get("period1"));
+        return httpJsonReply({ chart: { result: [{ meta: {}, timestamp: [lo + 60], indicators: { quote: [{ open: [1], high: [2], low: [0], close: [1.5], volume: [10] }] } }], error: null } });
+      }
+      return httpJsonReply({ chart: { result: null, error: { code: "boom", description: "intraday second page failed" } } });
+    })
+    .persist();
+  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
+  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
+  json(p1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
+  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
+  childAgent
+    .get("https://gql.api.investing.com")
+    .intercept({ path: "/graphql", method: "POST" })
+    .reply((opts: any) => {
+      const body = String(opts.body ?? "");
+      const payload = body.includes("investingID")
+        ? INVESTING.id
+        : body.includes("idType: ALIAS")
+          ? INVESTING.identity
+          : INVESTING.snapshot;
+      return httpJsonReply(payload);
+    })
+    .persist();
+
+  const svc = await import("../src/services/sync.service.js");
+  const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
+  const result = await svc.syncOne("FIX", { full: true, intraday: "1m" });
+  const db = await sqliteDatabase();
+  const rows = (db.prepare("SELECT COUNT(*) AS c FROM intraday_bars").get() as any).c;
+  closeStorageBackend();
+  await childAgent.close();
+  if (result.components.intraday?.status !== "failed" || rows !== 0) {
+    console.error(`intraday-failure-child: ${JSON.stringify({ intraday: result.components.intraday, rows })}`);
+    process.exit(1);
+  }
+  console.log("intraday-failure-child: failed page left no partial rows");
+  process.exit(0);
+}
+
 let failures = 0;
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   try {
@@ -180,6 +308,47 @@ await check("1. syncOne --full writes the fixture data into the target tables", 
   assert.equal(bar.close, "101.5000", "DECIMAL stored at the column scale");
   assert.equal(bar.adj_close, "101.0000");
   assert.equal(typeof bar.volume, "number");
+});
+
+await check("1b. intraday sync is repeatable and persists every requested page", async () => {
+  intradayCapture.pages = [];
+  intradayCapture.expected.clear();
+  const first = await svc.syncOne("FIX", { full: false, intraday: "1m" });
+  assert.equal(first.components.intraday.status, "ok");
+  assert.ok(first.intraday > 0);
+  assert.ok(intradayCapture.pages.length >= 7, "all 1m pages were requested");
+  assert.equal(intradayCapture.pages.at(-1)?.[1], Math.floor(new Date(
+    Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
+  ).getTime() / 1000));
+
+  const db = await sqliteDatabase();
+  const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
+  const readRows = () => db.prepare(
+    "SELECT ts, close FROM intraday_bars WHERE instrument_id = ? AND bar_interval = '1m' AND source = 'yahoo' ORDER BY ts"
+  ).all(instrument.id).map((row: any) => [String(row.ts).replace(" ", "T") + "Z", Number(row.close)]);
+  const expectedRows = [...intradayCapture.expected.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  assert.deepEqual(readRows(), expectedRows, "persisted 1m rows match all in-window page samples");
+
+  const expectedFirst = readRows();
+  intradayCapture.pages = [];
+  intradayCapture.expected.clear();
+  const second = await svc.syncOne("FIX", { full: false, intraday: "1m" });
+  assert.equal(second.intraday, first.intraday);
+  assert.deepEqual(readRows(), expectedFirst, "a repeated intraday sync keeps identical rows and prices");
+});
+
+await check("1c. an intraday page error fails the component without partial writes", async () => {
+  const failureDbPath = freshDb("intraday-failure");
+  const run = spawnSync(
+    process.execPath,
+    [resolve(root, "node_modules/.bin/tsx"), resolve(root, "scripts/test-sqlite-sync-e2e.ts"), "--intraday-failure-child"],
+    {
+      env: { ...process.env, YAHOO_STOCK_MCP_SQLITE_PATH: failureDbPath },
+      encoding: "utf8",
+    }
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /failed page left no partial rows/);
 });
 
 await check("2. repeated full sync is idempotent (row counts stable, no duplicates)", async () => {
