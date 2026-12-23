@@ -88,6 +88,28 @@ export interface SyncComponentResult {
 }
 export type SyncStatus = "success" | "partial" | "failed";
 
+export function missingEquityRevenueSeries(
+  quoteType: unknown,
+  fields: FinancialField[]
+): string[] {
+  if (quoteType !== "EQUITY") return [];
+  const periods = new Set(fields.map((field) => field.periodType));
+  if (periods.size === 0) return ["annualTotalRevenue", "quarterlyTotalRevenue"];
+
+  const missing: string[] = [];
+  const hasRevenue = (periodType: FinancialField["periodType"]) => fields.some(
+    (field) =>
+      field.statementType === "INCOME" &&
+      field.periodType === periodType &&
+      field.fieldName === "Total Revenue" &&
+      field.value != null &&
+      Number.isFinite(field.value)
+  );
+  if (periods.has("ANNUAL") && !hasRevenue("ANNUAL")) missing.push("annualTotalRevenue");
+  if (periods.has("QUARTERLY") && !hasRevenue("QUARTERLY")) missing.push("quarterlyTotalRevenue");
+  return missing;
+}
+
 export function summarizeSyncStatus(components: Record<string, SyncComponentResult>): SyncStatus {
   const attempted = Object.values(components).filter((c) => c.status !== "skipped");
   const failed = attempted.filter((c) => c.status === "failed").length;
@@ -1096,7 +1118,19 @@ export async function syncOne(
       "quarterlyTotalRevenue", "quarterlyNetIncome", "quarterlyTotalAssets",
     ]);
     await saveFinancials(instrument.id, yahooFinancials);
-    components.yahooFundamentals = { status: "ok", count: yahooFinancials.length };
+    const missingRevenue = missingEquityRevenueSeries(
+      summary?.modules.quoteType?.quoteType,
+      yahooFinancials
+    );
+    if (missingRevenue.length > 0) {
+      failed(
+        "yahooFundamentals",
+        new Error(`missing Total Revenue series: ${missingRevenue.join(", ")}`)
+      );
+      components.yahooFundamentals.count = yahooFinancials.length;
+    } else {
+      components.yahooFundamentals = { status: "ok", count: yahooFinancials.length };
+    }
   } catch (e) {
     failed("yahooFundamentals", e);
   }

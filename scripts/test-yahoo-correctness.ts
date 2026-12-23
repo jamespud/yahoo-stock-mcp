@@ -5,7 +5,7 @@ import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 delete process.env.YAHOO_STOCK_MCP_PROXY_URL;
 process.env.YAHOO_STOCK_MCP_REQUEST_DELAY_MS = "0";
 
-const { fetchYahooIntradayBars } = await import("../src/providers/yahoo.js");
+const { fetchYahooIntradayBars, parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
 
 const originalDispatcher = getGlobalDispatcher();
 
@@ -119,8 +119,116 @@ async function checkIntradayPagination() {
   console.log("  ok  intraday advances by requested bounds");
 }
 
+function yahooFundamentalsResult(series: Record<string, any[]>) {
+  return {
+    timeseries: {
+      result: [
+        {
+          meta: { symbol: ["AAPL"], type: Object.keys(series) },
+          ...series,
+        },
+      ],
+    },
+  };
+}
+
+function checkRevenueSelection() {
+  const reported = {
+    annualTotalRevenue: [
+      { asOfDate: "2026-09-30", reportedValue: { raw: 0 }, currencyCode: "USD" },
+    ],
+  };
+  const restated = {
+    EQ2CG_12M: [
+      { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 99 }, currencyCode: "EUR" },
+    ],
+    EQ2CG_3M: [
+      { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 50 }, currencyCode: "USD" },
+    ],
+  };
+  const requested = ["annualTotalRevenue", "quarterlyTotalRevenue"];
+  const expect = [
+    ["ANNUAL", 0, "USD", "reported"],
+    ["QUARTERLY", 50, "USD", "restated"],
+  ];
+  for (const results of [
+    [{ meta: {}, ...reported }, { meta: {}, ...restated }],
+    [{ meta: {}, ...restated }, { meta: {}, ...reported }],
+  ]) {
+    const parsed = parseYahooFundamentalsResponse({ timeseries: { result: results } }, requested);
+    assert.deepEqual(
+      parsed
+        .filter((x: any) => x.fieldName === "Total Revenue")
+        .map((x: any) => [x.periodType, x.value, x.currency, x.valueBasis])
+        .sort(),
+      expect,
+      "reported revenue wins regardless of response order, including a true zero"
+    );
+  }
+
+  const invalidReported = {
+    annualTotalRevenue: [
+      { asOfDate: "2026-09-30", reportedValue: { raw: Number.NaN }, currencyCode: "USD" },
+    ],
+  };
+  const fallback = parseYahooFundamentalsResponse(
+    yahooFundamentalsResult({ ...invalidReported, ...restated }),
+    ["annualTotalRevenue"]
+  ).find((x: any) => x.periodType === "ANNUAL");
+  assert.deepEqual(
+    [fallback?.value, fallback?.currency, fallback?.valueBasis],
+    [99, "EUR", "restated"],
+    "a valid restatement fills a gap left by invalid reported revenue"
+  );
+
+  const duplicateModern = [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0] }];
+  assert.equal(
+    parseYahooFundamentalsResponse(yahooFundamentalsResult({ EQ2CG_12M: duplicateModern }), ["annualTotalRevenue"]).length,
+    1,
+    "fully duplicated modern observations are deduplicated"
+  );
+  assert.throws(
+    () => parseYahooFundamentalsResponse(
+      yahooFundamentalsResult({
+        EQ2CG_12M: [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0], restatedValue: { raw: 100 } }],
+      }),
+      ["annualTotalRevenue"]
+    ),
+    /conflicting/i,
+    "same-key same-period different values are an upstream conflict"
+  );
+  assert.throws(
+    () => parseYahooFundamentalsResponse(
+      yahooFundamentalsResult({
+        EQ2CG_12M: [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0], currencyCode: "CAD" }],
+      }),
+      ["annualTotalRevenue"]
+    ),
+    /conflicting/i,
+    "same-key same-period different currencies are an upstream conflict"
+  );
+
+  const invalidModern = parseYahooFundamentalsResponse(
+    yahooFundamentalsResult({
+      EQ2CG_12M: [
+        { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 1 }, currencyCode: "USD" },
+        { asOfDate: "2026-02-30", periodType: "12M", restatedValue: { raw: 2 }, currencyCode: "USD" },
+        { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: Number.NaN }, currencyCode: "USD" },
+        { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 3 } },
+        { asOfDate: "2026-09-30", periodType: "TTM", restatedValue: { raw: 4 }, currencyCode: "USD" },
+      ],
+    }),
+    ["annualTotalRevenue"]
+  );
+  assert.deepEqual(invalidModern, [], "wrong period types, invalid dates/values, and missing currencies are rejected");
+
+  console.log("  ok  reported wins independent of response order");
+  console.log("  ok  revenue rejects malformed and conflicting restatements");
+}
+
 try {
   await checkIntradayPagination();
+  checkRevenueSelection();
   console.log("Yahoo correctness regressions passed");
 } catch (err) {
   console.error("Yahoo correctness regressions failed");

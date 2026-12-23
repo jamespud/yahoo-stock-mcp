@@ -292,6 +292,7 @@ const querySvc = await import("../src/services/query.service.js");
 await check("1. syncOne --full writes the fixture data into the target tables", async () => {
   const result = await svc.syncOne("FIX", { full: true });
   assert.equal(result.symbol, "FIX");
+  assert.equal(result.components.yahooFundamentals.status, "ok", "annual-only FIX fixture has complete revenue for its present periods");
   const db = await sqliteDatabase();
   assert.ok(count(db, "instruments") >= 1, "instrument row");
   assert.equal(count(db, "daily_bars"), 3, "three fixture bars");
@@ -667,6 +668,155 @@ await check("13. a failing Investing response yields partial without losing the 
   assert.equal(result.status, "partial", `status was ${result.status}`);
   assert.ok(result.warnings.some((w) => /investing/i.test(w)), "the failure is reported");
   assert.equal(db.prepare("SELECT COUNT(*) c FROM daily_bars").get().c, barsBefore, "Yahoo bars survive");
+});
+
+await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable", async () => {
+  const db = await sqliteDatabase();
+  const reported = (value: number, date = "2026-09-30") => ({
+    asOfDate: date,
+    reportedValue: { raw: value },
+    currencyCode: "USD",
+  });
+  const restated = (value: number, periodType: "12M" | "3M", date = "2026-09-30") => ({
+    asOfDate: date,
+    periodType,
+    restatedValue: { raw: value },
+    currencyCode: "USD",
+  });
+  const fundamentalsBody = (symbol: string, series: Record<string, unknown[]>) => ({
+    timeseries: { result: [{ meta: { symbol: [symbol], type: Object.keys(series) }, ...series }] },
+  });
+
+  const fullIncome = {
+    EQ2CG_12M: [restated(478834000000, "12M")],
+    EQ2CG_3M: [restated(114477000000, "3M")],
+    annualNetIncome: [reported(100000000)],
+    quarterlyNetIncome: [reported(250000)],
+  };
+  const quarterlyGap = {
+    annualTotalRevenue: [reported(1000000)],
+    annualNetIncome: [reported(100000)],
+    quarterlyNetIncome: [reported(250000)],
+  };
+  const allRevenueMissing = {
+    annualNetIncome: [reported(100000)],
+    quarterlyNetIncome: [reported(250000)],
+  };
+  const annualOnly = {
+    annualTotalRevenue: [reported(1000000)],
+    annualNetIncome: [reported(100000)],
+  };
+  const etfSeries = { annualNetIncome: [reported(100000)] };
+  const emptySeries = {
+    annualTotalRevenue: [],
+    quarterlyTotalRevenue: [],
+    annualNetIncome: [],
+    quarterlyNetIncome: [],
+  };
+  const seriesBySymbol = new Map<string, Record<string, unknown[]>>([
+    ["REVFULL", fullIncome],
+    ["REVANNUAL", annualOnly],
+    ["REVQTRGAP", quarterlyGap],
+    ["REVNONE", allRevenueMissing],
+    ["REVETF", etfSeries],
+    ["REVEMPTY", emptySeries],
+  ]);
+
+  const revenueAgent = new MockAgent();
+  revenueAgent.disableNetConnect();
+  setGlobalDispatcher(revenueAgent);
+  try {
+    const rfc = revenueAgent.get("https://fc.yahoo.com");
+    rfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
+    const r2 = revenueAgent.get("https://query2.finance.yahoo.com");
+    r2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
+    const r1 = revenueAgent.get("https://query1.finance.yahoo.com");
+    r1.intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/"), method: "GET" })
+      .reply(() => httpJsonReply(FIXTURE.chart)).persist();
+    r1.intercept({ path: (p: string) => p.startsWith("/v10/finance/quoteSummary/"), method: "GET" })
+      .reply((opts: any) => {
+        const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
+        const symbol = decodeURIComponent(url.pathname.split("/").pop()!);
+        const body = structuredClone(FIXTURE.quoteSummary);
+        const result = body.quoteSummary.result[0];
+        result.price.symbol = symbol;
+        result.quoteType.symbol = symbol;
+        if (symbol === "REVETF") result.quoteType.quoteType = "ETF";
+        return httpJsonReply(body);
+      }).persist();
+    r1.intercept({ path: (p: string) => p.startsWith("/ws/fundamentals-timeseries/"), method: "GET" })
+      .reply((opts: any) => {
+        const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
+        const symbol = decodeURIComponent(url.pathname.split("/").pop()!);
+        const series = seriesBySymbol.get(symbol);
+        if (!series) return httpJsonReply(FIXTURE.fundamentals);
+        return httpJsonReply(fundamentalsBody(symbol, series));
+      }).persist();
+    r1.intercept({ path: (p: string) => p.startsWith("/v7/finance/options/"), method: "GET" })
+      .reply(() => httpJsonReply({ optionChain: { result: [{ options: [] }], error: null } })).persist();
+    json(r1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
+
+    const runSync = (symbol: string) =>
+      runWithInvestingRequestHandler(investingHandler, () => svc.syncOne(symbol, { full: true }));
+
+    const full = await runSync("REVFULL");
+    assert.equal(full.components.yahooFundamentals.status, "ok");
+    const fullInstrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'REVFULL'").get();
+    const financials: any = await querySvc.getFinancials("REVFULL", "INCOME", "ANNUAL", 8);
+    const annual = financials.periods.find((p: any) => p.statementType === "INCOME" && p.periodType === "ANNUAL");
+    assert.deepEqual(
+      [Number(annual.fields["Total Revenue"]), annual.fieldSources["Total Revenue"], annual.fieldValueBases["Total Revenue"]],
+      [478834000000, "yahoo", "restated"],
+      "modern restated revenue survives sync, SQLite, and getFinancials"
+    );
+    const yahooRows = () => db.prepare(
+      "SELECT COUNT(*) c FROM financial_statements WHERE instrument_id = ? AND source = 'yahoo'"
+    ).get(fullInstrument.id).c;
+    assert.equal(yahooRows(), 4);
+    await runSync("REVFULL");
+    assert.equal(yahooRows(), 4, "repeat sync keeps one annual and one quarterly revenue plus net-income rows");
+
+    const annualResult = await runSync("REVANNUAL");
+    assert.equal(annualResult.components.yahooFundamentals.status, "ok", "an instrument with only annual rows is not forced to invent quarters");
+
+    const gap = await runSync("REVQTRGAP");
+    assert.equal(gap.status, "partial");
+    assert.equal(gap.components.yahooFundamentals.status, "failed");
+    assert.equal(gap.components.yahooFundamentals.count, 3);
+    assert.match(gap.warnings.join(" "), /quarterlyTotalRevenue/);
+    const gapInstrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'REVQTRGAP'").get();
+    const savedNetIncome: any = db.prepare(
+      "SELECT value FROM financial_statements WHERE instrument_id = ? AND period_type = 'QUARTERLY' AND field_name = 'Net Income'"
+    ).get(gapInstrument.id);
+    assert.equal(Number(savedNetIncome.value), 250000, "available quarterly rows are retained despite the revenue gap");
+    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 0);
+
+    seriesBySymbol.set("REVQTRGAP", fullIncome);
+    const recovered = await runSync("REVQTRGAP");
+    assert.equal(recovered.components.yahooFundamentals.status, "ok");
+    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 1);
+    seriesBySymbol.set("REVQTRGAP", quarterlyGap);
+    const regressed = await runSync("REVQTRGAP");
+    assert.equal(regressed.components.yahooFundamentals.status, "failed");
+    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 1,
+      "a partial sync does not erase a previous complete watermark");
+
+    const none = await runSync("REVNONE");
+    assert.equal(none.components.yahooFundamentals.status, "failed");
+    assert.match(none.warnings.join(" "), /annualTotalRevenue/);
+    assert.match(none.warnings.join(" "), /quarterlyTotalRevenue/);
+
+    const etf = await runSync("REVETF");
+    assert.equal(etf.components.yahooFundamentals.status, "ok", "known ETFs are not forced to report equity revenue");
+
+    const empty = await runSync("REVEMPTY");
+    assert.equal(empty.components.yahooFundamentals.status, "failed");
+    assert.match(empty.warnings.join(" "), /annualTotalRevenue/);
+    assert.match(empty.warnings.join(" "), /quarterlyTotalRevenue/);
+  } finally {
+    await revenueAgent.close();
+    setGlobalDispatcher(agent);
+  }
 });
 
 closeStorageBackend();

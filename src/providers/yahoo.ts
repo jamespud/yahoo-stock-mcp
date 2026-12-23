@@ -1,6 +1,7 @@
 import { httpFetch, httpJson, httpText, HttpError } from "./http.js";
 import { config } from "../config.js";
 import { canonicalizeRatio } from "./ratios.js";
+import { isValidIsoDate } from "../validation.js";
 import type { AnalystAction, Bar, CompanyEvent, Dividend, EarningsTrendRow, FinancialField, FundHolder, Holder, HolderBreakdown, InsiderTransaction, IntradayBar, NewsItem, OptionChain, OptionQuote, RatioValue, RecommendationTrendRow, ShortInterest } from "./types.js";
 
 const CHART_HOST = "https://query1.finance.yahoo.com";
@@ -267,22 +268,57 @@ const YAHOO_FINANCIAL_STATEMENT_BY_FIELD: Record<
   FreeCashFlow: "CASHFLOW",
 };
 
+interface YahooRevenueSeries {
+  periodType: "ANNUAL" | "QUARTERLY";
+  periodCode?: "12M" | "3M";
+  valueBasis: "reported" | "restated";
+}
+
+const YAHOO_REVENUE_SERIES: Record<string, YahooRevenueSeries> = {
+  annualTotalRevenue: { periodType: "ANNUAL", valueBasis: "reported" },
+  quarterlyTotalRevenue: { periodType: "QUARTERLY", valueBasis: "reported" },
+  EQ2CG_12M: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "restated" },
+  EQ2CG_3M: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "restated" },
+};
+
+function expandYahooFundamentalTypes(types: string[]): string[] {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  for (const typeName of types) {
+    if (!seen.has(typeName)) {
+      seen.add(typeName);
+      expanded.push(typeName);
+    }
+  }
+  const additions: string[] = [];
+  if (seen.has("annualTotalRevenue") && !seen.has("EQ2CG_12M")) additions.push("EQ2CG_12M");
+  if (seen.has("quarterlyTotalRevenue") && !seen.has("EQ2CG_3M")) additions.push("EQ2CG_3M");
+  return [...expanded, ...additions];
+}
+
 export function classifyYahooFinancialStatement(
   typeName: string
 ): FinancialField["statementType"] | null {
+  if (YAHOO_REVENUE_SERIES[typeName]) return "INCOME";
   const field = typeName.replace(/^(annual|quarterly)/, "");
   return YAHOO_FINANCIAL_STATEMENT_BY_FIELD[field] ?? null;
+}
+
+function finiteRaw(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 export function parseYahooFundamentalsResponse(
   resp: any,
   types: string[]
 ): FinancialField[] {
-  const requestedTypes = [...new Set(types)];
+  const requestedTypes = expandYahooFundamentalTypes(types);
   if (!requestedTypes.length) return [];
 
   const results = Array.isArray(resp?.timeseries?.result) ? resp.timeseries.result : [];
   const fields: FinancialField[] = [];
+  const revenueGroups = new Map<string, { reported?: FinancialField; restated?: FinancialField }>();
+  const seenRevenueSeries = new Map<string, FinancialField>();
   let requestedSeriesFound = 0;
 
   for (const result of results) {
@@ -294,11 +330,56 @@ export function parseYahooFundamentalsResponse(
 
       const statementType = classifyYahooFinancialStatement(typeName);
       if (!statementType) continue;
+      const items = Array.isArray(result[typeName]) ? result[typeName] : [];
+      const revenue = YAHOO_REVENUE_SERIES[typeName];
+
+      if (revenue) {
+        for (const item of items) {
+          if (!item || typeof item !== "object" || !isValidIsoDate(item.asOfDate)) continue;
+          const raw = revenue.valueBasis === "restated"
+            ? finiteRaw(item.restatedValue?.raw)
+            : finiteRaw(item.reportedValue?.raw);
+          if (raw == null) continue;
+
+          const currency = revenue.valueBasis === "restated"
+            ? (typeof item.currencyCode === "string" && item.currencyCode.trim()
+                ? item.currencyCode.trim()
+                : null)
+            : (typeof item.currencyCode === "string" && item.currencyCode.trim()
+                ? item.currencyCode.trim()
+                : "USD");
+          if (!currency) continue;
+          if (revenue.periodCode && item.periodType !== revenue.periodCode) continue;
+
+          const field: FinancialField = {
+            statementType: "INCOME",
+            periodType: revenue.periodType,
+            periodEnd: item.asOfDate,
+            fieldName: "Total Revenue",
+            value: raw,
+            currency,
+            source: "yahoo",
+            valueBasis: revenue.valueBasis,
+          };
+          const seriesKey = `${typeName}|${field.periodEnd}`;
+          const prior = seenRevenueSeries.get(seriesKey);
+          if (prior) {
+            if (prior.value === field.value && prior.currency === field.currency) continue;
+            throw new Error(`yahoo fundamentals conflicting ${typeName} observations for ${field.periodEnd}`);
+          }
+          seenRevenueSeries.set(seriesKey, field);
+
+          const groupKey = `${field.periodType}|${field.periodEnd}`;
+          const group = revenueGroups.get(groupKey) ?? {};
+          group[revenue.valueBasis] = field;
+          revenueGroups.set(groupKey, group);
+        }
+        continue;
+      }
 
       const periodType: "ANNUAL" | "QUARTERLY" =
         typeName.startsWith("annual") ? "ANNUAL" : "QUARTERLY";
       const fieldName = humanizeField(typeName);
-      const items = Array.isArray(result[typeName]) ? result[typeName] : [];
 
       for (const item of items) {
         if (!item?.asOfDate || item.reportedValue?.raw == null) continue;
@@ -321,6 +402,9 @@ export function parseYahooFundamentalsResponse(
     );
   }
 
+  for (const group of revenueGroups.values()) {
+    fields.push(group.reported ?? group.restated!);
+  }
   return fields;
 }
 
@@ -331,7 +415,7 @@ export function buildYahooFundamentalsUrl(
 ): string {
   const period2 = Math.floor(nowMs / 1000);
   const params = new URLSearchParams({
-    type: types.join(","),
+    type: expandYahooFundamentalTypes(types).join(","),
     period1: "0",
     period2: String(period2),
   });
