@@ -5,7 +5,7 @@ import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 delete process.env.YAHOO_STOCK_MCP_PROXY_URL;
 process.env.YAHOO_STOCK_MCP_REQUEST_DELAY_MS = "0";
 
-const { fetchYahooIntradayBars, parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
+const { fetchYahooIntradayBars, fetchYahooNews, parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
 
 const originalDispatcher = getGlobalDispatcher();
 
@@ -226,9 +226,67 @@ function checkRevenueSelection() {
   console.log("  ok  revenue rejects malformed and conflicting restatements");
 }
 
+async function checkNewsLimits() {
+  const symbol = "BRK B/&?";
+  const requests: URL[] = [];
+  const articles = (count: number) => Array.from({ length: count }, (_, i) => ({
+    uuid: String.fromCharCode(97 + i),
+    title: `Article ${i + 1}`,
+    link: `https://example.test/${i + 1}`,
+    publisher: "Fixture",
+    providerPublishTime: 1760000000 + i,
+    type: "STORY",
+  }));
+  const responses: unknown[] = [
+    { news: articles(7) },
+    { news: articles(2) },
+    { news: [] },
+    {},
+    { news: "not-an-array" },
+  ];
+  await withYahooMock(async (agent) => {
+    const pool = agent.get("https://query1.finance.yahoo.com");
+    pool.intercept({
+      path: (path: string) => path.startsWith("/v1/finance/search"),
+      method: "GET",
+    }).reply((opts: any) => {
+      requests.push(new URL(String(opts.path), "https://query1.finance.yahoo.com"));
+      return httpJsonReply(responses[requests.length - 1]);
+    }).persist();
+
+    assert.deepEqual(await fetchYahooNews(symbol, 0), [], "zero count returns an explicit empty result");
+    assert.equal(requests.length, 0, "zero count must not issue a network request");
+
+    const over = await fetchYahooNews(symbol, 3);
+    assert.deepEqual(over.map((x) => x.id), ["a", "b", "c"], "oversized responses are capped locally");
+    const short = await fetchYahooNews(symbol, 3);
+    const empty = await fetchYahooNews(symbol, 3);
+    assert.deepEqual([short.length, empty.length], [2, 0], "short and explicit empty responses remain valid");
+    await assert.rejects(fetchYahooNews("BAD", 3), /news/i, "missing news structure is an upstream error");
+    await assert.rejects(fetchYahooNews("BAD", 3), /news/i, "non-array news is an upstream error");
+
+    assert.equal(requests.length, 5);
+    for (const [index, url] of requests.entries()) {
+      assert.equal(url.searchParams.get("q"), index < 3 ? symbol : "BAD", "symbol query is URL encoded losslessly");
+      assert.equal(url.searchParams.get("newsCount"), "3", "Yahoo receives the supported newsCount parameter");
+      assert.equal(url.searchParams.has("news_count"), false, "the ineffective news_count parameter is removed");
+    }
+  });
+  console.log("  ok  news respects zero and requested cap");
+}
+
+function httpJsonReply(body: unknown) {
+  return {
+    statusCode: 200,
+    data: JSON.stringify(body),
+    responseOptions: { headers: { "content-type": "application/json" } },
+  };
+}
+
 try {
   await checkIntradayPagination();
   checkRevenueSelection();
+  await checkNewsLimits();
   console.log("Yahoo correctness regressions passed");
 } catch (err) {
   console.error("Yahoo correctness regressions failed");

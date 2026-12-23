@@ -233,9 +233,12 @@ export async function fetchYahooOptionChain(symbol: string, dateUnix?: number): 
 // ── news / search ───────────────────────────────────────────────
 
 export async function fetchYahooNews(symbol: string, count: number): Promise<NewsItem[]> {
-  const resp = await httpJson<any>(`${CHART_HOST}/v1/finance/search?q=${encodeURIComponent(symbol)}&news_count=${count}`);
+  if (count <= 0) return [];
+  const params = new URLSearchParams({ q: symbol, newsCount: String(count) });
+  const resp = await httpJson<any>(`${CHART_HOST}/v1/finance/search?${params.toString()}`);
+  if (!Array.isArray(resp?.news)) throw new Error("yahoo news: missing news array");
   const items: NewsItem[] = [];
-  for (const n of resp.news ?? []) {
+  for (const n of resp.news.slice(0, count)) {
     items.push({
       id: String(n.uuid ?? n.id ?? `${n.providerPublishTime}-${n.title}`),
       symbols: symbol,

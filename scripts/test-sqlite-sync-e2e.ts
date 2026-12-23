@@ -270,6 +270,69 @@ if (process.argv.includes("--intraday-failure-child")) {
   process.exit(0);
 }
 
+if (process.argv.includes("--news-limit-child")) {
+  const newsAgent = new MockAgent();
+  newsAgent.disableNetConnect();
+  setGlobalDispatcher(newsAgent);
+  const pfc = newsAgent.get("https://fc.yahoo.com");
+  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
+  const p2 = newsAgent.get("https://query2.finance.yahoo.com");
+  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
+  const p1 = newsAgent.get("https://query1.finance.yahoo.com");
+  json(p1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
+  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
+  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
+  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
+  const seenUrls: URL[] = [];
+  const twoArticles = {
+    news: [
+      { uuid: "a", title: "First", link: "https://example.test/a", publisher: "Fixture", providerPublishTime: 1760000000, type: "STORY" },
+      { uuid: "b", title: "Second", link: "https://example.test/b", publisher: "Fixture", providerPublishTime: 1759999999, type: "STORY" },
+    ],
+  };
+  p1.intercept({ path: (p: string) => p.startsWith("/v1/finance/search"), method: "GET" })
+    .reply((opts: any) => {
+      seenUrls.push(new URL(String(opts.path), "https://query1.finance.yahoo.com"));
+      return httpJsonReply(twoArticles);
+    }).persist();
+
+  const { config } = await import("../src/config.js");
+  const svc = await import("../src/services/sync.service.js");
+  const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
+  const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
+  const investingDisabled = async () => ({ status: 403, text: "blocked" });
+  const first = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
+  const second = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
+  const db = await sqliteDatabase();
+  const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
+  const links = db.prepare(
+    "SELECT na.id FROM instrument_news inl JOIN news_articles na ON na.id = inl.news_id " +
+    "WHERE inl.instrument_id = ? ORDER BY na.id"
+  ).all(instrument.id).map((row: any) => String(row.id));
+  const articles = (db.prepare("SELECT COUNT(*) AS c FROM news_articles").get() as any).c;
+  closeStorageBackend();
+  await newsAgent.close();
+
+  const validRequests = seenUrls.length === 2 && seenUrls.every((url) =>
+    url.searchParams.get("newsCount") === "1" &&
+    !url.searchParams.has("news_count") &&
+    url.searchParams.get("q") === "FIX"
+  );
+  if (
+    config.newsCount !== 1 ||
+    first.news !== 1 ||
+    second.news !== 1 ||
+    !validRequests ||
+    articles !== 1 ||
+    JSON.stringify(links) !== JSON.stringify(["a"])
+  ) {
+    console.error(`news-limit-child: ${JSON.stringify({ config: config.newsCount, first: first.news, second: second.news, validRequests, articles, links })}`);
+    process.exit(1);
+  }
+  console.log("news-limit-child: configured count linked only the first article twice");
+  process.exit(0);
+}
+
 let failures = 0;
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   try {
@@ -426,6 +489,24 @@ await check("1c. an intraday page error fails the component without partial writ
   );
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
   assert.match(run.stdout, /failed page left no partial rows/);
+});
+
+await check("1e. news links obey the configured count in an isolated process", async () => {
+  const newsDbPath = freshDb("news-limit");
+  const run = spawnSync(
+    process.execPath,
+    [resolve(root, "node_modules/.bin/tsx"), resolve(root, "scripts/test-sqlite-sync-e2e.ts"), "--news-limit-child"],
+    {
+      env: {
+        ...process.env,
+        YAHOO_STOCK_MCP_SQLITE_PATH: newsDbPath,
+        YAHOO_STOCK_MCP_NEWS_COUNT: "1",
+      },
+      encoding: "utf8",
+    }
+  );
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+  assert.match(run.stdout, /configured count linked only the first article twice/);
 });
 
 await check("2. repeated full sync is idempotent (row counts stable, no duplicates)", async () => {
