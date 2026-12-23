@@ -287,6 +287,7 @@ process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
 const svc = await import("../src/services/sync.service.js");
 const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
 const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
+const querySvc = await import("../src/services/query.service.js");
 
 await check("1. syncOne --full writes the fixture data into the target tables", async () => {
   const result = await svc.syncOne("FIX", { full: true });
@@ -335,6 +336,81 @@ await check("1b. intraday sync is repeatable and persists every requested page",
   const second = await svc.syncOne("FIX", { full: false, intraday: "1m" });
   assert.equal(second.intraday, first.intraday);
   assert.deepEqual(readRows(), expectedFirst, "a repeated intraday sync keeps identical rows and prices");
+});
+
+await check("1d. financial basis follows the winning provider and survives null writes", async () => {
+  const db = await sqliteDatabase();
+  const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
+  const periodEnd = "2031-12-31";
+  const name = "Basis Follows Winner";
+  const matchesPeriod = (candidate: any) => {
+    const raw = candidate.periodEnd instanceof Date ? candidate.periodEnd.toISOString() : String(candidate.periodEnd);
+    return raw.slice(0, 10) === periodEnd;
+  };
+  const field = (source: "yahoo" | "investing", value: number | null, currency: string, basis?: "reported" | "restated" | "unknown") => ({
+    statementType: "INCOME" as const,
+    periodType: "ANNUAL" as const,
+    periodEnd,
+    fieldName: name,
+    value,
+    currency,
+    source,
+    ...(basis ? { valueBasis: basis } : {}),
+  });
+
+  // Fallback first, then Yahoo primary replaces the whole observed row.
+  await svc.saveFinancials(instrument.id, [field("investing", 100, "USD", "restated")], "yahoo");
+  await svc.saveFinancials(instrument.id, [field("yahoo", 200, "EUR", "reported")], "yahoo");
+  await svc.saveFinancials(instrument.id, [field("yahoo", null, "JPY", "unknown")], "yahoo");
+  await svc.saveFinancials(instrument.id, [field("yahoo", 250, "GBP")], "yahoo");
+
+  let financials: any = await querySvc.getFinancials("FIX", "INCOME", "ANNUAL", 8);
+  let period = financials?.periods.find(matchesPeriod);
+  assert.ok(period, "financial period is readable");
+  assert.equal(Number(period.fields[name]), 250);
+  assert.equal(period.fieldSources[name], "yahoo");
+  assert.equal(period.fieldValueBases[name], "unknown");
+
+  let stored: any = db.prepare(
+    "SELECT value, currency, source, value_basis FROM financial_statements " +
+    "WHERE instrument_id = ? AND statement_type = 'INCOME' AND period_type = 'ANNUAL' " +
+    "AND period_end = ? AND field_name = ?"
+  ).get(instrument.id, periodEnd, name);
+  assert.equal(Number(stored.value), 250);
+  assert.equal(stored.currency, "GBP");
+  assert.equal(stored.source, "yahoo");
+  assert.equal(stored.value_basis, "unknown");
+
+  // Primary first, then fallback cannot replace it. A second primary write updates it in place.
+  const secondName = "Basis Primary First";
+  const second = (source: "yahoo" | "investing", value: number, currency: string, basis: "reported" | "restated") => ({
+    ...field(source, value, currency, basis),
+    fieldName: secondName,
+  });
+  await svc.saveFinancials(instrument.id, [second("yahoo", 300, "USD", "reported")], "investing");
+  await svc.saveFinancials(instrument.id, [second("investing", 400, "CAD", "restated")], "investing");
+  await svc.saveFinancials(instrument.id, [second("yahoo", 500, "EUR", "reported")], "investing");
+  await svc.saveFinancials(instrument.id, [{ ...second("investing", 400, "CAD", "restated"), value: null }], "investing");
+
+  financials = await querySvc.getFinancials("FIX", "INCOME", "ANNUAL", 8);
+  period = financials?.periods.find(matchesPeriod);
+  assert.equal(Number(period.fields[secondName]), 400);
+  assert.deepEqual(
+    [period.fieldSources[secondName], period.fieldValueBases[secondName]],
+    ["investing", "restated"]
+  );
+  stored = db.prepare(
+    "SELECT value, currency, source, value_basis FROM financial_statements " +
+    "WHERE instrument_id = ? AND statement_type = 'INCOME' AND period_type = 'ANNUAL' " +
+    "AND period_end = ? AND field_name = ?"
+  ).get(instrument.id, periodEnd, secondName);
+  assert.equal(Number(stored.value), 400);
+  assert.equal(stored.currency, "CAD");
+  assert.equal(stored.source, "investing");
+  assert.equal(stored.value_basis, "restated");
+  assert.equal(db.prepare(
+    "SELECT COUNT(*) c FROM financial_statements WHERE instrument_id = ? AND period_end = ? AND field_name = ?"
+  ).get(instrument.id, periodEnd, secondName).c, 1, "same period remains one row");
 });
 
 await check("1c. an intraday page error fails the component without partial writes", async () => {

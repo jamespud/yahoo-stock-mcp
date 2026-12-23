@@ -99,8 +99,8 @@ try {
   const conn = openDatabase(dbPath);
   const applied = applySqliteMigrations(conn);
 
-  await check("baseline applies migrations 0001 and 0002", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog"]);
+  await check("baseline applies all migrations", () => {
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis"]);
   });
 
   await check("terminal schema exposes 31 canonical market and Alpha tables", () => {
@@ -122,7 +122,34 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 2);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 3);
+  });
+
+  await check("financial basis survives upgrade from the two released migrations", () => {
+    const legacyPath = resolve(tmp, "legacy-financial-basis.db");
+    const legacy = openDatabase(legacyPath);
+    try {
+      const all = loadSqliteMigrations();
+      assert.deepEqual(
+        applySqliteMigrations(legacy, all.slice(0, 2)),
+        ["0001_initial", "0002_alpha_catalog"]
+      );
+      legacy.db.prepare(
+        "INSERT INTO financial_statements " +
+        "(instrument_id, statement_type, period_type, period_end, field_name, value, currency, source) " +
+        "VALUES (1, 'INCOME', 'ANNUAL', '2025-12-31', 'Total Revenue', 123.4500, 'USD', 'yahoo')"
+      ).run();
+      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis"]);
+      assert.deepEqual(applySqliteMigrations(legacy), []);
+      const legacyRow: any = legacy.db.prepare(
+        "SELECT value, currency, value_basis FROM financial_statements WHERE field_name = 'Total Revenue'"
+      ).get();
+      assert.equal(legacyRow.value, "123.45");
+      assert.equal(legacyRow.currency, "USD");
+      assert.equal(legacyRow.value_basis, "unknown");
+    } finally {
+      legacy.close();
+    }
   });
 
   // ---------------------------------------------------------------- PRAGMA policy

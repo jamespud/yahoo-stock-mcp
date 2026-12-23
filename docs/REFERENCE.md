@@ -42,6 +42,10 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_bars` | Historical candles (1d/1wk/1mo) |
 | `get_profile` | Company profile |
 | `get_financials` | The three financial statements |
+
+`get_financials` returns `fieldSources` and `fieldValueBases` alongside each period's fields. A
+value basis is `reported`, `restated`, or `unknown`. It identifies the winning provider value and
+does not establish when that value first became knowable.
 | `get_ratios` | Valuation / financial ratios |
 | `get_dividends` | Dividend history & summary |
 | `get_analyst_forecast` | Analyst consensus & price target |

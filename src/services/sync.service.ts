@@ -417,16 +417,17 @@ export async function saveFinancials(
 ): Promise<void> {
   const observed = fields.filter((f) => f.value != null);
   if (observed.length === 0) return;
-  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency"]);
+  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis"]);
   const stmtColumns =
-    "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source";
+    "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source, value_basis";
   const stmts = observed.map((f) => ({
     sql:
-      `INSERT INTO financial_statements (${stmtColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)` +
+      `INSERT INTO financial_statements (${stmtColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` +
       ` ON CONFLICT (instrument_id, statement_type, period_type, period_end, field_name)` +
       ` DO UPDATE SET ${keep.sql}`,
     params: [
       instrumentId, f.statementType, f.periodType, f.periodEnd, f.fieldName, f.value, f.currency, f.source,
+      f.valueBasis ?? "unknown",
       ...keep.params,
     ],
     decimals: [{ index: 5, column: "financial_statements.value" }],

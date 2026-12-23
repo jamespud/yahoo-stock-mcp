@@ -41,6 +41,9 @@ npm test                # 全部测试组
 | `get_bars` | 历史 K 线（1d/1wk/1mo） |
 | `get_profile` | 公司资料 |
 | `get_financials` | 三张财务报表 |
+
+`get_financials` 会在各期的字段旁返回 `fieldSources` 和 `fieldValueBases`。数值依据为
+`reported`、`restated` 或 `unknown`，用于标明胜出来源中的数值类型，不代表该数值在当时已经可知。
 | `get_ratios` | 估值/财务比率 |
 | `get_dividends` | 分红历史与摘要 |
 | `get_analyst_forecast` | 分析师共识与目标价 |
