@@ -1,6 +1,7 @@
 // Deterministic Yahoo contract regressions. No real network or database access.
 import assert from "node:assert/strict";
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
+import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 delete process.env.YAHOO_STOCK_MCP_PROXY_URL;
 process.env.YAHOO_STOCK_MCP_REQUEST_DELAY_MS = "0";
@@ -283,10 +284,105 @@ function httpJsonReply(body: unknown) {
   };
 }
 
+function checkCanaryAssertions() {
+  const field = (
+    statementType: "INCOME" | "BALANCE" | "CASHFLOW",
+    periodType: "ANNUAL" | "QUARTERLY",
+    fieldName: string,
+    value: number,
+    valueBasis?: "reported" | "restated" | "unknown"
+  ) => ({
+    statementType,
+    periodType,
+    periodEnd: "2026-09-30",
+    fieldName,
+    value,
+    currency: "USD",
+    source: "yahoo",
+    ...(valueBasis ? { valueBasis } : {}),
+  });
+  const netIncome = field("INCOME", "ANNUAL", "Net Income", 10, "reported");
+  const annualRevenue = field("INCOME", "ANNUAL", "Total Revenue", 100, "reported");
+  assert.throws(
+    () => assertRevenueCoverage([netIncome, annualRevenue]),
+    /quarterlyTotalRevenue/,
+    "canary rejects annual-only revenue"
+  );
+  assert.throws(
+    () => assertRevenueCoverage([netIncome]),
+    /annualTotalRevenue/,
+    "net income cannot mask missing annual revenue"
+  );
+  assert.throws(
+    () => assertRevenueCoverage([
+      annualRevenue,
+      field("INCOME", "QUARTERLY", "Total Revenue", 25, "unknown"),
+    ]),
+    /basis|quarterlyTotalRevenue/i,
+    "unknown value basis is not complete revenue coverage"
+  );
+  assert.doesNotThrow(() => assertRevenueCoverage([
+    annualRevenue,
+    field("INCOME", "QUARTERLY", "Total Revenue", 25, "restated"),
+  ]));
+
+  const reference = [{
+    ts: "2026-12-22T14:30:00Z",
+    open: 1,
+    high: 2,
+    low: 0.5,
+    close: 1.5,
+    volume: 10,
+    source: "yahoo",
+  }, {
+    ts: "2026-12-22T14:31:00Z",
+    open: 1.5,
+    high: 2,
+    low: 1,
+    close: 1.8,
+    volume: 20,
+    source: "yahoo",
+  }];
+  assert.throws(() => assertIntradayParity(reference, reference.slice(1)), /missing/i);
+  assert.throws(() => assertIntradayParity([], []), /empty/i);
+  assert.throws(
+    () => assertIntradayParity(reference, [reference[0], reference[0]]),
+    /duplicate/i,
+    "duplicate actual timestamps are rejected"
+  );
+  assert.throws(
+    () => assertIntradayParity([reference[0], reference[0]], reference),
+    /duplicate/i,
+    "duplicate independent-reference timestamps are rejected"
+  );
+  assert.throws(
+    () => assertIntradayParity(reference, [reference[0], { ...reference[1], close: 1.9 }]),
+    /mismatch|OHLCV/i,
+    "same timestamp with different OHLCV is rejected"
+  );
+  assert.throws(
+    () => assertIntradayParity(reference, [...reference, {
+      ...reference[0], ts: "2026-12-22T14:32:00Z",
+    }]),
+    /extra/i,
+    "extra actual timestamps are rejected"
+  );
+  assert.doesNotThrow(() => assertIntradayParity(reference, structuredClone(reference)));
+
+  assert.throws(() => assertNewsLimit({ news: Array(7).fill({}) }, 3), /newsCount/i);
+  assert.throws(() => assertNewsLimit({}, 3), /news/i);
+  assert.throws(() => assertNewsLimit({ news: "bad" }, 3), /news/i);
+  assert.doesNotThrow(() => assertNewsLimit({ news: [] }, 3));
+  assert.doesNotThrow(() => assertNewsLimit({ news: [{}, {}, {}] }, 3));
+
+  console.log("  ok  canary rejects partial data");
+}
+
 try {
   await checkIntradayPagination();
   checkRevenueSelection();
   await checkNewsLimits();
+  checkCanaryAssertions();
   console.log("Yahoo correctness regressions passed");
 } catch (err) {
   console.error("Yahoo correctness regressions failed");
