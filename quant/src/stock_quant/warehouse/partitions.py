@@ -1,6 +1,7 @@
 """Build deterministic partition manifests for an immutable warehouse generation."""
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Iterable
 
 
@@ -10,10 +11,12 @@ def partition_key(dataset: str, market: str, period: str) -> str:
 
 def build(job_id: str, input_id: str) -> dict[str, Any]:
     """Build a deterministic scan summary for an immutable input manifest."""
+    digest = hashlib.sha256(f"{job_id}:{input_id}".encode("utf-8")).hexdigest()
     return {
         "id": job_id,
         "state": "complete",
         "inputId": input_id,
+        "digest": digest,
         "partitions": [],
     }
 

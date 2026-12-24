@@ -1,6 +1,7 @@
 import type { SqliteConnection } from "../storage/database.js";
 import { freezeInput, type InputManifest } from "../storage/yahoo-input.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
+import { parseYahooFundamentalsResponse } from "../providers/yahoo.js";
 
 export interface ProjectionResult {
   id: string;
@@ -59,6 +60,73 @@ function projectQuote(db: SqliteConnection["db"], data: any): boolean {
   return true;
 }
 
+function projectSummary(db: SqliteConnection["db"], data: any): boolean {
+  const result = data?.quoteSummary?.result?.[0];
+  const symbol = result?.price?.symbol ?? result?.quoteType?.symbol;
+  if (typeof symbol !== "string" || !symbol.trim()) return false;
+  const profile = result?.assetProfile ?? {};
+  const id = ensureInstrument(db, symbol, {
+    longName: result?.price?.longName,
+    shortName: result?.price?.shortName,
+    currency: result?.price?.currency,
+    fullExchangeName: result?.price?.exchangeName,
+  });
+  db.prepare(
+    `UPDATE instruments SET sector = COALESCE(?, sector), industry = COALESCE(?, industry),
+       business_summary = COALESCE(?, business_summary), employees = COALESCE(?, employees),
+       website = COALESCE(?, website), updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+  ).run(
+    profile.sector ?? null,
+    profile.industry ?? null,
+    profile.longBusinessSummary ?? null,
+    Number.isFinite(profile.fullTimeEmployees) ? Number(profile.fullTimeEmployees) : null,
+    profile.website ?? null,
+    id
+  );
+  return true;
+}
+
+function projectFinancials(db: SqliteConnection["db"], data: any, capture: any): boolean {
+  if (Number(capture.http_status) < 200 || Number(capture.http_status) >= 300) return true;
+  const query = JSON.parse(String(capture.query_json ?? "{}"));
+  const types = String(query.type ?? "").split(",").filter(Boolean);
+  if (!types.length) return false;
+  let symbol = String(capture.scope_key ?? "").startsWith("symbol:")
+    ? String(capture.scope_key).slice(7).toUpperCase()
+    : String(data?.timeseries?.result?.[0]?.meta?.symbol?.[0] ?? "").toUpperCase();
+  if (!symbol) return false;
+  let fields;
+  try {
+    fields = parseYahooFundamentalsResponse(data, types, Number(query.period2) || Math.floor(Date.now() / 1000));
+  } catch {
+    return false;
+  }
+  if (!fields.length) return false;
+  const instrumentId = ensureInstrument(db, symbol);
+  const stmt = db.prepare(
+    `INSERT INTO financial_statements
+     (instrument_id,statement_type,period_type,period_end,field_name,value,currency,source,value_basis)
+     VALUES (?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(instrument_id,statement_type,period_type,period_end,field_name) DO UPDATE SET
+       value = COALESCE(excluded.value, financial_statements.value),
+       currency = excluded.currency, source = excluded.source, value_basis = excluded.value_basis`
+  );
+  for (const field of fields) {
+    stmt.run(
+      instrumentId,
+      field.statementType,
+      field.periodType,
+      field.periodEnd,
+      field.fieldName,
+      field.value == null ? null : String(field.value),
+      field.currency,
+      "yahoo",
+      field.valueBasis ?? "unknown"
+    );
+  }
+  return true;
+}
+
 function projectChart(db: SqliteConnection["db"], data: any, capture: any): boolean {
   const result = data?.chart?.result?.[0];
   const symbol = result?.meta?.symbol;
@@ -109,7 +177,9 @@ async function projectCapture(db: SqliteConnection["db"], runId: string, capture
     return false;
   }
   if (capture.dataset === "quote") return projectQuote(db, data);
+  if (capture.dataset === "summary") return projectSummary(db, data);
   if (capture.dataset === "chart") return projectChart(db, data, capture);
+  if (capture.dataset === "series" || capture.dataset === "statements") return projectFinancials(db, data, capture);
   return true;
 }
 

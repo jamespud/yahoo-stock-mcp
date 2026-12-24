@@ -29,6 +29,8 @@ export async function importV5(source: string, target: string, dryRun = false): 
   const staging = mkdtempSync(join(dirname(dst), ".yahoo-import-"));
   const stagingDb = join(staging, basename(src));
   const stagingObjects = join(staging, `${basename(src)}-objects`);
+  const finalDb = join(dst, basename(src));
+  const finalObjects = join(dst, `${basename(src)}-objects`);
   let published = false;
   try {
     validateSqlite(src);
@@ -79,7 +81,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
           conn.db.prepare(
             `INSERT OR REPLACE INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
              VALUES (?,?,?,?,?)`
-          ).run(ref.digest, ref.bytes, objectKind(capture as any), stagingObjects, new Date().toISOString());
+          ).run(ref.digest, ref.bytes, objectKind(capture as any), finalObjects, new Date().toISOString());
           conn.db.prepare(
             `INSERT OR REPLACE INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
              VALUES (?,?,?,?,?,?)`
@@ -94,8 +96,8 @@ export async function importV5(source: string, target: string, dryRun = false): 
       const capturesCount = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
       const sealed = !conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_leaves'").get();
       conn.close();
-      renameSync(stagingDb, join(dst, basename(src)));
-      if (existsSync(stagingObjects)) renameSync(stagingObjects, join(dst, `${basename(src)}-objects`));
+      renameSync(stagingDb, finalDb);
+      if (existsSync(stagingObjects)) renameSync(stagingObjects, finalObjects);
       published = true;
       return { files, captures: capturesCount, leaves: leafTotal, sealed };
     } finally {
