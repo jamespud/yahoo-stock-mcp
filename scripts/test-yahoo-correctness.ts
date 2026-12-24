@@ -1,12 +1,12 @@
 // Deterministic Yahoo contract regressions. No real network or database access.
 import { useMockAgent } from "./offline-providers.js";
 import assert from "node:assert/strict";
-import { MockAgent } from "undici";
+import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 const { fetchYahooIntradayBars, fetchYahooNews, parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
 
-const originalFetch = globalThis.fetch;
+const originalDispatcher = getGlobalDispatcher();
 
 async function withYahooMock<T>(run: (agent: MockAgent) => Promise<T>): Promise<T> {
   const agent = new MockAgent();
@@ -15,7 +15,7 @@ async function withYahooMock<T>(run: (agent: MockAgent) => Promise<T>): Promise<
     return await run(agent);
   } finally {
     await agent.close();
-    globalThis.fetch = originalFetch;
+    setGlobalDispatcher(originalDispatcher);
   }
 }
 

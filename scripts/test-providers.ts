@@ -1,4 +1,5 @@
 // Provider/config tests: no DB and no external network.
+import "./offline-providers.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";

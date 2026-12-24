@@ -30,6 +30,7 @@ process.env.YAHOO_STOCK_MCP_BARS_START_DATE = "2026-01-01";
 if (!process.argv.includes("--news-limit-child")) process.env.YAHOO_STOCK_MCP_NEWS_COUNT = "20";
 
 // ---- provider request boundary ---------------------------------------------
+const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
 const agent = new MockAgent();
 useMockAgent(agent);
 
@@ -88,7 +89,6 @@ json(q1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
 json(q1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
 json(q1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
 
-const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
 const investingHandler = async (_method: string, _url: string, _headers: Record<string, string>, body?: string) => {
   const q = String(body ?? "");
   if (q.includes("investingID")) return { status: 200, text: JSON.stringify(INVESTING.id) };
