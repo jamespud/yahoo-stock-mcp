@@ -81,31 +81,33 @@ export async function fetchYahooBars(
   const out: Bar[] = [];
   let cur = start;
   const CHUNK = 1500;
-  while (cur < end) {
-    const chunkEnd = Math.min(cur + CHUNK * secPerPoint, end);
+  const endExclusive = end + 1;
+  while (cur < endExclusive) {
+    const chunkEnd = Math.min(cur + CHUNK * secPerPoint, endExclusive);
     const url = `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&period1=${cur}&period2=${chunkEnd}&includePrePost=false`;
     const resp = await httpJson<any>(url);
     if (resp.chart?.error) throw new Error(`yahoo chart: ${resp.chart.error.description}`);
     const res = resp.chart?.result?.[0];
-    if (!res) break;
-    const q = res.indicators?.quote?.[0] ?? {};
-    const adj = res.indicators?.adjclose?.[0]?.adjclose ?? [];
-    for (let i = 0; i < (res.timestamp?.length ?? 0); i++) {
-      if (q.close?.[i] == null) continue;
-      out.push({
-        date: new Date(res.timestamp[i] * 1000).toISOString().slice(0, 10),
-        open: q.open?.[i] ?? null,
-        high: q.high?.[i] ?? null,
-        low: q.low?.[i] ?? null,
-        close: q.close[i] ?? null,
-        adjClose: adj[i] ?? null,
-        volume: q.volume?.[i] ?? null,
-        source: "yahoo",
-      });
+    if (res) {
+      const q = res.indicators?.quote?.[0] ?? {};
+      const adj = res.indicators?.adjclose?.[0]?.adjclose ?? [];
+      for (let i = 0; i < (res.timestamp?.length ?? 0); i++) {
+        const ts = Number(res.timestamp[i]);
+        if (!(ts >= cur && ts < chunkEnd)) continue;
+        if (q.close?.[i] == null) continue;
+        out.push({
+          date: new Date(ts * 1000).toISOString().slice(0, 10),
+          open: q.open?.[i] ?? null,
+          high: q.high?.[i] ?? null,
+          low: q.low?.[i] ?? null,
+          close: q.close[i] ?? null,
+          adjClose: adj[i] ?? null,
+          volume: q.volume?.[i] ?? null,
+          source: "yahoo",
+        });
+      }
     }
-    const lastTs = res.timestamp?.[res.timestamp.length - 1];
-    if (!lastTs || lastTs <= cur) cur = chunkEnd + 1;
-    else cur = (Math.floor(lastTs / 86400) + 1) * 86400; // advance to next UTC day to avoid dupes
+    cur = chunkEnd;
   }
   // dedupe by date (keep last occurrence)
   const byDate = new Map<string, Bar>();
@@ -232,10 +234,14 @@ export async function fetchYahooOptionChain(symbol: string, dateUnix?: number): 
 
 // ── news / search ───────────────────────────────────────────────
 
+export function buildYahooNewsUrl(symbol: string, count: number): string {
+  const params = new URLSearchParams({ q: symbol, newsCount: String(Math.max(0, Math.floor(count))) });
+  return `${CHART_HOST}/v1/finance/search?${params.toString()}`;
+}
+
 export async function fetchYahooNews(symbol: string, count: number): Promise<NewsItem[]> {
   if (count <= 0) return [];
-  const params = new URLSearchParams({ q: symbol, newsCount: String(count) });
-  const resp = await httpJson<any>(`${CHART_HOST}/v1/finance/search?${params.toString()}`);
+  const resp = await httpJson<any>(buildYahooNewsUrl(symbol, count));
   if (!Array.isArray(resp?.news)) throw new Error("yahoo news: missing news array");
   const items: NewsItem[] = [];
   for (const n of resp.news.slice(0, count)) {
@@ -310,10 +316,27 @@ function expandYahooFundamentalTypes(types: string[]): string[] {
   return [...expanded, ...additions];
 }
 
+const YAHOO_INCOME_FIELDS: Record<string, string> = {
+  EQ2CG: "Total Revenue",
+  EQ4P8: "Diluted EPS",
+  EQBQ4: "Basic EPS",
+  EQAFC: "Diluted Average Shares",
+  EQEZO: "Basic Average Shares",
+  EQNN0: "Dividend Per Share",
+};
+
+function incomeSeries(key: string) {
+  const match = /^([A-Z0-9]+)_(12M|3M|TTM)$/.exec(key);
+  if (!match || !YAHOO_INCOME_FIELDS[match[1]]) return null;
+  const periodType: FinancialField["periodType"] =
+    match[2] === "12M" ? "ANNUAL" : match[2] === "3M" ? "QUARTERLY" : "LTM";
+  return { fieldName: YAHOO_INCOME_FIELDS[match[1]], periodType, periodCode: match[2] };
+}
+
 export function classifyYahooFinancialStatement(
   typeName: string
 ): FinancialField["statementType"] | null {
-  if (YAHOO_REVENUE_SERIES[typeName]) return "INCOME";
+  if (YAHOO_REVENUE_SERIES[typeName] || incomeSeries(typeName)) return "INCOME";
   const field = typeName.replace(/^(annual|quarterly)/, "");
   return YAHOO_FINANCIAL_STATEMENT_BY_FIELD[field] ?? null;
 }
@@ -387,6 +410,22 @@ export function parseYahooFundamentalsResponse(
         continue;
       }
 
+      const series = incomeSeries(typeName);
+      if (series) {
+        for (const item of items) {
+          if (!isValidIsoDate(item?.asOfDate) || (item.periodType != null && item.periodType !== series.periodCode)) continue;
+          const restated = finiteRaw(item.restatedValue?.raw);
+          const value = restated ?? finiteRaw(item.reportedValue?.raw);
+          if (value == null) continue;
+          fields.push({
+            statementType, periodType: series.periodType, periodEnd: item.asOfDate,
+            fieldName: series.fieldName, value, currency: item.currencyCode ?? "UNKNOWN",
+            source: "yahoo", valueBasis: restated == null ? "reported" : "restated",
+          });
+        }
+        continue;
+      }
+
       const periodType: "ANNUAL" | "QUARTERLY" =
         typeName.startsWith("annual") ? "ANNUAL" : "QUARTERLY";
       const fieldName = humanizeField(typeName);
@@ -418,6 +457,35 @@ export function parseYahooFundamentalsResponse(
   return fields;
 }
 
+function requireYahooObservation(
+  fields: FinancialField[],
+  statementType: FinancialField["statementType"],
+  periodType: FinancialField["periodType"],
+  fieldName: string
+): FinancialField {
+  const latest = fields
+    .filter((f) => f.statementType === statementType && f.periodType === periodType &&
+      f.fieldName === fieldName && Number.isFinite(f.value))
+    .sort((a, b) => b.periodEnd.localeCompare(a.periodEnd))[0];
+  if (!latest) throw new Error(`no ${periodType.toLowerCase()} ${fieldName} observations returned`);
+  return latest;
+}
+
+export function requireYahooRevenue(fields: FinancialField[]) {
+  return {
+    annualRevenue: requireYahooObservation(fields, "INCOME", "ANNUAL", "Total Revenue"),
+    quarterlyRevenue: requireYahooObservation(fields, "INCOME", "QUARTERLY", "Total Revenue"),
+  };
+}
+
+export function requireYahooCoreStatements(fields: FinancialField[]) {
+  return {
+    ...requireYahooRevenue(fields),
+    assets: requireYahooObservation(fields, "BALANCE", "ANNUAL", "Total Assets"),
+    cashFlow: requireYahooObservation(fields, "CASHFLOW", "ANNUAL", "Operating Cash Flow"),
+  };
+}
+
 export function buildYahooFundamentalsUrl(
   symbol: string,
   types: string[],
@@ -432,9 +500,16 @@ export function buildYahooFundamentalsUrl(
   return `${CHART_HOST}/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}?${params.toString()}`;
 }
 
+const YAHOO_FUNDAMENTAL_TYPES = [
+  "annualTotalRevenue", "annualNetIncome", "annualGrossProfit", "annualOperatingIncome",
+  "annualTotalAssets", "annualTotalLiabilitiesNetMinorityInterest", "annualStockholdersEquity",
+  "annualOperatingCashFlow", "annualCapitalExpenditure", "annualFreeCashFlow",
+  "quarterlyTotalRevenue", "quarterlyNetIncome", "quarterlyTotalAssets",
+];
+
 export async function fetchYahooFundamentals(
   symbol: string,
-  types: string[]
+  types: string[] = YAHOO_FUNDAMENTAL_TYPES
 ): Promise<FinancialField[]> {
   const url = buildYahooFundamentalsUrl(symbol, types);
   const resp = await httpJson<any>(url);

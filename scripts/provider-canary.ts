@@ -4,6 +4,7 @@ import { httpJson } from "../src/providers/http.js";
 import {
   fetchYahooBars,
   fetchYahooFundamentals,
+  requireYahooCoreStatements,
   fetchYahooIntradayBars,
   fetchYahooNews,
   fetchYahooOptionChain,
@@ -14,14 +15,6 @@ import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./
 
 const SYMBOL = "AAPL";
 const CHART_HOST = "https://query1.finance.yahoo.com";
-const FUNDAMENTAL_TYPES = [
-  "annualTotalRevenue",
-  "quarterlyTotalRevenue",
-  "annualTotalAssets",
-  "annualTotalLiabilitiesNetMinorityInterest",
-  "annualOperatingCashFlow",
-];
-
 /** Money series arrive from Investing in millions; anything below this is still un-normalised. */
 const ABSOLUTE_MONEY_FLOOR = 1_000_000_000;
 
@@ -150,8 +143,9 @@ await check("yahoo.quoteSummary", async () => {
 });
 
 await check("yahoo.fundamentals", async () => {
-  const fields = await fetchYahooFundamentals(SYMBOL, FUNDAMENTAL_TYPES);
+  const fields = await fetchYahooFundamentals(SYMBOL);
   assertRevenueCoverage(fields);
+  const { assets, cashFlow } = requireYahooCoreStatements(fields);
   const counts = {
     INCOME: fields.filter((field) => field.statementType === "INCOME").length,
     BALANCE: fields.filter((field) => field.statementType === "BALANCE").length,
@@ -170,7 +164,7 @@ await check("yahoo.fundamentals", async () => {
     "all fundamentals observations are zero"
   );
 
-  return `rows=${fields.length} INCOME=${counts.INCOME} BALANCE=${counts.BALANCE} CASHFLOW=${counts.CASHFLOW} ${revenueDetail(fields)}`;
+  return `rows=${fields.length} INCOME=${counts.INCOME} BALANCE=${counts.BALANCE} CASHFLOW=${counts.CASHFLOW} ${revenueDetail(fields)} totalAssets=${assets.periodEnd} operatingCashFlow=${cashFlow.periodEnd}`;
 });
 
 for (const symbol of [SYMBOL, "0700.HK"]) {

@@ -1111,12 +1111,7 @@ export async function syncOne(
 
   // 4. financial statements from yahoo fundamentals (unauthenticated, structured)
   try {
-    const yahooFinancials = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol, [
-      "annualTotalRevenue", "annualNetIncome", "annualGrossProfit", "annualOperatingIncome",
-      "annualTotalAssets", "annualTotalLiabilitiesNetMinorityInterest", "annualStockholdersEquity",
-      "annualOperatingCashFlow", "annualCapitalExpenditure", "annualFreeCashFlow",
-      "quarterlyTotalRevenue", "quarterlyNetIncome", "quarterlyTotalAssets",
-    ]);
+    const yahooFinancials = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol);
     await saveFinancials(instrument.id, yahooFinancials);
     const missingRevenue = missingEquityRevenueSeries(
       summary?.modules.quoteType?.quoteType,
