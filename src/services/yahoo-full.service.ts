@@ -41,6 +41,7 @@ import {
 } from "../storage/yahoo-full.js";
 import { reserve as reserveAttempt } from "../storage/yahoo-budget.js";
 import { claim, publish, release } from "../storage/yahoo-work.js";
+import { freezeMembers } from "../storage/yahoo-members.js";
 
 const FORBIDDEN_PATH_PART_RE = /(?:^|\/)(?:account|accounts|login|logout|signin|signout|subscribe|subscription|order|orders|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|oauth|consent|privacy|cookie|cookies|collect|telemetry|beacon|ads|ad[sd]?|pixel|track|graphql)(?:\/|$)/i;
 const STATIC_SUFFIX_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|html?)$/i;
@@ -718,7 +719,25 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
             status = "limited";
             issue = "empty initial search result";
           }
-          if (page.members) children.push(...universeSeedChildren(task, page.members));
+          if (page.members) {
+            const members = [...new Set(page.members.map((symbol) => symbol.trim()).filter(Boolean))];
+            const market = /^universe:([^:]+)/.exec(task.scopeKey)?.[1] ?? inferredRegion;
+            freezeMembers(
+              db,
+              runId,
+              { round: 1, rawUnique: members.length, total: members.length, matched: members.length, memberComplete: true, rankComplete: false, gaps: [] },
+              members.map((symbol) => ({
+                id: symbol,
+                symbol,
+                market,
+                exchange: "",
+                asset: "EQUITY",
+                firstSeen: now(),
+                validUntil: null,
+              }))
+            );
+            children.push(...universeSeedChildren(task, members));
+          }
         }
       }
       if (task.dataset === "calendar") children.push(...calendarChildren(task, capture));
