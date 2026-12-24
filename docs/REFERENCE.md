@@ -66,6 +66,10 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_sector_members` | Sector constituents (sector ETF `topHoldings`, incl. weights) |
 | `sync_sectors` | Sync all sector ETF quotes (~30 days of bars) and constituents |
 
+`get_financials` returns `fieldSources` and `fieldValueBases` alongside each period's fields. A
+value basis is `reported`, `restated`, or `unknown`. It identifies the winning provider value and
+does not establish when that value first became knowable.
+
 ## Canonical ratio metrics
 
 Yahoo and Investing.com use different field names and, for some percentages, different units. The sync/query layer normalizes common aliases to stable public metric IDs before applying provider priority. Examples include `pe_ttm`, `pe_forward`, `ps_ttm`, `pb_mrq`, `net_margin_pct_ttm`, `gross_margin_pct_ttm`, `operating_margin_pct_ttm`, `roe_pct_ttm`, `roa_pct_ttm`, `dividend_yield_pct_ann`, and `payout_ratio_pct_ttm`.

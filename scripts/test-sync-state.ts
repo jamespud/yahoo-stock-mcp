@@ -1,18 +1,15 @@
 /**
  * C5b-1b: `sync_state` transitions and the three sync entry points on SQLite.
- *
- * MySQL is actively blocked, not merely unused: `YAHOO_STOCK_MCP_DATABASE_URL` points at a dead
- * endpoint for the whole run, so any stray MySQL I/O fails immediately instead of passing quietly.
  */
+import { useMockAgent } from "./offline-providers.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { MockAgent } from "undici";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-stock-mcp-syncstate-"));
 const dbPath = resolve(tmp, "state.db");
 const setup = openDatabase(dbPath);
@@ -22,7 +19,7 @@ setup.close();
 process.env.YAHOO_STOCK_MCP_STORAGE_BACKEND = "sqlite";
 process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
 
-// Imported after the env is set so src/config.ts captures the dead MySQL endpoint.
+const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
 const { persistSyncState, syncAll, syncOne, syncSectors } = await import("../src/services/sync.service.js");
 const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
 const db = await sqliteDatabase();
@@ -109,13 +106,20 @@ await check("syncSectors on an empty SQLite database completes without MySQL or 
 });
 
 await check("syncOne is no longer blocked by the migration guard", async () => {
-  // It proceeds to the provider layer now. Any failure must come from the provider/network, never
-  // from the removed guard, and never from MySQL.
+  const agent = new MockAgent();
+  useMockAgent(agent);
+  agent.get("https://fc.yahoo.com").intercept({ path: "/" }).reply(403, "");
   try {
-    await syncOne("NOSUCHSYMBOL");
-  } catch (err: any) {
-    const message = String(err?.message ?? err);
-    assert.doesNotMatch(message, /not available on the SQLite backend yet/);
+    await assert.rejects(
+      runWithInvestingRequestHandler(
+        async () => ({ status: 403, text: "blocked" }),
+        () => syncOne("NOSUCHSYMBOL", { full: false })
+      ),
+      /unable to resolve instrument: NOSUCHSYMBOL/
+    );
+    agent.assertNoPendingInterceptors();
+  } finally {
+    await agent.close();
   }
 });
 

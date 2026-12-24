@@ -65,6 +65,9 @@ npm test                # 全部测试组
 | `get_sector_members` | 板块成分股（板块 ETF topHoldings，含权重） |
 | `sync_sectors` | 同步全部板块 ETF 行情（约 30 天 K 线）与成分股 |
 
+`get_financials` 会在各期的字段旁返回 `fieldSources` 和 `fieldValueBases`。数值依据为
+`reported`、`restated` 或 `unknown`，用于标明胜出来源中的数值类型，不代表该数值在当时已经可知。
+
 ## 统一比率指标
 
 Yahoo 与 Investing.com 的字段命名不同，部分百分比字段的单位也不同。同步与查询层会先把常用别名归一为稳定的公开 metric ID，再应用数据源优先级。例如：`pe_ttm`、`pe_forward`、`ps_ttm`、`pb_mrq`、`net_margin_pct_ttm`、`gross_margin_pct_ttm`、`operating_margin_pct_ttm`、`roe_pct_ttm`、`roa_pct_ttm`、`dividend_yield_pct_ann`、`payout_ratio_pct_ttm`。

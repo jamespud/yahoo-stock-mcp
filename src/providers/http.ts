@@ -1,7 +1,8 @@
 import { config } from "../config.js";
-import { ProxyAgent } from "undici";
+// Keep fetch and its dispatcher on the same Undici API across Node versions.
+import { fetch, ProxyAgent, type RequestInit, type Response } from "undici";
 
-const dispatcher: any = config.proxyUrl ? new ProxyAgent(config.proxyUrl) : undefined;
+const dispatcher = config.proxyUrl ? new ProxyAgent(config.proxyUrl) : undefined;
 
 const SENSITIVE_QUERY_PARAMS = new Set(["crumb"]);
 
@@ -47,7 +48,7 @@ export async function applyRateLimit(): Promise<void> {
 }
 
 /**
- * Node fetch with the optional HTTP(S) proxy and the process-wide request limiter applied.
+ * Undici fetch with the optional HTTP(S) proxy and the process-wide request limiter applied.
  * Yahoo and Investing Node transport therefore share the same request-start spacing.
  */
 export async function httpFetch(url: string, init: RequestInit = {}): Promise<Response> {

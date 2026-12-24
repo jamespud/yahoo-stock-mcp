@@ -263,7 +263,7 @@ export async function getFinancials(symbol: string, statementType?: string, peri
   if (statementType) { cond.push("statement_type = ?"); params.push(statementType.toUpperCase()); }
   if (periodType) { cond.push("period_type = ?"); params.push(periodType.toUpperCase()); }
   const rows = await query<any[]>(
-    `SELECT statement_type, period_type, period_end, field_name, value, currency, source
+    `SELECT statement_type, period_type, period_end, field_name, value, currency, source, value_basis
      FROM financial_statements WHERE ${cond.join(" AND ")}
      ORDER BY period_end DESC, field_name LIMIT ${Math.max(1, Math.min(limit * 40, 5000))}`,
     params
@@ -278,10 +278,12 @@ export async function getFinancials(symbol: string, statementType?: string, peri
       periodEnd: r.period_end,
       fields: {},
       fieldSources: {},
+      fieldValueBases: {},
       source: r.source,
     };
     entry.fields[r.field_name] = r.value;
     entry.fieldSources[r.field_name] = r.source;
+    entry.fieldValueBases[r.field_name] = r.value_basis ?? "unknown";
     if (entry.source !== r.source) entry.source = "mixed";
     pivoted.set(key, entry);
   }

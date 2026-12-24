@@ -1,17 +1,22 @@
 // Live provider contract canary. Intentionally uses real upstream network calls and no database.
 import { fetchInvestingSnapshot, isInvestingAvailabilityError } from "../src/providers/investing.js";
+import { httpJson } from "../src/providers/http.js";
 import {
   fetchYahooBars,
   fetchYahooFundamentals,
+  fetchYahooIntradayBars,
   fetchYahooNews,
   fetchYahooOptionChain,
   fetchYahooSummary,
   yahooNum,
 } from "../src/providers/yahoo.js";
+import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 const SYMBOL = "AAPL";
+const CHART_HOST = "https://query1.finance.yahoo.com";
 const FUNDAMENTAL_TYPES = [
   "annualTotalRevenue",
+  "quarterlyTotalRevenue",
   "annualTotalAssets",
   "annualTotalLiabilitiesNetMinorityInterest",
   "annualOperatingCashFlow",
@@ -35,6 +40,71 @@ function utcDateDaysAgo(days: number): string {
   const date = new Date();
   date.setUTCDate(date.getUTCDate() - days);
   return date.toISOString().slice(0, 10);
+}
+
+const runDay = new Date();
+const INTRADAY_END = Math.floor(
+  Date.UTC(runDay.getUTCFullYear(), runDay.getUTCMonth(), runDay.getUTCDate()) / 1000
+);
+const INTRADAY_START = INTRADAY_END - 7 * 86400;
+const dateFromSeconds = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
+const INTRADAY_FROM = dateFromSeconds(INTRADAY_START);
+
+function revenueDetail(fields: Awaited<ReturnType<typeof fetchYahooFundamentals>>): string {
+  return (["ANNUAL", "QUARTERLY"] as const).map((periodType) => {
+    const rows = fields.filter(
+      (field) =>
+        field.statementType === "INCOME" &&
+        field.periodType === periodType &&
+        field.fieldName === "Total Revenue"
+    );
+    const latest = rows.map((field) => field.periodEnd).sort().at(-1) ?? "none";
+    const bases = [...new Set(rows.map((field) => field.valueBasis ?? "unknown"))].sort().join("+") || "none";
+    return `${periodType.toLowerCase()}=count:${rows.length},latest:${latest},basis:${bases}`;
+  }).join(" ");
+}
+
+async function independentIntradayReference(
+  symbol: string,
+  interval: "1m" | "5m",
+  start: number,
+  end: number
+): Promise<Awaited<ReturnType<typeof fetchYahooIntradayBars>>> {
+  const params = new URLSearchParams({
+    interval,
+    period1: String(start),
+    period2: String(end),
+    includePrePost: "false",
+  });
+  const raw = await httpJson<any>(
+    `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?${params.toString()}`
+  );
+  if (raw.chart?.error) throw new Error(`Yahoo reference chart error: ${raw.chart.error.description}`);
+  const result = raw.chart?.result?.[0];
+  if (!result) throw new Error("Yahoo reference chart is missing result");
+  const timestamps = result.timestamp ?? [];
+  if (!Array.isArray(timestamps)) throw new Error("Yahoo reference chart has invalid timestamps");
+  const quote = result.indicators?.quote?.[0];
+  if (timestamps.length > 0 && (!quote || typeof quote !== "object")) {
+    throw new Error("Yahoo reference chart is missing quote");
+  }
+  const bars = [];
+  for (let index = 0; index < timestamps.length; index++) {
+    const ts = timestamps[index];
+    const close = quote?.close?.[index];
+    if (!Number.isSafeInteger(ts) || ts < start || ts >= end) continue;
+    if (typeof close !== "number" || !Number.isFinite(close)) continue;
+    bars.push({
+      ts: new Date(ts * 1000).toISOString().slice(0, 19) + "Z",
+      open: quote.open?.[index] ?? null,
+      high: quote.high?.[index] ?? null,
+      low: quote.low?.[index] ?? null,
+      close,
+      volume: quote.volume?.[index] ?? null,
+      source: "yahoo",
+    });
+  }
+  return bars;
 }
 
 async function check(name: string, run: () => Promise<string>): Promise<void> {
@@ -81,6 +151,7 @@ await check("yahoo.quoteSummary", async () => {
 
 await check("yahoo.fundamentals", async () => {
   const fields = await fetchYahooFundamentals(SYMBOL, FUNDAMENTAL_TYPES);
+  assertRevenueCoverage(fields);
   const counts = {
     INCOME: fields.filter((field) => field.statementType === "INCOME").length,
     BALANCE: fields.filter((field) => field.statementType === "BALANCE").length,
@@ -99,8 +170,22 @@ await check("yahoo.fundamentals", async () => {
     "all fundamentals observations are zero"
   );
 
-  return `rows=${fields.length} INCOME=${counts.INCOME} BALANCE=${counts.BALANCE} CASHFLOW=${counts.CASHFLOW}`;
+  return `rows=${fields.length} INCOME=${counts.INCOME} BALANCE=${counts.BALANCE} CASHFLOW=${counts.CASHFLOW} ${revenueDetail(fields)}`;
 });
+
+for (const symbol of [SYMBOL, "0700.HK"]) {
+  for (const interval of ["1m", "5m"] as const) {
+    await check(`yahoo.intraday.${interval}.${symbol}`, async () => {
+      const reference = await independentIntradayReference(symbol, interval, INTRADAY_START, INTRADAY_END);
+      // Exercise the live sync window, comparing only the seven completed UTC days.
+      const live = await fetchYahooIntradayBars(symbol, interval, INTRADAY_FROM);
+      const actual = live.filter((bar) => Date.parse(bar.ts) < INTRADAY_END * 1000);
+      assertIntradayParity(reference, actual);
+      return `contract=pass reference=${reference.length} actual=${actual.length} live=${live.length} ` +
+        `first=${actual[0].ts} last=${actual.at(-1)!.ts}`;
+    });
+  }
+}
 
 await check("yahoo.options", async () => {
   const chain = await fetchYahooOptionChain(SYMBOL);
@@ -111,7 +196,11 @@ await check("yahoo.options", async () => {
 
 await check("yahoo.news", async () => {
   const news = await fetchYahooNews(SYMBOL, 3);
-  return `request-ok items=${news.length}`;
+  requireContract(news.length <= 3, `fetchYahooNews returned ${news.length} items for newsCount=3`);
+  const params = new URLSearchParams({ q: SYMBOL, newsCount: "3" });
+  const raw = await httpJson<any>(`${CHART_HOST}/v1/finance/search?${params.toString()}`);
+  assertNewsLimit(raw, 3);
+  return `products=${news.length} raw=${raw.news.length} newsCount=3`;
 });
 
 // Investing availability is environment-dependent. Fetch/network access failures are DEGRADED,

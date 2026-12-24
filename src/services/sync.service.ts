@@ -28,7 +28,7 @@ import {
   fetchYahooOptions,
   fetchYahooSummary,
 } from "../providers/yahoo.js";
-import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, IntradayBar, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
+import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
 
 interface InstrumentRow {
   id: number;
@@ -87,6 +87,28 @@ export interface SyncComponentResult {
   error?: string;
 }
 export type SyncStatus = "success" | "partial" | "failed";
+
+export function missingEquityRevenueSeries(
+  quoteType: unknown,
+  fields: FinancialField[]
+): string[] {
+  if (quoteType !== "EQUITY") return [];
+  const periods = new Set(fields.map((field) => field.periodType));
+  if (periods.size === 0) return ["annualTotalRevenue", "quarterlyTotalRevenue"];
+
+  const missing: string[] = [];
+  const hasRevenue = (periodType: FinancialField["periodType"]) => fields.some(
+    (field) =>
+      field.statementType === "INCOME" &&
+      field.periodType === periodType &&
+      field.fieldName === "Total Revenue" &&
+      field.value != null &&
+      Number.isFinite(field.value)
+  );
+  if (periods.has("ANNUAL") && !hasRevenue("ANNUAL")) missing.push("annualTotalRevenue");
+  if (periods.has("QUARTERLY") && !hasRevenue("QUARTERLY")) missing.push("quarterlyTotalRevenue");
+  return missing;
+}
 
 export function summarizeSyncStatus(components: Record<string, SyncComponentResult>): SyncStatus {
   const attempted = Object.values(components).filter((c) => c.status !== "skipped");
@@ -417,16 +439,17 @@ export async function saveFinancials(
 ): Promise<void> {
   const observed = fields.filter((f) => f.value != null);
   if (observed.length === 0) return;
-  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency"]);
+  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis"]);
   const stmtColumns =
-    "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source";
+    "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source, value_basis";
   const stmts = observed.map((f) => ({
     sql:
-      `INSERT INTO financial_statements (${stmtColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)` +
+      `INSERT INTO financial_statements (${stmtColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` +
       ` ON CONFLICT (instrument_id, statement_type, period_type, period_end, field_name)` +
       ` DO UPDATE SET ${keep.sql}`,
     params: [
       instrumentId, f.statementType, f.periodType, f.periodEnd, f.fieldName, f.value, f.currency, f.source,
+      f.valueBasis ?? "unknown",
       ...keep.params,
     ],
     decimals: [{ index: 5, column: "financial_statements.value" }],
@@ -833,9 +856,9 @@ async function syncInvestingCalendar(instrument: InstrumentRow, nextEarningsDate
 
 /** Sync intraday bars into intraday_bars (Yahoo chart API). */
 async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInterval, days = 7): Promise<number> {
-  const today = new Date().toISOString().slice(0, 10);
   const from = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-  const bars: IntradayBar[] = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from, today);
+  // An explicit end date includes its entire UTC day. Stop at now for a live sync.
+  const bars = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from);
   if (!bars.length) return 0;
   const intradayCols = "instrument_id, ts, bar_interval, open, high, low, close, volume, source";
   const intradayUpd = upsertUpdates(["open", "high", "low", "close", "volume"]);
@@ -1095,7 +1118,19 @@ export async function syncOne(
       "quarterlyTotalRevenue", "quarterlyNetIncome", "quarterlyTotalAssets",
     ]);
     await saveFinancials(instrument.id, yahooFinancials);
-    components.yahooFundamentals = { status: "ok", count: yahooFinancials.length };
+    const missingRevenue = missingEquityRevenueSeries(
+      summary?.modules.quoteType?.quoteType,
+      yahooFinancials
+    );
+    if (missingRevenue.length > 0) {
+      failed(
+        "yahooFundamentals",
+        new Error(`missing Total Revenue series: ${missingRevenue.join(", ")}`)
+      );
+      components.yahooFundamentals.count = yahooFinancials.length;
+    } else {
+      components.yahooFundamentals = { status: "ok", count: yahooFinancials.length };
+    }
   } catch (e) {
     failed("yahooFundamentals", e);
   }

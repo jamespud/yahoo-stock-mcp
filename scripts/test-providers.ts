@@ -1,4 +1,5 @@
 // Provider/config tests: no DB and no external network.
+import "./offline-providers.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -510,6 +511,32 @@ assert.equal(
   "fundamentals request should preserve the requested series list"
 );
 
+const revenueUrl = new URL(
+  buildYahooFundamentalsUrl(
+    "AAPL",
+    ["annualTotalRevenue", "quarterlyTotalRevenue", "annualTotalRevenue"],
+    Date.UTC(2026, 8, 21, 12, 0, 0)
+  )
+);
+assert.equal(revenueUrl.searchParams.get("period1"), "0");
+assert.equal(
+  revenueUrl.searchParams.get("type"),
+  "annualTotalRevenue,quarterlyTotalRevenue,EQ2CG_12M,EQ2CG_3M",
+  "revenue requests should deduplicate old keys and append only the matching modern period keys"
+);
+const alreadyExpandedRevenueUrl = new URL(
+  buildYahooFundamentalsUrl(
+    "AAPL",
+    ["EQ2CG_12M", "annualTotalRevenue", "EQ2CG_12M"],
+    Date.UTC(2026, 8, 21, 12, 0, 0)
+  )
+);
+assert.equal(
+  alreadyExpandedRevenueUrl.searchParams.get("type"),
+  "EQ2CG_12M,annualTotalRevenue",
+  "existing modern keys should keep their order and only matches for requested periods should be appended"
+);
+
 const currentOperatingCashFlow = extractRatiosFromSummary(
   {
     financialData: {
@@ -667,6 +694,7 @@ assert.deepEqual(
       value: 416161000000,
       currency: "USD",
       source: "yahoo",
+      valueBasis: "reported",
     },
   ],
   "requested fundamentals series should parse as before"
@@ -688,6 +716,79 @@ assert.deepEqual(
   ),
   [],
   "present but empty requested series should remain a legitimate empty result"
+);
+
+assert.deepEqual(
+  parseYahooFundamentalsResponse(
+    {
+      timeseries: {
+        result: [
+          {
+            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue"] },
+            annualTotalRevenue: [
+              { asOfDate: "2026-09-30", reportedValue: { raw: 478834000000 }, currencyCode: "USD" },
+            ],
+            EQ2CG_12M: [
+              { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 478834000000 }, currencyCode: "USD" },
+            ],
+            EQ2CG_3M: [
+              { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 114477000000 }, currencyCode: "USD" },
+            ],
+          },
+        ],
+      },
+    },
+    ["annualTotalRevenue", "quarterlyTotalRevenue"]
+  ),
+  [
+    {
+      statementType: "INCOME",
+      periodType: "ANNUAL",
+      periodEnd: "2026-09-30",
+      fieldName: "Total Revenue",
+      value: 478834000000,
+      currency: "USD",
+      source: "yahoo",
+      valueBasis: "reported",
+    },
+    {
+      statementType: "INCOME",
+      periodType: "QUARTERLY",
+      periodEnd: "2026-09-30",
+      fieldName: "Total Revenue",
+      value: 114477000000,
+      currency: "USD",
+      source: "yahoo",
+      valueBasis: "restated",
+    },
+  ],
+  "same-day annual and quarterly revenue should preserve reported and restated bases separately"
+);
+
+assert.deepEqual(
+  parseYahooFundamentalsResponse(
+    {
+      timeseries: {
+        result: [
+          {
+            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue"] },
+            EQ2CG_12M: [
+              { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 478834000000 }, currencyCode: "USD" },
+            ],
+            EQ2CG_3M: [
+              { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 114477000000 }, currencyCode: "USD" },
+            ],
+          },
+        ],
+      },
+    },
+    ["annualTotalRevenue", "quarterlyTotalRevenue"]
+  ).map((x) => [x.periodType, x.value, x.valueBasis]).sort(),
+  [
+    ["ANNUAL", 478834000000, "restated"],
+    ["QUARTERLY", 114477000000, "restated"],
+  ],
+  "meta-only legacy revenue should fall back to the restated modern series"
 );
 
 assert.throws(

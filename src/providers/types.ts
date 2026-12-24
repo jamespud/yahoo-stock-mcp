@@ -18,6 +18,8 @@ export interface Bar {
   source: string;
 }
 
+export type FinancialValueBasis = "reported" | "restated" | "unknown";
+
 export interface FinancialField {
   statementType: "INCOME" | "BALANCE" | "CASHFLOW";
   periodType: "ANNUAL" | "QUARTERLY" | "LTM";
@@ -26,6 +28,7 @@ export interface FinancialField {
   value: number | null;
   currency: string;
   source: string;
+  valueBasis?: FinancialValueBasis;
 }
 
 export interface RatioValue {
