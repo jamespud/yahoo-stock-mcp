@@ -334,6 +334,26 @@ async function main() {
       }
     }
 
+    case "db:import-yahoo":
+      if (help) {
+        printHelp("db:import-yahoo");
+        return;
+      }
+      {
+        const source = args[1] && args[1].startsWith("--source") ? args[2] : undefined;
+        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        if (!source || !target) {
+          console.error("db:import-yahoo requires --source <file> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { importV5 } = await import("./storage/yahoo-import.js");
+        const dryRun = args.includes("--dry-run");
+        const report = await importV5(source, target, dryRun);
+        console.log(JSON.stringify(report, null, 2));
+      }
+      break;
+
     case "db:migrate":
       if (help) {
         printHelp("db:migrate");
