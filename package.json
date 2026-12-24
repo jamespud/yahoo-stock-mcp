@@ -57,7 +57,7 @@
     "smoke": "tsx scripts/smoke.ts",
     "sync": "tsx src/cli.ts sync",
     "sync:skill-references": "node scripts/sync-skill-references.mjs",
-    "test": "npm run test:cli && npm run test:skills && npm run test:plugin && npm run test:providers && npm run test:transport && npm run test:indicators && npm run test:sqlite-bootstrap && npm run test:sqlite-values && npm run test:sqlite-upsert && npm run test:sqlite-read && npm run test:sqlite-db && npm run test:sqlite-write && npm run test:sync-writes && npm run test:sync-state && npm run test:sqlite-sync-e2e && npm run test:mcp",
+    "test": "npm run test:cli && npm run test:skills && npm run test:plugin && npm run test:providers && npm run test:transport && npm run test:indicators && npm run test:sqlite-bootstrap && npm run test:sqlite-values && npm run test:sqlite-upsert && npm run test:sqlite-read && npm run test:sqlite-db && npm run test:sqlite-write && npm run test:sync-writes && npm run test:sync-state && npm run test:sqlite-sync-e2e && npm run test:yahoo-full && npm run test:mcp",
     "test:cli": "tsx scripts/test-cli.ts",
     "test:indicators": "tsx scripts/test-indicators.ts",
     "test:mcp": "tsx scripts/test-mcp.ts",
@@ -86,7 +86,10 @@
     "test:quant-alpha-scalability": "node --test tests/quant-eval/alpha-scalability.test.mjs",
     "test:quant-alpha-research": "node scripts/quant-eval/run-alpha-research-reliability.mjs",
     "test:quant-data-validity": "node --test tests/quant-eval/alpha-data-validity.test.mjs && node scripts/quant-eval/run-alpha-data-validity.mjs",
-    "test:quant-alpha-capacity": "PYTHONPATH=$PWD/quant/src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --project quant --all-extras python scripts/quant-eval/run-alpha-capacity-profile.py"
+    "test:quant-alpha-capacity": "PYTHONPATH=$PWD/quant/src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --project quant --all-extras python scripts/quant-eval/run-alpha-capacity-profile.py",
+    "test:yahoo-full": "tsx scripts/test-yahoo-full.ts && node --import tsx --test scripts/test-yahoo-repair.ts scripts/test-yahoo-safety.ts scripts/test-yahoo-storage-guards.ts && npm run verify:yahoo-full -- --replay",
+    "verify:yahoo-full": "tsx scripts/verify-yahoo-full.ts",
+    "verify:yahoo-matrix": "tsx scripts/verify-yahoo-matrix.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
