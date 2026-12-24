@@ -884,7 +884,7 @@ async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInt
 
 export async function syncOne(
   symbol: string,
-  opts: { full: boolean; intraday?: IntradayInterval | null }
+  opts: { full: boolean; intraday?: IntradayInterval | null; skipYahoo?: boolean }
 ): Promise<{
   symbol: string;
   status: SyncStatus;
@@ -920,7 +920,7 @@ export async function syncOne(
   };
 
   // 1. bars
-  try {
+  if (!opts.skipYahoo) try {
     const from = opts.full ? config.barsStartDate : await incrementalBarsStart(instrument.id);
     result.bars = await syncBars(instrument, from, today);
     result.barSource = "yahoo";
@@ -930,7 +930,7 @@ export async function syncOne(
   }
 
   // 2. yahoo summary (quote, ratios, dividends, forecast, holders)
-  const summary = await fetchYahooSummary(instrument.yahoo_symbol ?? symbol)
+  const summary = opts.skipYahoo ? null : await fetchYahooSummary(instrument.yahoo_symbol ?? symbol)
     .catch((e) => {
       failed("yahooSummary", e);
       return null;
@@ -1110,7 +1110,7 @@ export async function syncOne(
   }
 
   // 4. financial statements from yahoo fundamentals (unauthenticated, structured)
-  try {
+  if (!opts.skipYahoo) try {
     const fetched = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol);
     const blocked = await query<{series_key:string}[]>(
       "SELECT DISTINCT series_key FROM yahoo_field_mappings WHERE ambiguous=1 AND series_key IN ('EQT07_12M','EQT07_3M')", []);
@@ -1135,7 +1135,7 @@ export async function syncOne(
   }
 
   // 5. news
-  try {
+  if (!opts.skipYahoo) try {
     const news = await fetchYahooNews(instrument.yahoo_symbol ?? symbol, config.newsCount);
     await saveNews(instrument.id, news);
     result.news = news.length;
@@ -1145,7 +1145,7 @@ export async function syncOne(
   }
 
   // 6. options (snapshot of near-term chain)
-  try {
+  if (!opts.skipYahoo) try {
     const legs = await fetchYahooOptions(instrument.yahoo_symbol ?? symbol);
     await saveYahooOptionsSnapshot(instrument.id, legs);
     result.options = legs.length;
@@ -1155,7 +1155,7 @@ export async function syncOne(
   }
 
   // 6.5 intraday bars (optional)
-  if (opts.intraday) {
+  if (opts.intraday && !opts.skipYahoo) {
     try {
       result.intraday = await syncIntradayBars(instrument, opts.intraday);
       components.intraday = { status: "ok", count: result.intraday };

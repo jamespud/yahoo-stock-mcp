@@ -16,7 +16,9 @@ function numericText(value: unknown): string | null {
 
 function ensureInstrument(db: SqliteConnection["db"], symbol: string, profile: Record<string, any> = {}): number {
   const normalized = symbol.trim().toUpperCase();
-  const existing = db.prepare("SELECT id FROM instruments WHERE symbol = ?").get(normalized) as any;
+  const existing = db.prepare(
+    "SELECT id FROM instruments WHERE symbol = ? OR yahoo_symbol = ? ORDER BY CASE WHEN symbol = ? THEN 0 ELSE 1 END LIMIT 1"
+  ).get(normalized, normalized, normalized) as any;
   if (existing) {
     if (profile.longName || profile.shortName || profile.currency || profile.fullExchangeName) {
       db.prepare(
@@ -51,12 +53,17 @@ function ensureInstrument(db: SqliteConnection["db"], symbol: string, profile: R
 function projectQuote(db: SqliteConnection["db"], data: any): boolean {
   const quote = data?.quoteResponse?.result?.[0];
   if (!quote || typeof quote.symbol !== "string" || !quote.symbol.trim()) return false;
-  ensureInstrument(db, quote.symbol, {
+  const id = ensureInstrument(db, quote.symbol, {
     longName: quote.longName,
     shortName: quote.shortName,
     currency: quote.currency,
     fullExchangeName: quote.fullExchangeName,
   });
+  db.prepare(
+    `INSERT INTO sync_state(instrument_id,last_quote_at,updated_at)
+     VALUES (?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT(instrument_id) DO UPDATE SET last_quote_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`
+  ).run(id);
   return true;
 }
 
@@ -99,9 +106,9 @@ function projectFinancials(db: SqliteConnection["db"], data: any, capture: any):
   try {
     fields = parseYahooFundamentalsResponse(data, types, Number(query.period2) || Math.floor(Date.now() / 1000));
   } catch {
-    return false;
+    return true;
   }
-  if (!fields.length) return false;
+  if (!fields.length) return true;
   const instrumentId = ensureInstrument(db, symbol);
   const stmt = db.prepare(
     `INSERT INTO financial_statements
@@ -129,26 +136,31 @@ function projectFinancials(db: SqliteConnection["db"], data: any, capture: any):
 
 function projectChart(db: SqliteConnection["db"], data: any, capture: any): boolean {
   const result = data?.chart?.result?.[0];
-  const symbol = result?.meta?.symbol;
+  const symbol = result?.meta?.symbol ?? (String(capture.scope_key ?? "").startsWith("symbol:")
+    ? String(capture.scope_key).slice(7)
+    : "");
   const timestamps = result?.timestamp;
   const quotes = result?.indicators?.quote?.[0];
   if (typeof symbol !== "string" || !symbol.trim() || !Array.isArray(timestamps) || !quotes) return false;
-  const instrumentId = ensureInstrument(db, symbol, { currency: result.meta.currency });
+  const instrumentId = ensureInstrument(db, symbol, { currency: result?.meta?.currency });
   const query = JSON.parse(String(capture.query_json ?? "{}"));
   const interval = String(query.interval ?? String(capture.variant ?? "").split(":")[0] ?? "1d");
   const daily = ["1d", "5d", "1wk", "1mo", "3mo"].includes(interval);
   const adj = result?.indicators?.adjclose?.[0]?.adjclose;
+  let latestDate: string | null = null;
   for (let i = 0; i < timestamps.length; i++) {
     const ts = Number(timestamps[i]);
     if (!Number.isFinite(ts)) continue;
     const iso = new Date(ts * 1000).toISOString();
-    const open = numericText(quotes.open?.[i]);
-    const high = numericText(quotes.high?.[i]);
-    const low = numericText(quotes.low?.[i]);
     const close = numericText(quotes.close?.[i]);
+    if (!close) continue;
+    const open = numericText(quotes.open?.[i]) ?? close;
+    const high = numericText(quotes.high?.[i]) ?? close;
+    const low = numericText(quotes.low?.[i]) ?? close;
     const volume = Number.isFinite(quotes.volume?.[i]) ? Math.trunc(Number(quotes.volume[i])) : null;
-    if (!open || !high || !low || !close) continue;
     if (daily) {
+      const tradeDate = iso.slice(0, 10);
+      if (!latestDate || tradeDate > latestDate) latestDate = tradeDate;
       db.prepare(
         `INSERT INTO daily_bars(instrument_id,trade_date,open,high,low,close,adj_close,volume,source)
          VALUES (?,?,?,?,?,?,?,?, 'yahoo')
@@ -165,16 +177,25 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: any): bool
       ).run(instrumentId, iso, interval, open, high, low, close, volume);
     }
   }
+  if (latestDate) {
+    db.prepare(
+      `INSERT INTO sync_state(instrument_id,last_bar_date,updated_at)
+       VALUES (?,?,CURRENT_TIMESTAMP)
+       ON CONFLICT(instrument_id) DO UPDATE SET last_bar_date=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP`
+    ).run(instrumentId, latestDate);
+  }
   return true;
 }
 
 async function projectCapture(db: SqliteConnection["db"], runId: string, capture: any): Promise<boolean> {
+  const status = Number(capture.http_status);
+  if (status < 200 || status >= 300) return true;
   const body = (await readCaptureBody(db, runId, String(capture.id))).toString("utf8");
   let data: any;
   try {
     data = JSON.parse(body);
   } catch {
-    return false;
+    return true;
   }
   if (capture.dataset === "quote") return projectQuote(db, data);
   if (capture.dataset === "summary") return projectSummary(db, data);

@@ -76,7 +76,7 @@ async function testYahooSync() {
       const url = new URL(raw);
       if (url.hostname === "fc.yahoo.com") return new Response("", { headers: { "set-cookie": "test=1" } });
       if (url.pathname.endsWith("getcrumb")) return new Response("test");
-      if (url.pathname.includes("/chart/") && !url.searchParams.has("events")) {
+      if (url.pathname.includes("/chart/")) {
         return Response.json({ chart: { result: [{ timestamp: [Number(url.searchParams.get("period1"))],
           indicators: { quote: [{ close: [42], volume: [100] }] } }] } });
       }
@@ -173,8 +173,7 @@ async function testYahooSync() {
       assert.equal(Number((await getBars("LOCAL", "1d"))?.[0].close), 42);
       assert.equal(Number((await getFinancials("LOCAL"))?.periods[0].fields["Total Revenue"]), 123);
       const after = readFileSync(log, "utf8");
-      assert.match(after, /chart\/REMOTE\?interval=1d&period1=946684800&/, "full history survives resume");
-      assert.match(after, /chart\/REMOTE\?interval=5m&[^\n]*includePrePost=false(?:\n|$)/, "5m survives resume");
+      assert.doesNotMatch(after, /chart\/REMOTE\?interval=1d&period1=946684800&/, "compatibility must not repeat Yahoo history fetch");
       const repeated = await report("--resume", result.runId);
       assert.deepEqual(repeated.compatibility.results, result.compatibility.results);
       assert.equal(readFileSync(log, "utf8"), after, "terminal resume must not repeat legacy sync");

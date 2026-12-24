@@ -4,7 +4,9 @@ import { pathToFileURL } from "node:url";
 import type { RunReport } from "../providers/yahoo-contracts.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
 import { getYahooRun, acquireYahooRun, releaseYahooRun } from "../storage/yahoo-full.js";
-import { syncOne, summarizeBatchSyncStatus, type IntradayInterval, type BatchSyncItemResult } from "./sync.service.js";
+import { summarizeBatchSyncStatus, type IntradayInterval, type BatchSyncItemResult } from "./sync.service.js";
+import { project } from "./yahoo-project.js";
+import { syncOne } from "./sync.service.js";
 
 type Mode = "all" | "compact";
 interface Target {
@@ -93,17 +95,24 @@ async function projectRegistered(runId: string, results: BatchSyncItemResult[]) 
     WHERE run_id=? AND instrument_id=? AND status IN ('pending','running')`);
   const finish = db.prepare("UPDATE yahoo_compat_sync SET status=? WHERE run_id=? AND instrument_id=?");
   const current = db.prepare("SELECT status FROM yahoo_compat_sync WHERE run_id=? AND instrument_id=?");
-  const registered = db.prepare("SELECT 1 FROM instruments WHERE id=? AND symbol=?");
+  const registered = db.prepare("SELECT symbol, COALESCE(NULLIF(yahoo_symbol,''), symbol) AS yahoo_symbol FROM instruments WHERE id=? AND symbol=?");
   for (const row of rows) {
     const id = row.instrument_id;
     if (claim.run(runId, id).changes) {
       let status: BatchSyncItemResult["status"] = "failed";
-      if (registered.get(id, row.symbol)) {
+      const instrument = registered.get(id, row.symbol) as any;
+      if (instrument) {
         try {
-          const result = await syncOne(row.symbol, { full: Boolean(row.full_sync), intraday: row.intraday });
-          status = result.status;
+          const yahooSymbol = String(instrument.yahoo_symbol ?? instrument.symbol ?? row.symbol);
+          const result = await project(db, runId, `symbol:${yahooSymbol.toUpperCase()}`);
+          if (result.status === "failed") {
+            status = "failed";
+          } else {
+            const investing = await syncOne(row.symbol, { full: false, skipYahoo: true });
+            status = investing.status;
+          }
         } catch (error) {
-          console.error(`[${row.symbol}] compatibility sync failed`, error);
+          console.error(`[${row.symbol}] compatibility projection failed`, error);
         }
       }
       finish.run(status, runId, id);
