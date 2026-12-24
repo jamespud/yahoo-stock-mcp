@@ -92,9 +92,11 @@ export async function probe(market: string, options: RunYahooOptions = {}): Prom
           break;
         }
       } catch (error) {
-        failed = true;
+        const message = String(error instanceof Error ? error.message : error);
+        const restricted = /\b(?:401|403|451)\b|unauthorized|forbidden|crumb HTTP 40[13]/i.test(message);
+        if (!restricted) failed = true;
         checks.push({ variant: task.variant, status: "unverified", host: task.request.host, path: task.request.path });
-        diagnostics.push(`${task.variant}: ${String(error instanceof Error ? error.message : error)}`);
+        diagnostics.push(`${task.variant}: ${message}`);
       }
     }
   } else {

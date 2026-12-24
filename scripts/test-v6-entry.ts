@@ -23,6 +23,12 @@ test("same_manifest_same_contract", async () => {
     const probeResult = await probe("US");
     assert.equal(probeResult.status, "unverified");
     assert.equal(probeResult.businessWrites, 0);
+    const restricted = await probe("US", {
+      transport: { capture: async () => { throw new Error("yahoo: crumb HTTP 403"); } } as any,
+      maxRequests: 1,
+    });
+    assert.equal(restricted.status, "limited");
+    assert.equal(restricted.businessWrites, 0);
 
     const dbPath = resolve(tmp, "analytics.db");
     const conn = openDatabase(dbPath);

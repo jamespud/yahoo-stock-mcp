@@ -52,6 +52,7 @@ def test_four_queries_respect_evidence():
     assert [row["value"] for row in financials["rows"]] == ["101.25"]
     options = query(db, "g1", {**common, "query": "options"})
     assert [(row["expiry"], row["volume"]) for row in options["rows"]] == [("2025-01-17", 13), ("2025-01-17", 5)]
+    assert all(row["expiryVolume"] == 18 for row in options["rows"])
     first_page = query(db, "g1", {**common, "query": "options", "limit": 1})
     assert first_page["nextCursor"]
     with pytest.raises(ValueError, match="query filters"):

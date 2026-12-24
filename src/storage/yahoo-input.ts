@@ -23,6 +23,35 @@ export interface InputMemberRef {
   availableAt: number;
 }
 
+export interface InputQualityRef {
+  runId: string;
+  symbol: string;
+  seriesKey: string;
+  status: string;
+  httpStatus: number;
+  checkedAt: string;
+  historyEnd: number | null;
+}
+
+export interface InputVersionRef {
+  id: string;
+  entityKey: string;
+  observedAt: number;
+  availableAt: number | null;
+  revision: string | null;
+  valueText: string | null;
+  flags: string[];
+}
+
+export interface InputStandardRef {
+  runId: string;
+  instrumentId: number;
+  symbol: string;
+  fullSync: boolean;
+  intraday: string | null;
+  status: string;
+}
+
 export interface InputManifest {
   id: string;
   libraryId: string;
@@ -34,16 +63,30 @@ export interface InputManifest {
   mappingVersion: string;
   objects: InputObjectRef[];
   members: InputMemberRef[];
+  quality: InputQualityRef[];
+  versions: InputVersionRef[];
+  standard: InputStandardRef[];
   watermarks?: Array<{ scopeKey: string; dataset: string; through: number }>;
 }
 
-export function inputIdFor(libraryId: string, through: number, refs: InputObjectRef[], members: InputMemberRef[] = []): string {
+export function inputIdFor(
+  libraryId: string,
+  through: number,
+  refs: InputObjectRef[],
+  members: InputMemberRef[] = [],
+  quality: InputQualityRef[] = [],
+  versions: InputVersionRef[] = [],
+  standard: InputStandardRef[] = []
+): string {
   const payload = {
     libraryId,
     through,
     schema: 1,
     objects: [...refs].sort((a, b) => a.seq - b.seq || a.captureId.localeCompare(b.captureId)),
     members: [...members].sort((a, b) => a.market.localeCompare(b.market) || a.id.localeCompare(b.id)),
+    quality: [...quality].sort((a, b) => a.runId.localeCompare(b.runId) || a.symbol.localeCompare(b.symbol) || a.seriesKey.localeCompare(b.seriesKey)),
+    versions: [...versions].sort((a, b) => a.id.localeCompare(b.id)),
+    standard: [...standard].sort((a, b) => a.runId.localeCompare(b.runId) || a.instrumentId - b.instrumentId),
   };
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
@@ -117,9 +160,61 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
       });
     }
   }
+  const placeholders = runIds.map(() => "?").join(",");
+  const quality: InputQualityRef[] = runIds.length
+    ? (db.prepare(
+        `SELECT run_id,symbol,series_key,status,http_status,checked_at,history_end
+         FROM yahoo_field_capabilities WHERE run_id IN (${placeholders})
+         ORDER BY run_id,symbol,series_key`
+      ).all(...runIds) as any[]).map((row) => ({
+        runId: String(row.run_id),
+        symbol: String(row.symbol),
+        seriesKey: String(row.series_key),
+        status: String(row.status),
+        httpStatus: Number(row.http_status ?? 0),
+        checkedAt: String(row.checked_at),
+        historyEnd: row.history_end == null ? null : Number(row.history_end),
+      }))
+    : [];
+  const versions: InputVersionRef[] = runIds.length
+    ? (db.prepare(
+        `SELECT DISTINCT v.id,v.entity_key,v.observed_at,v.available_at,v.revision,v.value_text,v.flags_json
+         FROM yahoo_versions v
+         JOIN (
+           SELECT DISTINCT o.symbol || '|' || c.path || '|' || o.series_key || '|' || o.as_of_date || '|' ||
+                           o.period || '|' || o.currency || '|' || o.basis AS entity_key
+           FROM yahoo_observations o
+           JOIN yahoo_captures c ON c.run_id = o.run_id AND c.id = o.capture_id
+           WHERE o.run_id IN (${placeholders})
+         ) k ON k.entity_key = v.entity_key
+         ORDER BY v.id`
+      ).all(...runIds) as any[]).map((row) => ({
+        id: String(row.id),
+        entityKey: String(row.entity_key),
+        observedAt: Number(row.observed_at),
+        availableAt: row.available_at == null ? null : Number(row.available_at),
+        revision: row.revision == null ? null : String(row.revision),
+        valueText: row.value_text == null ? null : String(row.value_text),
+        flags: JSON.parse(String(row.flags_json ?? "[]")),
+      }))
+    : [];
+  const standard: InputStandardRef[] = runIds.length
+    ? (db.prepare(
+        `SELECT run_id,instrument_id,symbol,full_sync,intraday,status
+         FROM yahoo_compat_sync WHERE run_id IN (${placeholders})
+         ORDER BY run_id,instrument_id`
+      ).all(...runIds) as any[]).map((row) => ({
+        runId: String(row.run_id),
+        instrumentId: Number(row.instrument_id),
+        symbol: String(row.symbol),
+        fullSync: Number(row.full_sync) !== 0,
+        intraday: row.intraday == null ? null : String(row.intraday),
+        status: String(row.status),
+      }))
+    : [];
   const libraryId = libraryIdFor(db);
   const through = Math.max(0, ...objects.map((o) => o.seq));
-  const id = inputIdFor(libraryId, through, objects, members);
+  const id = inputIdFor(libraryId, through, objects, members, quality, versions, standard);
   const manifest: InputManifest = {
     id,
     libraryId,
@@ -131,13 +226,17 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     mappingVersion: "2026-12-24.v1",
     objects,
     members,
+    quality,
+    versions,
+    standard,
     watermarks: [...watermarks.values()].sort((a, b) => a.scopeKey.localeCompare(b.scopeKey) || a.dataset.localeCompare(b.dataset)),
   };
   withSqliteTransaction(db, () => {
     db.prepare(
       `INSERT OR IGNORE INTO yahoo_inputs
-       (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`
+       (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,
+        members_json,quality_json,versions_json,standard_json)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       id,
       libraryId,
@@ -148,7 +247,10 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
       manifest.parserVersion,
       manifest.mappingVersion,
       new Date().toISOString(),
-      JSON.stringify(manifest.members)
+      JSON.stringify(manifest.members),
+      JSON.stringify(manifest.quality),
+      JSON.stringify(manifest.versions),
+      JSON.stringify(manifest.standard)
     );
     for (const watermark of manifest.watermarks ?? []) {
       db.prepare(

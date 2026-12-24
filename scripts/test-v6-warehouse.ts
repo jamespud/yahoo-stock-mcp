@@ -125,6 +125,8 @@ test("required_analytics_is_preflighted", async () => {
     });
     assert.equal((laterOptions.rows as any[]).length, 2);
     assert.deepEqual((laterOptions.rows as any[]).map((row) => row.volume).sort((a, b) => a - b), [9, 11]);
+    assert.ok((laterOptions.rows as any[]).every((row) => row.expiryVolume === 20));
+    assert.ok((laterOptions.rows as any[]).every((row) => row.expiryQuoteCoverage === 1));
     const members = await queryWarehouse(built.id, { ...common, query: "members" });
     assert.equal((members.rows as any[])[0].symbol, "AAPL");
     const latest = await queryWarehouse("latest", { ...common, query: "members", requireLatest: true });

@@ -19,6 +19,9 @@ def input_id_for(
     schema: int,
     objects: list[dict[str, Any]],
     members: list[dict[str, Any]] | None = None,
+    quality: list[dict[str, Any]] | None = None,
+    versions: list[dict[str, Any]] | None = None,
+    standard: list[dict[str, Any]] | None = None,
 ) -> str:
     payload = {
         "libraryId": library_id,
@@ -26,6 +29,13 @@ def input_id_for(
         "schema": schema,
         "objects": sorted(objects, key=lambda item: (int(item["seq"]), str(item["captureId"]))),
         "members": sorted(members or [], key=lambda item: (str(item.get("market", "")), str(item.get("id", "")))),
+        "quality": sorted(quality or [], key=lambda item: (
+            str(item.get("runId", "")), str(item.get("symbol", "")), str(item.get("seriesKey", "")),
+        )),
+        "versions": sorted(versions or [], key=lambda item: str(item.get("id", ""))),
+        "standard": sorted(standard or [], key=lambda item: (
+            str(item.get("runId", "")), int(item.get("instrumentId", 0)),
+        )),
     }
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()[:32]
 
@@ -101,18 +111,23 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
             (input_id,),
         ).fetchall()
     ]
-    members: list[dict[str, Any]] = []
-    try:
-        member_row = conn.execute("SELECT members_json FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
-        if member_row is not None and member_row[0] is not None:
-            parsed_members = json.loads(str(member_row[0]))
-            if isinstance(parsed_members, list) and all(isinstance(item, dict) for item in parsed_members):
-                members = parsed_members
-            else:
-                raise ValueError("input members_json is invalid")
-    except sqlite3.OperationalError:
-        members = []
-    expected = input_id_for(str(raw["library_id"]), through, schema, objects, members)
+    def read_refs(column: str) -> list[dict[str, Any]]:
+        try:
+            ref_row = conn.execute(f"SELECT {column} FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return []
+        if ref_row is None or ref_row[0] is None:
+            return []
+        parsed = json.loads(str(ref_row[0]))
+        if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
+            raise ValueError(f"input {column} is invalid")
+        return parsed
+
+    members = read_refs("members_json")
+    quality = read_refs("quality_json")
+    versions = read_refs("versions_json")
+    standard = read_refs("standard_json")
+    expected = input_id_for(str(raw["library_id"]), through, schema, objects, members, quality, versions, standard)
     if expected != input_id:
         raise ValueError(f"input manifest id mismatch: {input_id}")
     for obj in objects:
@@ -142,6 +157,9 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
         "createdAt": str(raw["created_at"]),
         "objects": objects,
         "members": members,
+        "quality": quality,
+        "versions": versions,
+        "standard": standard,
         "watermarks": watermarks,
     }
 

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { flattenResponseText, YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { probe } from "../src/services/yahoo-command.js";
+import { importV5 } from "../src/storage/yahoo-import.js";
 
 export interface VerifyResult {
   exitCode: number;
@@ -21,8 +22,33 @@ function objectPath(rootPath: string, digest: string): string {
   return join(resolve(rootPath), "objects", `${digest}.gz`);
 }
 
+function directoryBytes(root: string): number {
+  if (!existsSync(root)) return 0;
+  let total = 0;
+  for (const item of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (item.isFile()) total += statSync(join(item.parentPath, item.name)).size;
+  }
+  return total;
+}
+
 export async function verifyV6(args: string[]): Promise<VerifyResult> {
-  const dbFlag = flag(args, "--db") ?? flag(args, "--target");
+  let dbFlag = flag(args, "--db") ?? flag(args, "--target");
+  const sourceFlag = flag(args, "--source");
+  let imported: Record<string, unknown> | undefined;
+  if (sourceFlag) {
+    const targetFlag = flag(args, "--target");
+    if (!targetFlag) return { exitCode: 1, results: { live: "unverified" }, gaps: ["--source requires --target"] };
+    try {
+      imported = await importV5(sourceFlag, targetFlag, false) as unknown as Record<string, unknown>;
+      dbFlag = targetFlag;
+    } catch (error) {
+      return {
+        exitCode: 1,
+        results: { live: "unverified" },
+        gaps: [`v5 import failed: ${String(error instanceof Error ? error.message : error)}`],
+      };
+    }
+  }
   let dbPath = dbFlag;
   if (dbFlag && statSync(dbFlag, { throwIfNoEntry: false })?.isDirectory()) {
     const databases = readdirSync(dbFlag, { recursive: true })
@@ -41,7 +67,7 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
   const tables = new Set(conn.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row: any) => String(row.name)));
   const required = ["yahoo_runs", "yahoo_capture_refs", "yahoo_objects", "yahoo_inputs"];
   const missingTables = required.filter((name) => !tables.has(name));
-  const results: Record<string, unknown> = { live };
+  const results: Record<string, unknown> = { live, ...(imported ? { imported } : {}) };
   const gaps: string[] = [];
   if (missingTables.length) {
     gaps.push(`missing tables: ${missingTables.join(", ")}`);
@@ -122,10 +148,15 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
     results.corruptObjects = corruptObjects;
     results.leafMismatch = leafMismatch;
     results.rankComplete = repeated === 0;
+    const warehouseBytes = directoryBytes(dbPath + "-warehouse");
+    const stagingBytes = directoryBytes(join(dbPath + "-warehouse", ".staging"));
     results.storedBytes = totalBytes;
     results.dbBytes = dbBytes;
     results.walBytes = walBytes;
     results.objectBytes = storedBytes;
+    results.warehouseBytes = warehouseBytes;
+    results.stagingBytes = stagingBytes;
+    results.totalWithWarehouseBytes = totalBytes + warehouseBytes;
     if (!runs) gaps.push("no yahoo runs");
     if (missingRefs) gaps.push(`missing object refs: ${missingRefs}`);
     if (missingCaptureMetadata) gaps.push(`missing capture metadata: ${missingCaptureMetadata}`);

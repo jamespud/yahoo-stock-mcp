@@ -268,11 +268,22 @@ def _duckdb_query(
             order_sql = ", ".join(f"{name} DESC" for name in order_columns) or "symbol DESC"
             projected = ", ".join(f'"{name}"' for name in sorted(columns))
             def eligible_relation(filter_sql: str) -> str:
-                return (
+                deduped = (
                     f"(SELECT {projected} FROM (SELECT *, ROW_NUMBER() OVER "
                     f"(PARTITION BY symbol, contract, {expiry_column} ORDER BY {order_sql}) AS __rn "
                     f"FROM {relation} WHERE {filter_sql}) WHERE __rn = 1)"
                 )
+                aggregates: list[str] = []
+                if "volume" in columns:
+                    aggregates.append(
+                        f"SUM(COALESCE(volume,0)) OVER (PARTITION BY symbol, {expiry_column}) AS expiryVolume"
+                    )
+                if {"bid", "ask"}.issubset(columns):
+                    aggregates.append(
+                        "AVG(CASE WHEN bid IS NOT NULL AND ask IS NOT NULL THEN 1.0 ELSE 0.0 END) "
+                        f"OVER (PARTITION BY symbol, {expiry_column}) AS expiryQuoteCoverage"
+                    )
+                return f"(SELECT *, {', '.join(aggregates)} FROM {deduped})" if aggregates else deduped
             eligible = eligible_relation(where_sql)
             baseline = eligible_relation(base_sql)
             total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
@@ -336,6 +347,20 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
             prior_rank = (int(prior.get("observedAt") or 0), int(prior.get("availableAt") or 0), str(prior.get("rowKey", ""))) if prior else (-1, -1, "")
             if prior is None or rank > prior_rank:
                 latest[key] = row
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in latest.values():
+            expiry = str(row.get("expiration", row.get("expiry", "")))
+            grouped.setdefault((str(row.get("symbol", "")), expiry), []).append(row)
+        for rows in grouped.values():
+            total_volume = sum(int(row.get("volume") or 0) for row in rows)
+            covered = sum(
+                1 for row in rows
+                if row.get("quoteCoverage") is True or (row.get("bid") is not None and row.get("ask") is not None)
+            )
+            coverage = covered / len(rows) if rows else None
+            for row in rows:
+                row["expiryVolume"] = total_volume
+                row["expiryQuoteCoverage"] = coverage
         decoded = sorted(latest.values(), key=lambda row: str(row.get("rowKey", "")))
     page = decoded[cursor: cursor + limit]
     next_cursor = _encode_cursor(generation_id, cursor + len(page), _cursor_binding(kind, request)) if cursor + len(page) < len(decoded) else None

@@ -140,7 +140,7 @@ try {
   const applied = applySqliteMigrations(conn);
 
   await check("baseline applies all migrations", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening"]);
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening", "0022_yahoo_input_refs"]);
   });
 
   await check("terminal schema exposes 71 canonical market, Yahoo and Alpha tables", () => {
@@ -162,7 +162,7 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 21);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 22);
   });
 
   await check("upgrade quarantines only prior Yahoo restated Total Revenue", () => {
@@ -196,7 +196,7 @@ try {
         "(instrument_id, statement_type, period_type, period_end, field_name, value, currency, source) " +
         "VALUES (1, 'INCOME', 'ANNUAL', '2025-12-31', 'Total Revenue', 123.4500, 'USD', 'yahoo')"
       ).run();
-      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening"]);
+      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening", "0022_yahoo_input_refs"]);
       assert.deepEqual(applySqliteMigrations(legacy), []);
       const legacyRow: any = legacy.db.prepare(
         "SELECT value, currency, value_basis FROM financial_statements WHERE field_name = 'Total Revenue'"

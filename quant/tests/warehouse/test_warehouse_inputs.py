@@ -30,7 +30,10 @@ def _db(tmp_path):
           parser_version TEXT NOT NULL,
           mapping_version TEXT NOT NULL,
           created_at TEXT NOT NULL,
-          members_json TEXT NOT NULL DEFAULT '[]'
+          members_json TEXT NOT NULL DEFAULT '[]',
+          quality_json TEXT NOT NULL DEFAULT '[]',
+          versions_json TEXT NOT NULL DEFAULT '[]',
+          standard_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE TABLE yahoo_input_objects (
           input_id TEXT NOT NULL REFERENCES yahoo_inputs(id) ON DELETE CASCADE,
@@ -65,7 +68,7 @@ def test_open_input_and_iter_rows(tmp_path):
         (digest, len(body), "body", root, "2026-01-01T00:00:00Z"),
     )
     conn.execute(
-        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO yahoo_inputs (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z", "[]"),
     )
     conn.execute(
@@ -91,7 +94,7 @@ def test_rejects_cross_library_tampered_and_path_escape(tmp_path):
     input_id = input_id_for("lib-1", 1, 1, objects)
     conn.execute("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)", (digest, len(body), "body", root, "2026-01-01T00:00:00Z"))
     conn.execute(
-        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO yahoo_inputs (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z", "[]"),
     )
     conn.execute(
@@ -124,7 +127,7 @@ def test_frozen_members_are_bound_into_input_id(tmp_path):
     input_id = input_id_for("lib-1", 1, 1, objects, members)
     conn.execute("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)", (digest, len(body), "body", root, "2026-01-01T00:00:00Z"))
     conn.execute(
-        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO yahoo_inputs (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1",
          "2026-01-01T00:00:00Z", json.dumps(members)),
     )
@@ -136,6 +139,50 @@ def test_frozen_members_are_bound_into_input_id(tmp_path):
     manifest = open_input(conn, "lib-1", input_id)
     assert manifest["members"] == members
     conn.execute("UPDATE yahoo_inputs SET members_json = '[]' WHERE id = ?", (input_id,))
+    conn.commit()
+    with pytest.raises(ValueError, match="id mismatch"):
+        open_input(conn, "lib-1", input_id)
+    conn.close()
+
+
+def test_quality_version_and_standard_refs_are_bound_into_input_id(tmp_path):
+    conn = _db(tmp_path)
+    body = b'{"ok":true}'
+    digest, root = _object(tmp_path, body)
+    objects = [{"captureId": "c1", "runId": "run-1", "digest": digest, "seq": 1, "dataset": "quote"}]
+    quality = [{
+        "runId": "run-1", "symbol": "AAPL", "seriesKey": "EQT07_12M", "status": "verified",
+        "httpStatus": 200, "checkedAt": "2026-01-01T00:00:00Z", "historyEnd": 1700000000,
+    }]
+    versions = [{
+        "id": "v1", "entityKey": "AAPL|/fixture|EQT07_12M|2024-09-30|12M|USD|restated",
+        "observedAt": 1700000000000, "availableAt": 1700000000000, "revision": "digest-1",
+        "valueText": "101", "flags": [],
+    }]
+    standard = [{
+        "runId": "run-1", "instrumentId": 1, "symbol": "AAPL", "fullSync": True,
+        "intraday": None, "status": "success",
+    }]
+    input_id = input_id_for("lib-1", 1, 1, objects, [], quality, versions, standard)
+    conn.execute("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)", (digest, len(body), "body", root, "2026-01-01T00:00:00Z"))
+    conn.execute(
+        """INSERT INTO yahoo_inputs
+           (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,
+            created_at,members_json,quality_json,versions_json,standard_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1",
+         "2026-01-01T00:00:00Z", "[]", json.dumps(quality), json.dumps(versions), json.dumps(standard)),
+    )
+    conn.execute(
+        "INSERT INTO yahoo_input_objects VALUES (?,?,?,?,?,?,?)",
+        (input_id, "run-1", "c1", digest, 1, "quote", "2026-01-01T00:00:00Z"),
+    )
+    conn.commit()
+    manifest = open_input(conn, "lib-1", input_id)
+    assert manifest["quality"] == quality
+    assert manifest["versions"] == versions
+    assert manifest["standard"] == standard
+    conn.execute("UPDATE yahoo_inputs SET versions_json = '[]' WHERE id = ?", (input_id,))
     conn.commit()
     with pytest.raises(ValueError, match="id mismatch"):
         open_input(conn, "lib-1", input_id)
