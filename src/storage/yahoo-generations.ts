@@ -31,7 +31,8 @@ export function publishGeneration(db: any, jobId: string, inputId: string, expec
   const id = "gen-" + createHash("sha256")
     .update(`${jobId}:${inputId}:${expectedParent ?? "root"}:${Date.now()}:${randomUUID()}`)
     .digest("hex").slice(0, 16);
-  const through = Number((/^input-(\d+)$/.exec(inputId) ?? [])[1] ?? 0);
+  const inputManifest = db.prepare("SELECT through FROM yahoo_inputs WHERE id = ?").get(inputId) as any;
+  const through = Number(inputManifest?.through ?? (/^input-(\d+)$/.exec(inputId) ?? [])[1] ?? 0);
   withSqliteTransaction(db, () => {
     const latest = db.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get();
     if (expectedParent !== null && (!latest || String(latest.id) !== expectedParent)) throw new Error("STALE_PARENT");

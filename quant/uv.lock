@@ -930,6 +930,9 @@ options = [
 theta = [
     { name = "httpx" },
 ]
+warehouse = [
+    { name = "duckdb" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -940,6 +943,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "duckdb", marker = "extra == 'alpha'", specifier = ">=1.3,<2" },
+    { name = "duckdb", marker = "extra == 'warehouse'", specifier = ">=1.3,<2" },
     { name = "exchange-calendars", specifier = "==4.13.2" },
     { name = "httpx", marker = "extra == 'theta'", specifier = ">=0.28,<1" },
     { name = "lightgbm", marker = "extra == 'alpha'", specifier = ">=4.5,<5" },
@@ -952,7 +956,7 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'alpha'", specifier = ">=1.5,<2" },
     { name = "scipy", marker = "extra == 'alpha'", specifier = ">=1.13,<2" },
 ]
-provides-extras = ["options", "alpha", "theta"]
+provides-extras = ["warehouse", "options", "alpha", "theta"]
 
 [package.metadata.requires-dev]
 dev = [
