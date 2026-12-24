@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -201,6 +202,7 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
                     "lastPrice": _finite(leg.get("lastPrice")),
                     "bid": _finite(leg.get("bid")),
                     "ask": _finite(leg.get("ask")),
+                    "quoteCoverage": _finite(leg.get("bid")) is not None and _finite(leg.get("ask")) is not None,
                     "volume": int(_finite(leg.get("volume")) or 0) if _finite(leg.get("volume")) is not None else None,
                     "openInterest": int(_finite(leg.get("openInterest")) or 0) if _finite(leg.get("openInterest")) is not None else None,
                     "impliedVolatility": _finite(leg.get("impliedVolatility")),
@@ -317,36 +319,73 @@ def _extract_news(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[st
     return records
 
 
-def _members(conn: sqlite3.Connection, run_ids: list[str]) -> list[dict[str, Any]]:
-    if not run_ids:
-        return []
-    placeholders = ",".join("?" for _ in run_ids)
-    rows = conn.execute(
-        f"""SELECT m.version_id,m.id,m.symbol,m.market,m.exchange,m.asset,m.first_seen,m.valid_until,
-                   v.created_at
-            FROM yahoo_members m
-            JOIN yahoo_member_versions v ON v.id = m.version_id
-            WHERE v.run_id IN ({placeholders})""",
-        run_ids,
-    ).fetchall()
+def _members(
+    conn: sqlite3.Connection,
+    run_ids: list[str],
+    frozen: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for version_id, member_id, symbol, market, exchange, asset, first_seen, valid_until, created_at in rows:
-        observed_at = _iso_ms(str(created_at)) or int(first_seen)
+    if frozen is not None:
+        source = [
+            {
+                "version_id": item.get("versionId"),
+                "id": item.get("id"),
+                "symbol": item.get("symbol"),
+                "market": item.get("market"),
+                "exchange": item.get("exchange"),
+                "asset": item.get("asset"),
+                "first_seen": item.get("firstSeen"),
+                "valid_until": item.get("validUntil"),
+                "created_at": item.get("observedAt"),
+            }
+            for item in frozen
+            if isinstance(item, dict)
+        ]
+    else:
+        if not run_ids:
+            return []
+        placeholders = ",".join("?" for _ in run_ids)
+        source = [
+            {
+                "version_id": row[0],
+                "id": row[1],
+                "symbol": row[2],
+                "market": row[3],
+                "exchange": row[4],
+                "asset": row[5],
+                "first_seen": row[6],
+                "valid_until": row[7],
+                "created_at": row[8],
+            }
+            for row in conn.execute(
+                f"""SELECT m.version_id,m.id,m.symbol,m.market,m.exchange,m.asset,m.first_seen,m.valid_until,
+                           v.created_at
+                    FROM yahoo_members m
+                    JOIN yahoo_member_versions v ON v.id = m.version_id
+                    WHERE v.run_id IN ({placeholders})""",
+                run_ids,
+            ).fetchall()
+        ]
+    for member in source:
+        first_seen = int(member["first_seen"] or 0)
+        observed_at = _iso_ms(str(member.get("created_at") or "")) or first_seen
         row = {
-            "id": str(member_id),
-            "symbol": str(symbol).upper(),
-            "market": str(market).upper(),
-            "exchange": str(exchange or ""),
-            "asset": str(asset or "EQUITY").upper(),
-            "firstSeen": int(first_seen),
-            "validUntil": int(valid_until) if valid_until is not None else None,
-            "timestampMs": int(first_seen),
+            "id": str(member.get("id") or ""),
+            "symbol": str(member.get("symbol") or "").upper(),
+            "market": str(member.get("market") or "").upper(),
+            "exchange": str(member.get("exchange") or ""),
+            "asset": str(member.get("asset") or "EQUITY").upper(),
+            "firstSeen": first_seen,
+            "validUntil": int(member["valid_until"]) if member.get("valid_until") is not None else None,
+            "timestampMs": first_seen,
             "observedAt": observed_at,
             "availableAt": observed_at,
             "evidence": "observed",
             "source": "yahoo",
-            "versionId": str(version_id),
+            "versionId": str(member.get("version_id") or ""),
         }
+        if not row["id"] or not row["symbol"] or not row["market"]:
+            continue
         records.append(_record("members", row["market"], "all", f"{row['market']}:{row['id']}", row))
     return records
 
@@ -401,12 +440,35 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             records.extend(_extract_financials(capture, body))
         elif dataset in {"search", "news"}:
             records.extend(_extract_news(capture, body))
-    records.extend(_members(conn, manifest["runIds"]))
+    records.extend(_members(conn, manifest["runIds"], manifest.get("members")))
     return records
 
 
-def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
-    """Build immutable Parquet files from a frozen input into a staging root."""
+def _parent_manifest(conn: sqlite3.Connection, parent_id: str | None) -> dict[str, Any]:
+    if not parent_id:
+        return {}
+    try:
+        row = conn.execute(
+            "SELECT manifest_json FROM yahoo_warehouse_manifests WHERE generation_id = ?",
+            (parent_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return {}
+    if row is None:
+        return {}
+    try:
+        parsed = json.loads(str(row[0]))
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None, parent_id: str | None = None) -> dict[str, Any]:
+    """Build immutable Parquet files from a frozen input into a staging root.
+
+    Partitions whose source rows are unchanged from the parent generation are
+    copied and verified instead of rebuilt.
+    """
     db_path = os.environ.get("YAHOO_STOCK_MCP_SQLITE_PATH")
     own_conn = conn is None
     if own_conn:
@@ -419,6 +481,13 @@ def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None) ->
         if manifest_row is None:
             raise ValueError(f"input manifest not found: {input_id}")
         frozen = open_input(conn, str(manifest_row[0]), input_id)
+        parent = _parent_manifest(conn, parent_id)
+        parent_root = Path(str(parent.get("rootPath") or "")) if parent.get("rootPath") else None
+        parent_parts = {
+            (str(item.get("dataset")), str(item.get("market")), str(item.get("period"))): item
+            for item in parent.get("partitions", [])
+            if isinstance(item, dict)
+        }
         extracted = extract_records(conn, input_id, frozen)
         if db_path is None:
             db_path = conn.execute("PRAGMA database_list").fetchone()[2]
@@ -438,14 +507,38 @@ def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None) ->
         for (dataset, market, period), items in sorted(groups.items()):
             items.sort(key=lambda item: str(item["rowKey"]))
             rows = [item["row"] for item in items]
+            source_digest = hashlib.sha256(
+                json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
             relative = Path("partitions") / _safe(dataset) / _safe(market) / f"{_safe(period)}.parquet"
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            table = pa.Table.from_pylist(rows)
-            pq.write_table(table, target, compression="zstd")
+            reused = False
+            parent_part = parent_parts.get((dataset, market, period))
+            if (
+                parent_root is not None
+                and parent_part
+                and parent_part.get("sourceDigest") == source_digest
+                and parent_part.get("format") == "parquet"
+            ):
+                source_path = (parent_root / str(parent_part.get("relativePath") or "")).resolve()
+                if parent_root.resolve() in source_path.parents and source_path.is_file():
+                    source_data = source_path.read_bytes()
+                    if (
+                        hashlib.sha256(source_data).hexdigest() == parent_part.get("digest")
+                        and len(source_data) == int(parent_part.get("bytes", -1))
+                    ):
+                        shutil.copyfile(source_path, target)
+                        reused = True
+            if not reused:
+                table = pa.Table.from_pylist(rows)
+                pq.write_table(table, target, compression="zstd")
             data = target.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
-            schema = json.dumps({field.name: str(field.type) for field in table.schema}, sort_keys=True)
+            schema = json.dumps({k: str(v) for k, v in json.loads(str(parent_part.get("schema", "{}"))).items()}, sort_keys=True) if reused and parent_part else None
+            if schema is None or schema == "{}":
+                table = pa.Table.from_pylist(rows)
+                schema = json.dumps({field.name: str(field.type) for field in table.schema}, sort_keys=True)
             partitions.append({
                 "dataset": dataset,
                 "market": market,
@@ -456,14 +549,57 @@ def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None) ->
                 "format": "parquet",
                 "relativePath": relative.as_posix(),
                 "schema": schema,
+                "sourceDigest": source_digest,
+                "reused": reused,
             })
             digest_lines.append(f"{dataset}/{market}/{period}:{digest}")
-        manifest_digest = hashlib.sha256("\n".join(digest_lines).encode("utf-8")).hexdigest()
+        # Carry forward every unaffected parent partition. A child input often
+        # contains only the newly revised scope; dropping the rest would make
+        # the new generation silently lose older markets and periods.
+        for (dataset, market, period), parent_part in sorted(parent_parts.items()):
+            if (dataset, market, period) in groups:
+                continue
+            if parent_root is None or parent_part.get("format") != "parquet":
+                raise ValueError(f"parent partition is unavailable: {dataset}/{market}/{period}")
+            relative = Path(str(parent_part.get("relativePath") or ""))
+            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"parent partition path is unsafe: {relative}")
+            source_path = (parent_root / relative).resolve()
+            if parent_root.resolve() not in source_path.parents or not source_path.is_file():
+                raise ValueError(f"parent partition is missing: {relative}")
+            source_data = source_path.read_bytes()
+            if (
+                hashlib.sha256(source_data).hexdigest() != parent_part.get("digest")
+                or len(source_data) != int(parent_part.get("bytes", -1))
+            ):
+                raise ValueError(f"parent partition is corrupt: {relative}")
+            target = (root / relative).resolve()
+            if root.resolve() not in target.parents:
+                raise ValueError(f"parent partition escapes staging root: {relative}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source_path, target)
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            partitions.append({
+                "dataset": dataset,
+                "market": market,
+                "period": period,
+                "rows": int(parent_part.get("rows", 0)),
+                "bytes": len(source_data),
+                "digest": digest,
+                "format": "parquet",
+                "relativePath": relative.as_posix(),
+                "schema": str(parent_part.get("schema") or "{}"),
+                "sourceDigest": parent_part.get("sourceDigest"),
+                "reused": True,
+            })
+            digest_lines.append(f"{dataset}/{market}/{period}:{digest}")
+        manifest_digest = hashlib.sha256("\n".join(sorted(digest_lines)).encode("utf-8")).hexdigest()
         manifest = {
             "id": job_id,
             "inputId": input_id,
             "libraryId": frozen["libraryId"],
             "through": frozen["through"],
+            "parentId": parent_id,
             "schema": 1,
             "stagingRoot": str(root),
             "digest": manifest_digest,

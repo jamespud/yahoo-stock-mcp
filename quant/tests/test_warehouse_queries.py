@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from stock_quant.warehouse.queries import query
+from stock_quant.warehouse.queries import _encode_cursor, query
 
 
 def _db():
@@ -33,7 +33,9 @@ def _db():
           ('g1','daily','US','2025-01','B','{"symbol":"B","date":"2025-01-03","close":20,"closed":false}'),
           ('g1','financials','US','2025-01','A','{"symbol":"A","value":"101.25","verified":true,"availableAt":1}'),
           ('g1','financials','US','2025-01','A2','{"symbol":"A","value":"999","verified":true,"availableAt":9999999999999}'),
-          ('g1','options','US','2025-01','A','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":12,"availableAt":1}');
+          ('g1','options','US','2025-01','A1','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":12,"observedAt":1,"availableAt":1}'),
+          ('g1','options','US','2025-01','A2','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":13,"observedAt":2,"availableAt":2}'),
+          ('g1','options','US','2025-01','B1','{"symbol":"A","expiry":"2025-01-17","contract":"C2","volume":5,"observedAt":2,"availableAt":2}');
         """
     )
     return db
@@ -49,6 +51,12 @@ def test_four_queries_respect_evidence():
     financials = query(db, "g1", {**common, "query": "financials"})
     assert [row["value"] for row in financials["rows"]] == ["101.25"]
     options = query(db, "g1", {**common, "query": "options"})
-    assert [(row["expiry"], row["volume"]) for row in options["rows"]] == [("2025-01-17", 12)]
+    assert [(row["expiry"], row["volume"]) for row in options["rows"]] == [("2025-01-17", 13), ("2025-01-17", 5)]
+    first_page = query(db, "g1", {**common, "query": "options", "limit": 1})
+    assert first_page["nextCursor"]
+    with pytest.raises(ValueError, match="query filters"):
+        query(db, "g1", {**common, "query": "options", "limit": 1, "market": "HK", "cursor": first_page["nextCursor"]})
     with pytest.raises(ValueError):
         query(db, "g1", {**common, "query": "members", "sql": "select 1"})
+    with pytest.raises(ValueError):
+        query(db, "g1", {**common, "query": "options", "cursor": _encode_cursor("g2", 1)})

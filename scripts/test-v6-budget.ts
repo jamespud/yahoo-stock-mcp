@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
-import { reserve, extend, settleAttempt } from "../src/storage/yahoo-budget.js";
+import { reserve, extend, settleAttempt, setBudgetLimit } from "../src/storage/yahoo-budget.js";
 
 test("midnight_crash_and_unknown_size", () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-budget-"));
@@ -32,6 +32,25 @@ test("midnight_crash_and_unknown_size", () => {
     assert.equal(db.prepare("SELECT requests_used FROM yahoo_runs WHERE id = 'run'").get().requests_used, 2);
     const otherHost = reserve(db, { key: "k2", owner: "o2", generation: 1, expiresAt: nextDay, runId: "other" }, "query2.finance.yahoo.com", nextDay);
     assert.ok(otherHost);
+    assert.equal(db.prepare("SELECT bytes_used FROM yahoo_runs WHERE id = 'run'").get().bytes_used, 70);
+
+    setBudgetLimit(db, "global:day:2026-12-23", { maxRequests: 1 });
+    assert.throws(
+      () => reserve(db, { key: "k3", owner: "o3", generation: 1, expiresAt: nextDay, runId: "run", market: "US" }, "query2.finance.yahoo.com", nextDay),
+      /YAHOO_REQUEST_BUDGET_EXHAUSTED/,
+    );
+    setBudgetLimit(db, "global:day:2026-12-23", { maxRequests: 10 });
+    setBudgetLimit(db, "market:US:day:2026-12-23", { maxRequests: 1 });
+    db.prepare(
+      `INSERT INTO yahoo_runs
+       (id,manifest_json,catalog_version,status,started_at,updated_at,max_requests,max_bytes)
+       VALUES ('scope-run','{}','test','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',10,1000)`
+    ).run();
+    assert.ok(reserve(db, { key: "k4", owner: "o4", generation: 1, expiresAt: nextDay, runId: "scope-run", market: "US" }, "query2.finance.yahoo.com", nextDay));
+    assert.throws(
+      () => reserve(db, { key: "k5", owner: "o5", generation: 1, expiresAt: nextDay, runId: "scope-run", market: "US" }, "query2.finance.yahoo.com", nextDay),
+      /YAHOO_REQUEST_BUDGET_EXHAUSTED/,
+    );
     conn.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });

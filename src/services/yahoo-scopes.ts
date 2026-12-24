@@ -1,6 +1,5 @@
-import { buildCatalogTasks } from "../providers/yahoo-catalog.js";
+import { buildCatalogTasks, probeTasksForMarket } from "../providers/yahoo-catalog.js";
 import {
-  makeTask,
   type Manifest,
   type YahooTask,
 } from "../providers/yahoo-contracts.js";
@@ -83,22 +82,7 @@ export function planScopes(manifest: Manifest, nowMs: number): ScopePlan[] {
   }
   for (const market of probes) {
     const scopeManifest = { ...shared, probeMarkets: [market] };
-    const lang = scopeManifest.lang ?? "en-US";
-    const tasks = [
-      makeTask({
-        dataset: "probe",
-        scopeKey: `probe:${market}`,
-        variant: "market-summary",
-        request: { host: "query1.finance.yahoo.com", method: "GET", path: "/v6/finance/quote/marketSummary", query: { lang, region: market }, purpose: "business" },
-      }),
-      makeTask({
-        dataset: "probe",
-        scopeKey: `probe:${market}`,
-        variant: "market-time",
-        request: { host: "query1.finance.yahoo.com", method: "GET", path: "/v6/finance/markettime", query: { market, lang, region: market }, purpose: "business" },
-      }),
-    ];
-    push("probe", `probe:${market}`, scopeManifest, tasks);
+    push("probe", `probe:${market}`, scopeManifest, probeTasksForMarket(market, scopeManifest.lang ?? "en-US", nowMs));
   }
 
   return plans;

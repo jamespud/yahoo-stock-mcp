@@ -68,6 +68,14 @@ test("required_analytics_is_preflighted", async () => {
           { asOfDate: "2024-09-30", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 100 }, restatedValue: { raw: 101 } },
         ] }] },
       }, { type: "annualTotalRevenue" }),
+      {
+        ...makeCapture("options-later", "options", "symbol:AAPL", "root", {
+          optionChain: { result: [{ underlyingSymbol: "AAPL", quote: { currency: "USD" }, options: [{ expirationDate: 1737072000,
+            calls: [{ contractSymbol: "AAPL250117C00010000", strike: 100, lastPrice: 5, bid: 4.9, ask: 5.1, volume: 11, openInterest: 50, impliedVolatility: 0.3, inTheMoney: true, currency: "USD" }],
+            puts: [{ contractSymbol: "AAPL250117P00010000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 9, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
+        }),
+        fetchedAt: "2026-12-23T00:10:00.000Z",
+      },
     ];
     for (const [index, capture] of captures.entries()) {
       const ref = await stageObject(objectRoot, capture);
@@ -93,7 +101,7 @@ test("required_analytics_is_preflighted", async () => {
        VALUES ('mv','AAPL','AAPL','US','NMS','EQUITY',1700000000000,NULL)`
     ).run();
     const input = freezeInput(db, ["run"]);
-    assert.equal(input.objects.length, 3);
+    assert.equal(input.objects.length, 4);
     conn.close();
 
     process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
@@ -112,14 +120,55 @@ test("required_analytics_is_preflighted", async () => {
     assert.equal((financials.rows as any[])[0].value, "101");
     const options = await queryWarehouse(built.id, { ...common, query: "options" });
     assert.equal((options.rows as any[]).length, 2);
+    const laterOptions = await queryWarehouse(built.id, {
+      ...common, asOfMs: Date.parse("2026-12-23T00:20:00Z"), query: "options",
+    });
+    assert.equal((laterOptions.rows as any[]).length, 2);
+    assert.deepEqual((laterOptions.rows as any[]).map((row) => row.volume).sort((a, b) => a - b), [9, 11]);
     const members = await queryWarehouse(built.id, { ...common, query: "members" });
     assert.equal((members.rows as any[])[0].symbol, "AAPL");
+    const latest = await queryWarehouse("latest", { ...common, query: "members", requireLatest: true });
+    assert.equal(latest.state, "complete");
+    assert.equal(latest.latestState, "ready");
+    const readerDb = openDatabase(dbPath);
+    try {
+      const reader = readerDb.db.prepare(
+        "SELECT generation_id,released_at FROM yahoo_generation_readers WHERE generation_id = ? ORDER BY created_at DESC LIMIT 1"
+      ).get(built.id) as any;
+      assert.equal(reader.generation_id, built.id);
+      assert.ok(reader.released_at);
+    } finally {
+      readerDb.close();
+    }
 
-    const parquet = readdirSync(warehouseRoot, { recursive: true })
+    const rebuilt = await buildWarehouse(input.id, "gen-reuse");
+    assert.equal(rebuilt.status, "complete", rebuilt.reasons.join("; "));
+    assert.equal(rebuilt.id, "gen-reuse");
+    const resumed = await buildWarehouse(input.id, "gen-reuse");
+    assert.equal(resumed.status, "complete");
+    assert.equal(resumed.id, "gen-reuse");
+    const rebuildDb = openDatabase(dbPath);
+    try {
+      const stored = rebuildDb.db.prepare("SELECT manifest_json FROM yahoo_warehouse_manifests WHERE generation_id = ?").get(rebuilt.id) as any;
+      const manifest = JSON.parse(String(stored.manifest_json));
+      assert.ok(manifest.partitions.length > 0);
+      assert.ok(manifest.partitions.every((partition: any) => partition.reused === true));
+      rebuildDb.db.prepare("INSERT INTO yahoo_generation_jobs(job_id,input_id,state,created_at) VALUES (?,?,?,?)")
+        .run("pending-job", input.id, "staged", new Date().toISOString());
+    } finally {
+      rebuildDb.close();
+    }
+
+    const generationRoot = join(warehouseRoot, "generations", built.id);
+    const notReady = await queryWarehouse("latest", { ...common, query: "members", requireLatest: true });
+    assert.equal(notReady.state, "not_ready");
+    assert.equal((notReady.rows as any[]).length, 0);
+
+    const parquet = readdirSync(generationRoot, { recursive: true })
       .map(String)
       .find((name) => name.endsWith(".parquet"));
     assert.ok(parquet);
-    const tamperedPath = join(warehouseRoot, parquet);
+    const tamperedPath = join(generationRoot, parquet);
     const tampered = readFileSync(tamperedPath);
     tampered[0] ^= 0xff;
     writeFileSync(tamperedPath, tampered);
@@ -127,7 +176,9 @@ test("required_analytics_is_preflighted", async () => {
 
     process.env.YAHOO_STOCK_MCP_PYTHON = resolve(tmp, "missing-python");
     assert.equal(await checkWarehouse(), false);
-    const unavailable = await buildWarehouse(input.id);
+    const resumedCommitted = await buildWarehouse(input.id, built.id);
+    assert.equal(resumedCommitted.status, "complete");
+    const unavailable = await buildWarehouse(input.id, "new-failed-job");
     assert.equal(unavailable.status, "failed");
     assert.match(unavailable.reasons.join(" "), /runtime unavailable/);
   } finally {

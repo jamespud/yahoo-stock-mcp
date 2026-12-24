@@ -28,3 +28,64 @@ test("opr_criteria_is_data", () => {
   assert.equal(compareMembers(["A", "B"], ["B", "A"], true), false);
   assert.equal(compareMembers(["A", "B"], ["B", "A"], false), true);
 });
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { openDatabase } from "../src/storage/database.js";
+import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
+import { closeStorageBackend, sqliteDatabase } from "../src/storage/sqlite.js";
+import { makeTask } from "../src/providers/yahoo-contracts.js";
+import { screenPage } from "../src/services/yahoo-pages.js";
+
+test("screen evidence preserves parsed rule and equivalence", async () => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-criteria-"));
+  const previous = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+  try {
+    const dbPath = resolve(tmp, "criteria.db");
+    const conn = openDatabase(dbPath);
+    applySqliteMigrations(conn, loadSqliteMigrations());
+    conn.db.prepare(
+      `INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+       VALUES ('run','{}','test','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`
+    ).run();
+    const query = { operator: "and", operands: [{ operator: "eq", operands: ["region", "us"] }] };
+    const body = { query, sortField: "ticker", sortType: "DESC", quoteType: "EQUITY", size: 250, offset: 0 };
+    const task = makeTask({
+      dataset: "screener", scopeKey: "market:US", variant: "custom:region:0",
+      request: {
+        host: "query1.finance.yahoo.com", method: "POST", path: "/v1/finance/screener",
+        query: { lang: "en-US", region: "US", formatted: "false" }, body,
+      },
+    });
+    conn.db.prepare(
+      `INSERT INTO yahoo_tasks
+       (run_id,task_key,dataset,scope_key,variant,method,host,path,query_json,body_text,status,attempts,dynamic)
+       VALUES (?,?,?,?,?,?,?,?,?,?,'pending',0,0)`
+    ).run("run", task.taskKey, task.dataset, task.scopeKey, task.variant, task.request.method,
+      task.request.host, task.request.path, JSON.stringify(task.request.query), JSON.stringify(body));
+    conn.close();
+    process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
+    const data = {
+      finance: { result: [{
+        total: 1, start: 0, quotes: [{ symbol: "AAPL" }],
+        rawCriteria: JSON.stringify({ criteria: query, sortField: "ticker", sortType: "DESC", quoteType: "EQUITY" }),
+      }] },
+    };
+    const page = await screenPage("run", task, data, "digest-1");
+    assert.equal(page.failure, undefined);
+    const db = await sqliteDatabase();
+    const evidence = db.prepare(
+      "SELECT source_version,rule_json,rule_equivalent,sort_equivalent FROM yahoo_screen_evidence WHERE run_id=? AND task_key=?"
+    ).get("run", task.taskKey) as any;
+    assert.equal(evidence.source_version, "digest-1");
+    assert.equal(evidence.rule_equivalent, 1);
+    assert.equal(evidence.sort_equivalent, 1);
+    assert.ok(JSON.parse(evidence.rule_json).filters.length === 1);
+  } finally {
+    await closeStorageBackend();
+    if (previous === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+    else process.env.YAHOO_STOCK_MCP_SQLITE_PATH = previous;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

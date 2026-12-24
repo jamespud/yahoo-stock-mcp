@@ -22,12 +22,27 @@ export function split(rule: Rule, field: string, pivot: number): Rule[] {
 }
 
 export function proveScreen(
-  sourceOrDb: { members: string[]; total?: number | null; prepare?: (sql: string) => any },
+  sourceOrDb: {
+    members: string[];
+    total?: number | null;
+    previousMembers?: string[];
+    previousTotal?: number | null;
+    ordered?: boolean;
+    round?: number;
+    prepare?: (sql: string) => any;
+  },
   runIdOrRound: string | number,
   scope?: string,
   roundArg?: number
 ): ScreenProof {
-  let source: { members: string[]; total?: number | null };
+  let source: {
+    members: string[];
+    total?: number | null;
+    previousMembers?: string[];
+    previousTotal?: number | null;
+    ordered?: boolean;
+    round?: number;
+  };
   let round: number;
   if (typeof sourceOrDb.prepare === "function") {
     const db = sourceOrDb as any;
@@ -57,17 +72,34 @@ export function proveScreen(
     source = { members, total };
   } else {
     source = sourceOrDb;
-    round = Number(runIdOrRound);
+    round = Number(source.round ?? runIdOrRound);
   }
   const unique = [...new Set(source.members)];
   const total = source.total ?? null;
+  const gaps: string[] = [];
+  let memberComplete = total != null && unique.length <= total;
+  if (source.previousMembers?.length) {
+    const current = new Set(unique);
+    if (source.previousMembers.some((member) => !current.has(member))) {
+      memberComplete = false;
+      gaps.push("member-moved-or-missing");
+    }
+  }
+  let rankComplete = total != null && unique.length >= total && source.ordered !== false;
+  if (source.previousTotal != null && total != null && source.previousTotal !== total) {
+    rankComplete = false;
+    round = Math.max(round, 2);
+    gaps.push("total-drift");
+  }
+  if (total != null && unique.length < total) gaps.push("incomplete partition");
+  if (source.ordered === false) gaps.push("order-unverified");
   return {
     round,
     rawUnique: unique.length,
     total,
     matched: total ?? source.members.length,
-    memberComplete: total != null && unique.length <= total,
-    rankComplete: total != null && unique.length >= total,
-    gaps: total != null && unique.length < total ? ["incomplete partition"] : [],
+    memberComplete,
+    rankComplete,
+    gaps: [...new Set(gaps)],
   };
 }

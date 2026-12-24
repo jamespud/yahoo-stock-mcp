@@ -6,7 +6,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from stock_quant.alpha.contracts import StockDatasetRequest
+from stock_quant.alpha.contracts import StockDatasetRequest, YahooV6Request
+from stock_quant.alpha.jobs.requests import PrepareStockDatasetJob
 from stock_quant.alpha.data.yahoo_stock_adapter import eligible_at
 from stock_quant.alpha.data.yahoo_warehouse_adapter import YahooWarehouseAdapter
 
@@ -95,3 +96,18 @@ def test_warehouse_adapter_reads_duckdb_parquet_as_of(tmp_path: Path):
     batch = YahooWarehouseAdapter(db_path).read(request)
     assert [row.close for row in batch.rows] == [11.0, 12.0]
     assert batch.quality["reader"] == "warehouse-duckdb"
+
+
+def test_v6_contract_defaults_to_observed_and_reaches_prepare_job():
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2024, 1, 5, tzinfo=timezone.utc)
+    request = StockDatasetRequest(
+        source="yahoo", symbols=["AAPL"], start=start, end=end,
+        yahoo_v6=YahooV6Request(version_id="gen-1", as_of_ms=1_704_400_000_000),
+    )
+    assert request.availability_policy == "observed"
+    job = PrepareStockDatasetJob(
+        kind="prepare_dataset", source="yahoo", symbols=["AAPL"], start=start, end=end,
+        yahoo_v6=request.yahoo_v6,
+    )
+    assert job.yahoo_v6 == request.yahoo_v6

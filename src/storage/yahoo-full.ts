@@ -99,6 +99,7 @@ export async function createYahooRun(input: {
   now?: string;
   fields?: FieldCatalog;
   plannedSeries?: ReadonlyMap<string, string[]>;
+  workSnapshot?: string;
 }): Promise<YahooRunRow> {
   const db = await sqliteDatabase();
   const id = randomUUID();
@@ -106,8 +107,8 @@ export async function createYahooRun(input: {
   withSqliteTransaction(db, () => {
     db.prepare(
       `INSERT INTO yahoo_runs
-       (id, manifest_json, catalog_version, status, started_at, updated_at, max_requests, max_bytes)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`
+       (id, manifest_json, catalog_version, status, started_at, updated_at, max_requests, max_bytes, work_snapshot)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`
     ).run(
       id,
       JSON.stringify(input.manifest),
@@ -115,7 +116,8 @@ export async function createYahooRun(input: {
       now,
       now,
       input.manifest.maxRequests ?? null,
-      input.manifest.maxBytes ?? null
+      input.manifest.maxBytes ?? null,
+      input.workSnapshot ?? null
     );
     if (input.fields || input.tasks.some(t=>["series","statements","discovery-page","discovery-asset","symbol-seed"].includes(t.dataset)))
     {
@@ -243,6 +245,34 @@ export async function getYahooRetryAt(runId: string): Promise<number> {
   return Number(row.retry_at_ms);
 }
 
+export async function setYahooHostRetryAt(host: string, retryAtMs: number): Promise<void> {
+  if (!host.trim()) throw new Error("yahoo host is required");
+  if (!Number.isSafeInteger(retryAtMs) || retryAtMs < 0) throw new Error("invalid yahoo host retry timestamp");
+  const db = await sqliteDatabase();
+  db.prepare(
+    `INSERT INTO yahoo_host_retry_at(host,retry_at_ms) VALUES (?,?)
+     ON CONFLICT(host) DO UPDATE SET retry_at_ms=excluded.retry_at_ms`
+  ).run(host, retryAtMs);
+}
+
+export async function getYahooHostRetryAt(host: string): Promise<number> {
+  const db = await sqliteDatabase();
+  const row = db.prepare("SELECT retry_at_ms FROM yahoo_host_retry_at WHERE host = ?").get(host);
+  return Number(row?.retry_at_ms ?? 0);
+}
+
+export async function getYahooRunRetryAt(runId: string): Promise<number> {
+  const db = await sqliteDatabase();
+  const run = db.prepare("SELECT retry_at_ms FROM yahoo_runs WHERE id = ?").get(runId) as any;
+  if (!run) throw new Error(`yahoo run not found: ${runId}`);
+  const host = db.prepare(
+    `SELECT MIN(h.retry_at_ms) retry_at_ms
+     FROM yahoo_tasks t JOIN yahoo_host_retry_at h ON h.host = t.host
+     WHERE t.run_id = ? AND t.status = 'pending' AND h.retry_at_ms > 0`
+  ).get(runId) as any;
+  return Math.max(Number(run.retry_at_ms ?? 0), Number(host?.retry_at_ms ?? 0));
+}
+
 export async function latestYahooRun(): Promise<YahooRunRow | null> {
   const db = await sqliteDatabase();
   const row = db.prepare("SELECT * FROM yahoo_runs ORDER BY started_at DESC, id DESC LIMIT 1").get();
@@ -251,7 +281,7 @@ export async function latestYahooRun(): Promise<YahooRunRow | null> {
 
 export async function listYahooTasks(
   runId: string,
-  filter: { statuses?: TaskStatus[]; datasets?: string[]; limit?: number } = {}
+  filter: { statuses?: TaskStatus[]; datasets?: string[]; limit?: number; runnableAt?: number } = {}
 ): Promise<YahooTask[]> {
   const db = await sqliteDatabase();
   const where = ["run_id = ?"];
@@ -263,6 +293,10 @@ export async function listYahooTasks(
   if (filter.datasets?.length) {
     where.push(`dataset IN (${filter.datasets.map(() => "?").join(",")})`);
     params.push(...filter.datasets);
+  }
+  if (filter.runnableAt !== undefined) {
+    where.push(`NOT EXISTS (SELECT 1 FROM yahoo_host_retry_at h WHERE h.host = yahoo_tasks.host AND h.retry_at_ms > ?)`);
+    params.push(filter.runnableAt);
   }
   const limit = Math.max(1, Math.min(10_000, filter.limit ?? 10_000));
   const rows = db.prepare(
@@ -620,7 +654,10 @@ export async function queryYahooLeaves(input: LeafQuery): Promise<{ rows: LeafRo
   if (cursor && run?.id !== cursor.runId) throw new Error("invalid yahoo leaf cursor for run");
   if (!run) return { rows: [], nextCursor: null };
   const runId = String(run.id);
+  const libraryRow = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get() as any;
+  const libraryId = libraryRow?.library_id == null ? "" : String(libraryRow.library_id);
   const binding = JSON.stringify([
+    libraryId,
     run.catalog_version,
     input.dataset ?? null,
     input.scopeKey ?? null,

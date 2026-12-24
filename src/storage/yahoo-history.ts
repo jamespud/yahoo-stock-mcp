@@ -24,6 +24,7 @@ export interface LeafPage {
 
 interface LeafCursor {
   v: 1;
+  libraryId: string;
   runId: string;
   captureId: string;
   pointer: string;
@@ -34,7 +35,16 @@ function encodeCursor(cursor: LeafCursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
-function decodeCursor(raw: string, query: LeafQuery): LeafCursor {
+function libraryId(db: any): string {
+  try {
+    const row = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get();
+    return row?.library_id == null ? "" : String(row.library_id);
+  } catch {
+    return "";
+  }
+}
+
+function decodeCursor(raw: string, query: LeafQuery, currentLibrary: string): LeafCursor {
   let value: any;
   try {
     value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
@@ -43,6 +53,9 @@ function decodeCursor(raw: string, query: LeafQuery): LeafCursor {
   }
   if (value?.v !== 1 || typeof value.pointer !== "string" || !Number.isInteger(value.offset) || value.offset < 0) {
     throw new Error("invalid yahoo history cursor");
+  }
+  if (value.libraryId !== currentLibrary) {
+    throw new Error("yahoo history cursor belongs to another library");
   }
   if (value.runId !== query.runId || value.captureId !== query.captureId) {
     throw new Error("yahoo history cursor belongs to another capture");
@@ -64,7 +77,8 @@ export async function scanLeaves(dbOrQuery: any, queryOrBytes: any, bytesOrDeadl
     deadlineMs = Number(bytesOrDeadline ?? Date.now() + 1000);
   }
   if (!query?.runId || !query?.captureId) throw new Error("runId and captureId are required");
-  const cursor = query.cursor ? decodeCursor(query.cursor, query) : null;
+  const currentLibrary = libraryId(db);
+  const cursor = query.cursor ? decodeCursor(query.cursor, query, currentLibrary) : null;
   if (Date.now() > deadlineMs) return { rows: [], nextCursor: cursor ? encodeCursor(cursor) : null, scannedBytes: 0 };
   const body = await readBody(db, query.runId, query.captureId);
   if (!body.byteLength) return { rows: [], nextCursor: null, scannedBytes: 0 };
@@ -81,6 +95,7 @@ export async function scanLeaves(dbOrQuery: any, queryOrBytes: any, bytesOrDeadl
   const nextCursor = normalizedStart + next.length < leaves.length
     ? encodeCursor({
         v: 1,
+        libraryId: currentLibrary,
         runId: query.runId,
         captureId: query.captureId,
         pointer: next.at(-1)?.pointer ?? "",

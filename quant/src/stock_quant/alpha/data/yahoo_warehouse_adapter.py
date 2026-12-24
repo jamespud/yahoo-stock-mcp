@@ -27,12 +27,15 @@ class YahooWarehouseAdapter:
         if getattr(request, "source", None) != "yahoo":
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooWarehouseAdapter only serves yahoo requests")
         v6 = getattr(request, "yahoo_v6", None)
-        if not v6 or not v6.get("version_id"):
+        v6_data = v6.model_dump() if hasattr(v6, "model_dump") else v6
+        if not v6_data or not v6_data.get("version_id"):
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "yahoo_v6 version contract is required")
+        if v6_data.get("reader", "warehouse") != "warehouse":
+            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooWarehouseAdapter requires reader=warehouse")
         if not self.database_path or not self.database_path.is_file():
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Warehouse database is unavailable")
-        version_id = str(v6["version_id"])
-        as_of_ms = int(v6.get("as_of_ms") or request.end.timestamp() * 1000)
+        version_id = str(v6_data["version_id"])
+        as_of_ms = int(v6_data.get("as_of_ms") or request.end.timestamp() * 1000)
         start_ms = int(request.start.timestamp() * 1000)
         end_ms = int(request.end.timestamp() * 1000)
         symbols = [str(symbol).upper() for symbol in request.symbols]
@@ -104,7 +107,7 @@ class YahooWarehouseAdapter:
                 )
             )
         quality = {"excluded": excluded, "reader": "warehouse-duckdb"}
-        if v6.get("exploratory"):
+        if v6_data.get("exploratory"):
             quality["modeled_delay_seconds"] = 300
         return StockHistoryBatch(
             rows=rows,

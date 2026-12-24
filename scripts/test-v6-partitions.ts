@@ -13,4 +13,9 @@ test("clamp_drift_and_ties", () => {
   const ids = Array.from({ length: 10_000 }, (_, i) => `id-${i + 1}`);
   const proof = proveScreen({ members: ids, total: 21_928 } as any, 1);
   assert.deepEqual([proof.rawUnique, proof.matched, proof.memberComplete, proof.rankComplete], [10_000, 21_928, true, false]);
+  const moved = proveScreen({ members: ["A", "C"], total: 2, previousMembers: ["A", "B"] }, 1);
+  assert.equal(moved.memberComplete, false);
+  const drift = proveScreen({ members: ["A", "B"], total: 2, previousTotal: 3 }, 1);
+  assert.equal(drift.round, 2);
+  assert.equal(drift.rankComplete, false);
 });

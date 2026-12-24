@@ -51,7 +51,7 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_yahoo_history` | Cursor-paginated lossless JSON Pointer leaf query |
 | `get_yahoo_payload` | Redacted raw capture chunks or one exact JSON Pointer value |
 | `get_yahoo_series` | Page through fields, templates, symbol capabilities and observations with value basis by runId |
-| `get_yahoo_analytics` | Check, build or query the optional versioned DuckDB/Parquet warehouse |
+| `get_yahoo_analytics` | Check, build (optional `jobId` resume), or query the optional versioned DuckDB/Parquet warehouse; `latest`/`requireLatest` reports `not_ready` without rows when lagging |
 | `get_yahoo_catalog` | Built-in exhaustive catalog and fixed coverage floor |
 | `search_symbol` | Search stored instruments by symbol/name |
 | `get_quote` | Latest quote + key metrics |

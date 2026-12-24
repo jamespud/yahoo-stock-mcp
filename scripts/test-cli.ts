@@ -162,6 +162,7 @@ async function testYahooSync() {
       assert.equal(throttled.compatibility.reason, "paused");
       assert.equal(db.prepare("SELECT COUNT(*) n FROM sync_state").get()?.n, 0);
       db.prepare("UPDATE yahoo_runs SET retry_at_ms=0 WHERE id=?").run(throttled.runId);
+      db.prepare("DELETE FROM yahoo_host_retry_at").run();
       // Simulate a process killed after claiming the compatible projection.
       assert.equal(db.prepare("UPDATE yahoo_compat_sync SET status='running' WHERE run_id=?").run(throttled.runId).changes, 1);
       const result = await report("--resume", throttled.runId);

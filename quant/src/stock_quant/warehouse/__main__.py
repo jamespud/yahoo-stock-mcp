@@ -71,9 +71,10 @@ def main(argv: list[str] | None = None) -> int:
         if len(args) < 4:
             return 2
         db_path, job_id, input_id = args[1], args[2], args[3]
+        parent_id = args[4] if len(args) > 4 and args[4] else None
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            manifest = build(job_id, input_id, conn)
+            manifest = build(job_id, input_id, conn, parent_id)
             print(json.dumps(manifest, ensure_ascii=False, default=str))
             return 0
         finally:
@@ -85,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             result = query(conn, generation_id, json.loads(raw))
-            result["id"] = generation_id
-            result["state"] = "complete"
+            result["id"] = str(result.get("generationId", generation_id))
+            result.setdefault("state", "complete")
             print(json.dumps(result, ensure_ascii=False, default=str))
             return 0
         finally:

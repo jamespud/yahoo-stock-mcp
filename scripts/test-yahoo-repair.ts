@@ -74,6 +74,8 @@ test("429 retains work and retry deadline", async () => {
     }),
   });
   assert.equal(later.requestsUsed, r.requestsUsed);
+  const { sqliteDatabase } = await import("../src/storage/sqlite.js");
+  (await sqliteDatabase()).prepare("DELETE FROM yahoo_host_retry_at").run();
 });
 test("cookie and crumb consume the last two slots without losing quote", async () => {
   const r = await run([task("quote")], () => ({}), { symbols: ["AAPL"], maxRequests: 2 });

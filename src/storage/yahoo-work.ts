@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { withSqliteTransaction } from "./sqlite.js";
 import type {
   Capture,
@@ -6,19 +6,68 @@ import type {
 } from "../providers/yahoo-contracts.js";
 import { stableRequestKey } from "../providers/yahoo-contracts.js";
 
+const REUSE_TTL_MS = 5 * 60_000;
+
 export interface Lease {
   key: string;
   runId?: string;
+  market?: string;
   owner: string;
   generation: number;
   expiresAt: number;
+  reuse?: {
+    captureId: string;
+    digest: string;
+    byteLength: number;
+    fetchedAt: string;
+    contentType: string;
+    status: number;
+    error: string | null;
+    redactedPaths: string[];
+    dynamic: boolean;
+  };
 }
 
-function workKey(task: YahooTask): string {
-  // The canonical request is the shared-fetch identity. Scope and variant stay
-  // with each consumer so two runs can reuse one response without confusing
-  // their completion state.
-  return stableRequestKey(task.request);
+function marketForTask(task: YahooTask, manifest: Record<string, any>): string {
+  const scope = task.scopeKey;
+  const scoped = /^(?:market|universe|probe):([^:]+)/.exec(scope)?.[1];
+  const region = task.request.query?.region ?? task.request.query?.market;
+  const explicit = manifest.regions?.[0];
+  return String(scoped ?? region ?? explicit ?? "GLOBAL").trim().toUpperCase() || "GLOBAL";
+}
+
+function workKey(db: any, runId: string, task: YahooTask): { key: string; market: string } {
+  const run = db.prepare(
+    "SELECT id,work_snapshot,manifest_json,catalog_version FROM yahoo_runs WHERE id = ?"
+  ).get(runId) as any;
+  let manifest: Record<string, any> = {};
+  try {
+    const parsed = JSON.parse(String(run?.manifest_json ?? "{}"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) manifest = parsed;
+  } catch { /* malformed manifests are rejected by the run executor */ }
+  const snapshot = String(run?.work_snapshot ?? run?.id ?? "direct");
+  const query = task.request.query ?? {};
+  const requestKey = stableRequestKey(task.request);
+  const identity = {
+    v: 2,
+    snapshot,
+    source: "yahoo",
+    dataset: task.dataset,
+    scopeKey: task.scopeKey,
+    lang: manifest.lang ?? query.lang ?? null,
+    region: manifest.regions?.[0] ?? query.region ?? query.market ?? null,
+    ruleVersion: String(run?.catalog_version ?? "unknown"),
+    permissionScope: {
+      outputs: manifest.outputs ?? ["archive"],
+      datasets: manifest.datasets ?? null,
+    },
+    requestKey,
+    window: [query.period1 ?? null, query.period2 ?? null],
+  };
+  return {
+    key: createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 32),
+    market: marketForTask(task, manifest),
+  };
 }
 
 function canonicalQueryFor(task: YahooTask): Record<string, string> {
@@ -31,10 +80,10 @@ function canonicalQueryFor(task: YahooTask): Record<string, string> {
 }
 
 export function claim(db: any, runId: string, task: YahooTask, nowMs: number): Lease | null {
-  const key = workKey(task);
-  const requestKey = key;
   const now = nowMs;
   return withSqliteTransaction(db, () => {
+    const { key, market } = workKey(db, runId, task);
+    const requestKey = key;
     const existing = db.prepare("SELECT work_key FROM yahoo_works WHERE work_key = ?").get(key);
     if (!existing) {
       db.prepare(
@@ -61,6 +110,20 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
        WHERE work_key = ? ORDER BY generation DESC LIMIT 1`
     ).get(key);
     if (previous && previous.released_at == null && Number(previous.expires_at) > now) return null;
+    const completed = task.request.purpose === "stream" || task.dataset === "stream"
+      ? null
+      : db.prepare(
+          `SELECT w.capture_id,w.digest,w.byte_length,w.fetched_at,w.content_type,w.http_status,w.error_text,w.redacted_paths_json,w.dynamic
+           FROM yahoo_work_captures w
+           JOIN yahoo_objects o ON o.digest = w.digest
+           WHERE w.work_key = ? AND w.published = 1
+           ORDER BY w.generation DESC LIMIT 1`
+        ).get(key) as any;
+    const fetchedAtMs = completed ? Date.parse(String(completed.fetched_at)) : NaN;
+    const fresh = completed &&
+      Number.isFinite(fetchedAtMs) &&
+      fetchedAtMs <= now + 5_000 &&
+      now - fetchedAtMs <= REUSE_TTL_MS;
     const generation = previous ? Number(previous.generation) + 1 : 1;
     const owner = randomUUID();
     const expiresAt = now + 60_000;
@@ -69,7 +132,22 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
        (work_key,generation,owner,run_id,expires_at,claimed_at)
        VALUES (?,?,?,?,?,?)`
     ).run(key, generation, owner, runId, expiresAt, now);
-    return { key, runId, owner, generation, expiresAt };
+    return {
+      key, runId, market, owner, generation, expiresAt,
+      ...(fresh ? {
+        reuse: {
+          captureId: String(completed.capture_id),
+          digest: String(completed.digest),
+          byteLength: Number(completed.byte_length),
+          fetchedAt: String(completed.fetched_at),
+          contentType: String(completed.content_type ?? "application/json"),
+          status: Number(completed.http_status ?? 200),
+          error: completed.error_text == null ? null : String(completed.error_text),
+          redactedPaths: JSON.parse(String(completed.redacted_paths_json ?? "[]")),
+          dynamic: Number(completed.dynamic ?? 0) !== 0,
+        },
+      } : {}),
+    };
   });
 }
 
@@ -95,8 +173,9 @@ export function publish(
     if (!claimRow) throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
     db.prepare(
       `INSERT OR REPLACE INTO yahoo_work_captures
-       (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at)
-       VALUES (?,?,?,?,?,?,?,1,1,?)`
+       (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at,
+        content_type,http_status,error_text,redacted_paths_json,dynamic)
+       VALUES (?,?,?,?,?,?,?,1,1,?,?,?,?,?,?)`
     ).run(
       lease.key,
       lease.generation,
@@ -105,7 +184,12 @@ export function publish(
       capture.byteLength,
       null,
       capture.fetchedAt,
-      new Date(now).toISOString()
+      new Date(now).toISOString(),
+      capture.contentType,
+      capture.status,
+      capture.error,
+      JSON.stringify(capture.redactedPaths),
+      capture.dynamic ? 1 : 0
     );
     db.prepare(
       `INSERT OR REPLACE INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)

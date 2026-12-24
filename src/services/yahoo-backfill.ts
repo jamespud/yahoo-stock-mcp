@@ -1,5 +1,6 @@
 import { seriesTasks } from "../providers/yahoo-catalog.js";
 import type { Capture, Manifest, YahooTask } from "../providers/yahoo-contracts.js";
+import { recordVersion } from "./yahoo-quality.js";
 import {
   observationKey,
   readObservations,
@@ -81,8 +82,19 @@ export function recordSeries(
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const valued = new Set<string>();
   const earliest = new Map<string, number>();
+  const observedAt = Date.parse(capture.fetchedAt);
   for (const r of page.observations) {
     valued.add(r.key);
+    if (Number.isFinite(observedAt)) {
+      recordVersion(db, {
+        entityKey: [r.symbol, capture.path, r.key, r.date, r.period, r.currency, r.basis].join("|"),
+        observedAt,
+        availableAt: observedAt,
+        revision: String(capture.digest ?? capture.id),
+        value: String(r.value),
+        flags: [],
+      });
+    }
     const saved = insert.run(
       runId,
       capture.id,

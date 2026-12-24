@@ -28,6 +28,7 @@ Commands:
   db:init                Create the database if missing, then bootstrap schema + migrations
   db:migrate             Apply pending schema migrations to an existing database
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics without business writes
   analytics              Check, build or query the optional versioned Yahoo warehouse
   version                Print the version number
@@ -86,6 +87,14 @@ Examples:
   ${NAME} sync --yahoo all --resume <runId>
   ${NAME} sync --sectors`;
 
+const SCHEDULE_HELP = `Run explicit bounded foreground Yahoo scheduling slices.
+
+Usage:
+  ${NAME} schedule --manifest <path> --max-requests N | --max-bytes B [--cycles N]
+
+Continuous scheduling requires an explicit market or universe scope and at
+least one budget ceiling. Server startup never starts a scheduler.`;
+
 const PROBE_HELP = `Run bounded read-only Yahoo market diagnostics.
 
 Usage:
@@ -127,6 +136,7 @@ const HELP_TOPICS: Record<string, string> = {
   "": GENERAL_HELP,
   help: GENERAL_HELP,
   sync: SYNC_HELP,
+  schedule: SCHEDULE_HELP,
   probe: PROBE_HELP,
   analytics: "Usage: ${NAME} analytics check | build --input-id <id> | query --generation-id <id> --request '<json>'",
   server: SERVER_HELP,
@@ -159,6 +169,7 @@ interface SyncArgs {
   maxRequests?: number;
   maxBytes?: number;
   streamSeconds?: number;
+  cycles?: number;
   sectors: boolean;
   sectorMembers: boolean;
   intraday?: IntradayInterval;
@@ -184,11 +195,11 @@ function parseArgs(args: string[]): SyncArgs {
   const seen = new Set<string>();
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
-    if (cmd === "sync") {
+    if (cmd === "sync" || cmd === "schedule") {
       const key = a.startsWith("--sqlite=") ? "--sqlite" : a;
-      if (seen.has(key)) throw new Error("duplicate sync option: " + key);
+      if (seen.has(key)) throw new Error(`duplicate ${cmd} option: ` + key);
       seen.add(key);
-      if (["--symbol", "--market", "--manifest", "--resume", "--universe"].includes(a) &&
+      if (["--symbol", "--market", "--manifest", "--resume", "--universe", "--cycles"].includes(a) &&
           (!args[i + 1]?.trim() || args[i + 1].startsWith("-"))) {
         throw new Error(a + " requires a value");
       }
@@ -221,6 +232,7 @@ function parseArgs(args: string[]): SyncArgs {
     else if (a === "--max-requests") opts.maxRequests = positiveIntegerFlag(a, args[++i]);
     else if (a === "--max-bytes") opts.maxBytes = positiveIntegerFlag(a, args[++i]);
     else if (a === "--stream-seconds") opts.streamSeconds = positiveIntegerFlag(a, args[++i]);
+    else if (a === "--cycles") opts.cycles = positiveIntegerFlag(a, args[++i]);
     else if (a === "--sectors") opts.sectors = true;
     else if (a === "--no-members") opts.sectorMembers = false;
     else if (a === "--sqlite") opts.sqlite = args[i + 1] && !args[i + 1].startsWith("--") ? args[++i] : ":default:";
@@ -302,7 +314,7 @@ async function main() {
 
   const {
     cmd, symbol, market, all, full, incremental, strategy, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
-    streamSeconds, sectors, sectorMembers, intraday, sqlite, help,
+    streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help,
   } = parseArgs(args);
 
   switch (cmd) {
@@ -351,6 +363,46 @@ async function main() {
       }
     }
 
+    case "schedule": {
+      if (help) {
+        printHelp("schedule");
+        return;
+      }
+      if (!manifest) {
+        console.error("schedule requires --manifest <path>");
+        process.exitCode = 1;
+        return;
+      }
+      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
+      const raw = validateManifest(JSON.parse(readFileSync(manifest, "utf8")));
+      if (!raw.regions?.length && !raw.universe?.length) {
+        console.error("schedule requires an explicit market or universe scope");
+        process.exitCode = 1;
+        return;
+      }
+      if (maxRequests === undefined && maxBytes === undefined) {
+        console.error("schedule requires --max-requests or --max-bytes");
+        process.exitCode = 1;
+        return;
+      }
+      const loops = cycles ?? 1;
+      let last: Awaited<ReturnType<typeof executeYahooCommand>> | undefined;
+      let resumeId: string | undefined;
+      for (let cycle = 0; cycle < loops; cycle++) {
+        last = resumeId
+          ? await executeYahooCommand({ resume: resumeId }, { maxRequests, maxBytes })
+          : await executeYahooCommand(raw, { maxRequests, maxBytes });
+        if (last.exitCode !== 2) break;
+        const paused = last.status === "paused" ||
+          (Array.isArray(last.reports) && last.reports.some((report: any) => report.status === "paused"));
+        if (paused && last.id) resumeId = String(last.id);
+        else resumeId = undefined;
+      }
+      console.log(JSON.stringify(last, null, 2));
+      process.exitCode = last?.exitCode ?? 1;
+      break;
+    }
+
     case "probe": {
       if (help) {
         printHelp("probe");
@@ -380,7 +432,7 @@ async function main() {
       } else if (operation === "build") {
         const inputId = valueAfter("--input-id");
         if (!inputId) throw new Error("analytics build requires --input-id");
-        console.log(JSON.stringify(await buildWarehouse(inputId), null, 2));
+        console.log(JSON.stringify(await buildWarehouse(inputId, valueAfter("--job-id")), null, 2));
       } else if (operation === "query") {
         const generationId = valueAfter("--generation-id");
         const raw = valueAfter("--request");

@@ -13,12 +13,19 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=False)
 
 
-def input_id_for(library_id: str, through: int, schema: int, objects: list[dict[str, Any]]) -> str:
+def input_id_for(
+    library_id: str,
+    through: int,
+    schema: int,
+    objects: list[dict[str, Any]],
+    members: list[dict[str, Any]] | None = None,
+) -> str:
     payload = {
         "libraryId": library_id,
         "through": through,
         "schema": schema,
         "objects": sorted(objects, key=lambda item: (int(item["seq"]), str(item["captureId"]))),
+        "members": sorted(members or [], key=lambda item: (str(item.get("market", "")), str(item.get("id", "")))),
     }
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()[:32]
 
@@ -94,13 +101,35 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
             (input_id,),
         ).fetchall()
     ]
-    expected = input_id_for(str(raw["library_id"]), through, schema, objects)
+    members: list[dict[str, Any]] = []
+    try:
+        member_row = conn.execute("SELECT members_json FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
+        if member_row is not None and member_row[0] is not None:
+            parsed_members = json.loads(str(member_row[0]))
+            if isinstance(parsed_members, list) and all(isinstance(item, dict) for item in parsed_members):
+                members = parsed_members
+            else:
+                raise ValueError("input members_json is invalid")
+    except sqlite3.OperationalError:
+        members = []
+    expected = input_id_for(str(raw["library_id"]), through, schema, objects, members)
     if expected != input_id:
         raise ValueError(f"input manifest id mismatch: {input_id}")
     for obj in objects:
         if obj["seq"] <= 0:
             raise ValueError("input object sequence must be positive")
         verify_object(conn, obj["digest"])
+    watermarks = []
+    try:
+        watermarks = [
+            {"scopeKey": str(row[0]), "dataset": str(row[1]), "through": int(row[2])}
+            for row in conn.execute(
+                "SELECT scope_key,dataset,through FROM yahoo_input_watermarks WHERE input_id = ? ORDER BY scope_key,dataset",
+                (input_id,),
+            ).fetchall()
+        ]
+    except sqlite3.Error:
+        watermarks = []
     return {
         "id": input_id,
         "libraryId": str(raw["library_id"]),
@@ -112,6 +141,8 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
         "mappingVersion": str(raw["mapping_version"]),
         "createdAt": str(raw["created_at"]),
         "objects": objects,
+        "members": members,
+        "watermarks": watermarks,
     }
 
 

@@ -8,8 +8,9 @@ import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migr
 import { claim, publish, type Lease } from "../src/storage/yahoo-work.js";
 import { makeTask } from "../src/providers/yahoo-contracts.js";
 import type { Capture } from "../src/providers/yahoo-contracts.js";
+import { stageObject } from "../src/storage/yahoo-objects.js";
 
-test("fenced_publisher_and_cancelled_consumer", () => {
+test("fenced_publisher_and_cancelled_consumer", async () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-work-"));
   try {
     const dbPath = resolve(tmp, "work.db");
@@ -33,6 +34,7 @@ test("fenced_publisher_and_cancelled_consumer", () => {
     const fresh = claim(db, "run-b", task, now + 1);
     assert.ok(fresh);
     assert.ok(fresh.generation > first.generation);
+    const objectRoot = resolve(tmp, "objects");
     const capture: Capture = {
       id: "capture-a",
       taskKey: task.taskKey,
@@ -55,12 +57,45 @@ test("fenced_publisher_and_cancelled_consumer", () => {
       dynamic: false,
       error: null,
     };
+    const ref = await stageObject(objectRoot, capture);
+    capture.digest = ref.digest;
+    db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
+      .run(ref.digest, ref.bytes, ref.kind, objectRoot, new Date().toISOString());
     assert.throws(() => publish(db, first, capture, [], now), /STALE_LEASE/);
     publish(db, fresh, capture, [], now);
     const stored = db.prepare(
       "SELECT published, active_consumers FROM yahoo_work_captures WHERE work_key = ?"
     ).get(fresh.key);
     assert.deepEqual([stored.published, stored.active_consumers], [1, 1]);
+    const reused = claim(db, "run-c", task, now + 1);
+    assert.ok(reused);
+    assert.equal(reused?.reuse?.captureId, "capture-a");
+    assert.equal(reused?.reuse?.digest, ref.digest);
+
+    const otherDataset = makeTask({
+      dataset: "summary",
+      scopeKey: task.scopeKey,
+      variant: "summary",
+      request: task.request,
+    });
+    assert.equal(claim(db, "run-d", otherDataset, now + 1)?.reuse, undefined);
+
+    db.prepare(
+      `INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at,work_snapshot)
+       VALUES (?,?,?,?,?,?,?)`
+    ).run("run-s1", "{}", "test", "running", "2026-12-23T00:00:00Z", "2026-12-23T00:00:00Z", "snapshot-a");
+    db.prepare(
+      `INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at,work_snapshot)
+       VALUES (?,?,?,?,?,?,?)`
+    ).run("run-s2", "{}", "test", "running", "2026-12-23T00:00:00Z", "2026-12-23T00:00:00Z", "snapshot-b");
+    const snapLease = claim(db, "run-s1", task, now + 2);
+    assert.ok(snapLease);
+    publish(db, snapLease, capture, [], now + 2);
+    assert.equal(claim(db, "run-s2", task, now + 2)?.reuse, undefined);
+
+    const expired = claim(db, "run-e", task, now + 10 * 60_000);
+    assert.ok(expired);
+    assert.equal(expired?.reuse, undefined);
     conn.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });

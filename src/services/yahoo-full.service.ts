@@ -13,6 +13,7 @@ import {
 } from "../providers/yahoo-catalog.js";
 import {
   makeTask,
+  stableRequestKey,
   type Capture,
   type Manifest,
   type RunReport,
@@ -20,10 +21,11 @@ import {
   type YahooRequestSpec,
   type YahooTask,
 } from "../providers/yahoo-contracts.js";
-import { YahooCaptureTransport, hasSensitiveText, isReadableAsset } from "../providers/yahoo-transport.js";
+import { YahooCaptureTransport, flattenResponseText, hasSensitiveText, isReadableAsset } from "../providers/yahoo-transport.js";
 import { captureYahooStreamWindow, streamCaptureRecord } from "../providers/yahoo-stream.js";
 import {
   acquireYahooRun, releaseYahooRun, getYahooRetryAt, setYahooRetryAt,
+  setYahooHostRetryAt, getYahooRunRetryAt,
   addYahooTasks,
   countPendingYahooTasks,
   createYahooRun,
@@ -39,9 +41,10 @@ import {
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
-import { reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
+import { extend as extendAttempt, reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
 import { claim, publish, release } from "../storage/yahoo-work.js";
 import { freezeMembers } from "../storage/yahoo-members.js";
+import { readObjectByDigest } from "../storage/yahoo-objects.js";
 
 const FORBIDDEN_PATH_PART_RE = /(?:^|\/)(?:account|accounts|login|logout|signin|signout|subscribe|subscription|order|orders|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|oauth|consent|privacy|cookie|cookies|collect|telemetry|beacon|ads|ad[sd]?|pixel|track|graphql)(?:\/|$)/i;
 const STATIC_SUFFIX_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|html?)$/i;
@@ -68,6 +71,7 @@ export interface RunYahooOptions {
   maxRequests?: number | null;
   maxBytes?: number | null;
   streamCapture?: typeof captureYahooStreamWindow;
+  snapshotKey?: string;
 }
 
 export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
@@ -75,12 +79,24 @@ export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
   const byDataset: Record<string, number> = {};
   for (const task of tasks) byDataset[task.dataset] = (byDataset[task.dataset] ?? 0) + 1;
   const knownRequests = tasks.length;
+  const uniqueRequests = new Set(tasks.map((task) => stableRequestKey(task.request))).size;
+  const diagnostic = tasks.filter((task) => task.dataset === "probe" || task.dynamic).length;
+  const required = tasks.filter((task) => task.dataset !== "probe" && !task.dynamic).length;
   return {
     catalogVersion: CATALOG_VERSION,
     manifest,
     knownRequests,
+    uniqueRequests,
+    duplicateRequests: knownRequests - uniqueRequests,
+    required,
+    diagnostic,
     byDataset,
     dynamicRequests: manifest.includeDiscovery === false ? 0 : "unknown until discovery",
+    estimation: {
+      basis: "built-in catalog after frozen scope, dataset and time-window filters",
+      knownRequests,
+      dynamicUpperBound: manifest.includeDiscovery === false ? 0 : null,
+    },
     templateKeys: describeCatalog(false).templateKeys,
     history: manifest.fullHistory ?? manifest.strategy !== "incremental",
     floor: describeCatalog().floor,
@@ -427,7 +443,9 @@ export async function runYahooFull(
     const tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
     if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
     runId = (await createYahooRun({
-      manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries, now: new Date(start).toISOString(),
+      manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries,
+      now: new Date(start).toISOString(),
+      workSnapshot: options.snapshotKey,
     })).id;
   }
   const owner = await acquireYahooRun(runId);
@@ -455,11 +473,19 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const transport = options.transport ?? new YahooCaptureTransport({ now });
   transport.signal = options.signal;
   const db = await sqliteDatabase();
-  async function fits(task: YahooTask, capture: Capture) {
-    if (run.maxBytes == null || run.bytesUsed + capture.byteLength <= run.maxBytes) return true;
-    await markYahooTask(runId, task, "pending", "byte-budget",
-      `increase maxBytes to at least ${run.bytesUsed + capture.byteLength} and resume`);
-    return false;
+  async function fits(task: YahooTask, capture: Capture, attempts: string[] = []) {
+    if (run.maxBytes != null && run.bytesUsed + capture.byteLength > run.maxBytes) {
+      await markYahooTask(runId, task, "pending", "byte-budget",
+        `increase maxBytes to at least ${run.bytesUsed + capture.byteLength} and resume`);
+      return false;
+    }
+    const attempt = attempts.at(-1);
+    if (attempt && !extendAttempt(db, attempt, capture.byteLength)) {
+      await markYahooTask(runId, task, "pending", "byte-budget",
+        "global, market or daily byte budget exhausted; resume after increasing the limit");
+      return false;
+    }
+    return true;
   }
   let interrupted = false;
   let pausedForBudget = false;
@@ -476,8 +502,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
       if (pausedForBudget) break;
     }
-    const pending = await listYahooTasks(runId, { statuses: ["pending"], limit: 1 });
-    if (!pending.length) break;
+    const pending = await listYahooTasks(runId, { statuses: ["pending"], limit: 1, runnableAt: now() });
+    if (!pending.length) {
+      pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
+      break;
+    }
     const task = pending[0];
     const scopeRegion = /^(?:market|universe|query):([^:]+)/.exec(task.scopeKey)?.[1];
     const inferredRegion = String(task.request.query?.region ?? scopeRegion ?? manifest.regions?.[0] ?? "US");
@@ -513,7 +542,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
       const window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
       const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
-      if (!await fits(task,capture)) {
+      if (!await fits(task,capture,[streamAttempt])) {
         settleAttempt(db, streamAttempt, 0, capture.byteLength);
         release(db, lease, now());
         pausedForBudget = true;
@@ -544,31 +573,62 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       break;
     }
     const attemptIds: string[] = [];
-    transport.beforeRequest = () => {
-      attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
-    };
+    const cached = lease.reuse;
     let capture: Capture;
-    try {
-      capture = await transport.capture(task);
-      if (!attemptIds.length) attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
-    } catch (err: any) {
-      if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || err?.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || options.signal?.aborted || Number.isFinite(err?.retryAfterMs)) {
-        if (Number.isFinite(err?.retryAfterMs)) await setYahooRetryAt(runId, now() + Math.ceil(err.retryAfterMs));
-        const reason = options.signal?.aborted ? "interrupted" : err.retryAfterMs != null ? "rate-limited" : "request-budget";
+    if (cached) {
+      const body = await readObjectByDigest(db, cached.digest);
+      const text = body.toString("utf8");
+      const flattened = flattenResponseText(text, cached.contentType);
+      capture = {
+        id: cached.captureId,
+        taskKey: task.taskKey,
+        dataset: task.dataset,
+        scopeKey: task.scopeKey,
+        variant: task.variant,
+        method: task.request.method,
+        host: task.request.host,
+        path: task.request.path,
+        query: Object.fromEntries(Object.entries(task.request.query ?? {}).map(([key, value]) => [key, String(value)])),
+        body: task.request.body == null ? null : JSON.stringify(task.request.body),
+        fetchedAt: cached.fetchedAt,
+        status: cached.status,
+        contentType: flattened.contentType,
+        byteLength: body.byteLength,
+        digest: cached.digest,
+        bodyText: flattened.bodyText,
+        redactedPaths: cached.redactedPaths,
+        leaves: flattened.leaves,
+        dynamic: cached.dynamic || Boolean(task.dynamic),
+        error: cached.error,
+      };
+    } else {
+      transport.beforeRequest = () => {
+        attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
+      };
+      try {
+        capture = await transport.capture(task);
+        if (!attemptIds.length) attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
+      } catch (err: any) {
+        const rateLimited = Number.isFinite(err?.retryAfterMs);
+        if (rateLimited) await setYahooHostRetryAt(task.request.host, now() + Math.ceil(err.retryAfterMs));
+        if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || err?.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || options.signal?.aborted || rateLimited) {
+          const reason = options.signal?.aborted ? "interrupted" : rateLimited ? "rate-limited" : "request-budget";
+          release(db, lease, now());
+          await markYahooTask(runId,task,"pending",reason,reason);
+          if (rateLimited && !options.signal?.aborted) continue;
+          pausedForBudget = true;
+          break;
+        }
         release(db, lease, now());
-        await markYahooTask(runId,task,"pending",reason,reason);
+        await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
+        continue;
+      }
+      if (!await fits(task,capture,attemptIds)) {
+        for (const attemptId of attemptIds) settleAttempt(db, attemptId, 0, 0);
+        release(db, lease, now());
         pausedForBudget = true;
         break;
       }
-      release(db, lease, now());
-      await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
-      continue;
-    }
-    if (!await fits(task,capture)) {
-      for (const attemptId of attemptIds) settleAttempt(db, attemptId, 0, 0);
-      release(db, lease, now());
-      pausedForBudget = true;
-      break;
     }
 
     const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
@@ -748,7 +808,9 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     if (status === "complete") {
       if (task.dataset === "options" && task.variant === "root") children.push(...optionExpiryChildren(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
-        const page = await (task.dataset === "screener" ? screenPage : searchPage)(runId, task, jsonOf(capture));
+        const page = task.dataset === "screener"
+          ? await screenPage(runId, task, jsonOf(capture), capture.digest)
+          : await searchPage(runId, task, jsonOf(capture));
         if (page.failure) {
           status = "failed";
           terminal = "incomplete-page";
@@ -799,8 +861,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     publish(db, lease, capture, children, now());
-    for (let index = 0; index < attemptIds.length; index++) {
-      settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
+    if (!cached) {
+      for (let index = 0; index < attemptIds.length; index++) {
+        settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
+      }
     }
     await saveYahooCapture({
       runId, task, capture, status, terminal, issue, attemptCount: 0, accountBytes: false, lease, children, seriesPage,
@@ -827,7 +891,7 @@ async function reportFor(
   runId: string,
   startedAt: string
 ): Promise<RunReport> {
-  const retryAt = await getYahooRetryAt(runId);
+  const retryAt = await getYahooRunRetryAt(runId);
   const run = await getYahooRun(runId);
   const counts = await getYahooRunCounts(runId);
   const issues = await readYahooIssues(runId);

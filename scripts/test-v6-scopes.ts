@@ -23,4 +23,14 @@ test("symbol_and_screen_are_independent", async () => {
     plans.flatMap((p) => p.tasks.map((t) => t.variant)),
     ["predefined:day_gainers:0"]
   );
+
+  const filtered = planScopes(validateManifest({
+    symbols: ["AAPL"], includeDiscovery: false, datasets: ["chart"],
+    from: "2025-01-01", to: "2025-01-02",
+  }), Date.UTC(2026, 11, 23));
+  const chartTasks = filtered.flatMap((p) => p.tasks);
+  assert.ok(chartTasks.length > 0);
+  assert.ok(chartTasks.every((task) => task.dataset === "chart"));
+  assert.ok(chartTasks.every((task) => Number(task.request.query?.period1) >= Date.UTC(2025, 0, 1) / 1000));
+  assert.ok(chartTasks.every((task) => Number(task.request.query?.period2) <= Date.UTC(2025, 0, 2) / 1000));
 });

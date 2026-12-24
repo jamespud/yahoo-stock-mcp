@@ -613,14 +613,15 @@ server.tool(
   {
     operation: z.enum(["check", "build", "query"]),
     inputId: z.string().trim().min(1).optional(),
+    jobId: z.string().trim().min(1).optional(),
     generationId: z.string().trim().min(1).optional(),
     request: z.record(z.unknown()).optional(),
   },
-  async ({ operation, inputId, generationId, request }) => guard(async () => {
+  async ({ operation, inputId, jobId, generationId, request }) => guard(async () => {
     if (operation === "check") return { available: await checkWarehouse() };
     if (operation === "build") {
       if (!inputId) throw new Error("inputId is required for build");
-      return buildWarehouse(inputId);
+      return buildWarehouse(inputId, jobId);
     }
     if (!generationId) throw new Error("generationId is required for query");
     return queryWarehouse(generationId, request ?? {});

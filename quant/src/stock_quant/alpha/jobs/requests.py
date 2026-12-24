@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, Field, TypeAdapter, field_validator, model_validator
 
 from ...contracts import StrictModel
-from ..contracts import Hash, Identifier, ModelResourceBudget, PriceBasis, QuotePolicy
+from ..contracts import Hash, Identifier, ModelResourceBudget, PriceBasis, QuotePolicy, YahooV6Request
 from ..runtime_budget import TRAINING_RUNTIME_CONTRACT
 from ..models.baseline_comparison import BaselineComparisonConfig
 from ..models.hyperparameters import INT32_MAX, validate_hyperparameters
@@ -27,6 +27,7 @@ class PrepareStockDatasetJob(AlphaJobBase):
     end: AwareDatetime
     price_basis: PriceBasis = "price_basis_unverified"
     calendar_version: Identifier = "caller-supplied"
+    yahoo_v6: YahooV6Request | None = None
 
 
 class CaptureOptionChainJob(AlphaJobBase):

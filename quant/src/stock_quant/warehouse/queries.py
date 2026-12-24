@@ -17,7 +17,7 @@ QUERY_DATASETS = {
 }
 ALLOWED_KEYS = {
     "query", "kind", "dataset", "market", "fromMs", "toMs", "asOfMs", "symbols",
-    "cursor", "limit", "expectedCount",
+    "cursor", "limit", "expectedCount", "requireLatest",
 }
 
 
@@ -49,12 +49,27 @@ def _sqlite_row_matches(kind: str, row: dict[str, Any], request: dict[str, Any],
     return True
 
 
-def _encode_cursor(generation_id: str, offset: int) -> str:
-    payload = json.dumps({"v": 1, "generationId": generation_id, "offset": offset}, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+def _cursor_binding(kind: str, request: dict[str, Any]) -> str:
+    binding = {
+        "kind": kind,
+        "market": request.get("market"),
+        "symbols": sorted(str(item).upper() for item in request.get("symbols") or []),
+        "fromMs": request.get("fromMs"),
+        "toMs": request.get("toMs"),
+        "asOfMs": request.get("asOfMs"),
+    }
+    return hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
-def _decode_cursor(generation_id: str, raw: str) -> int:
+def _encode_cursor(generation_id: str, offset: int, binding: str | None = None) -> str:
+    payload: dict[str, Any] = {"v": 1, "generationId": generation_id, "offset": offset}
+    if binding is not None:
+        payload["binding"] = binding
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(generation_id: str, raw: str, binding: str | None = None) -> int:
     try:
         padded = raw + "=" * (-len(raw) % 4)
         value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
@@ -62,6 +77,8 @@ def _decode_cursor(generation_id: str, raw: str) -> int:
         raise ValueError("invalid warehouse cursor") from exc
     if value.get("v") != 1 or value.get("generationId") != generation_id or not isinstance(value.get("offset"), int) or value["offset"] < 0:
         raise ValueError("invalid warehouse cursor for generation")
+    if binding is not None and value.get("binding") != binding:
+        raise ValueError("invalid warehouse cursor for query filters")
     return int(value["offset"])
 
 
@@ -245,13 +262,34 @@ def _duckdb_query(
             params.append(int(as_of))
         base_sql = " AND ".join(base_where) if base_where else "TRUE"
         where_sql = " AND ".join(where) if where else "TRUE"
-        total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {where_sql}", params).fetchone()[0])
-        base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
-        order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
-        rows = con.execute(
-            f"SELECT * FROM {relation} WHERE {where_sql} ORDER BY {order_column} LIMIT ? OFFSET ?",
-            [*params, limit, cursor],
-        ).fetchall()
+        expiry_column = "expiration" if "expiration" in columns else ("expiry" if "expiry" in columns else None)
+        if kind == "options" and expiry_column and {"symbol", "contract"}.issubset(columns):
+            order_columns = [name for name in ("observedAt", "availableAt", "rowKey") if name in columns]
+            order_sql = ", ".join(f"{name} DESC" for name in order_columns) or "symbol DESC"
+            projected = ", ".join(f'"{name}"' for name in sorted(columns))
+            def eligible_relation(filter_sql: str) -> str:
+                return (
+                    f"(SELECT {projected} FROM (SELECT *, ROW_NUMBER() OVER "
+                    f"(PARTITION BY symbol, contract, {expiry_column} ORDER BY {order_sql}) AS __rn "
+                    f"FROM {relation} WHERE {filter_sql}) WHERE __rn = 1)"
+                )
+            eligible = eligible_relation(where_sql)
+            baseline = eligible_relation(base_sql)
+            total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
+            base_total = int(con.execute(f"SELECT COUNT(*) FROM {baseline}", base_params).fetchone()[0])
+            order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
+            rows = con.execute(
+                f"SELECT * FROM {eligible} ORDER BY {order_column} LIMIT ? OFFSET ?",
+                [*params, limit, cursor],
+            ).fetchall()
+        else:
+            total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {where_sql}", params).fetchone()[0])
+            base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
+            order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
+            rows = con.execute(
+                f"SELECT * FROM {relation} WHERE {where_sql} ORDER BY {order_column} LIMIT ? OFFSET ?",
+                [*params, limit, cursor],
+            ).fetchall()
         decoded = [dict(zip([desc[0] for desc in con.description], row)) for row in rows]
     finally:
         con.close()
@@ -262,7 +300,7 @@ def _duckdb_query(
     if excluded:
         gaps.append("strict-as-of-excluded")
     missing = max(0, int(request.get("expectedCount", total)) - total) if request.get("expectedCount") is not None else 0
-    next_cursor = _encode_cursor(generation_id, cursor + len(decoded)) if cursor + len(decoded) < total else None
+    next_cursor = _encode_cursor(generation_id, cursor + len(decoded), _cursor_binding(kind, request)) if cursor + len(decoded) < total else None
     return {
         "generationId": generation_id,
         "through": through,
@@ -285,8 +323,22 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
         row for row, partition_market in ((json.loads(item[0]), str(item[1])) for item in rows)
         if _sqlite_row_matches(kind, row, request, partition_market)
     ]
+    if kind == "options":
+        latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in decoded:
+            key = (
+                str(row.get("symbol", "")),
+                str(row.get("contract", "")),
+                str(row.get("expiration", row.get("expiry", ""))),
+            )
+            prior = latest.get(key)
+            rank = (int(row.get("observedAt") or 0), int(row.get("availableAt") or 0), str(row.get("rowKey", "")))
+            prior_rank = (int(prior.get("observedAt") or 0), int(prior.get("availableAt") or 0), str(prior.get("rowKey", ""))) if prior else (-1, -1, "")
+            if prior is None or rank > prior_rank:
+                latest[key] = row
+        decoded = sorted(latest.values(), key=lambda row: str(row.get("rowKey", "")))
     page = decoded[cursor: cursor + limit]
-    next_cursor = _encode_cursor(generation_id, cursor + len(page)) if cursor + len(page) < len(decoded) else None
+    next_cursor = _encode_cursor(generation_id, cursor + len(page), _cursor_binding(kind, request)) if cursor + len(page) < len(decoded) else None
     gaps: list[str] = []
     if kind == "daily" and not page:
         gaps.append("open_session")
@@ -307,10 +359,16 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
 
 def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -> dict[str, Any]:
     kind, limit, raw_cursor, normalized = _parse_request(request)
+    if generation_id == "latest":
+        latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        if latest_row is None:
+            raise ValueError("generation not found: latest")
+        generation_id = str(latest_row[0])
     gen = conn.execute("SELECT id, input_id, through FROM yahoo_generations WHERE id = ?", (generation_id,)).fetchone()
     if gen is None:
         raise ValueError(f"generation not found: {generation_id}")
-    cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor)
+    binding = _cursor_binding(kind, normalized)
+    cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
     input_id = str(gen[1])
     through = int(gen[2])
     try:
@@ -333,11 +391,27 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any])
     result.update({"inputId": input_id, "sources": ["yahoo"]})
     try:
         library = conn.execute("SELECT library_id, through FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
+        library_id = str(library[0]) if library is not None else None
         if library is not None:
-            result["libraryId"] = str(library[0])
+            result["libraryId"] = library_id
             result["inputThrough"] = int(library[1])
-        pending = conn.execute("SELECT COUNT(*) FROM yahoo_generation_jobs WHERE state != 'committed'").fetchone()
-        result["pendingJobs"] = int(pending[0]) if pending else 0
+        pending = conn.execute("SELECT COUNT(*) FROM yahoo_generation_jobs WHERE state IN ('staged','staging','running')").fetchone()
+        pending_jobs = int(pending[0]) if pending else 0
+        result["pendingJobs"] = pending_jobs
+        latest = conn.execute("SELECT id,through FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        if latest is not None:
+            latest_id, latest_through = str(latest[0]), int(latest[1])
+            max_input = conn.execute("SELECT COALESCE(MAX(through),0) FROM yahoo_inputs WHERE library_id = ?", (library_id,)).fetchone() if library_id else None
+            latest_ready = pending_jobs == 0 and (max_input is None or latest_through >= int(max_input[0]))
+            result["latestGenerationId"] = latest_id
+            result["latestThrough"] = latest_through
+            result["latestState"] = "ready" if latest_ready else "not_ready"
+            result["requestedIsLatest"] = latest_id == generation_id
+            if normalized.get("requireLatest") and (latest_id != generation_id or not latest_ready):
+                result["rows"] = []
+                result["nextCursor"] = None
+                result["state"] = "not_ready"
+                result["gaps"] = list(dict.fromkeys([*result.get("gaps", []), "not_ready"]))
     except sqlite3.Error:
         result.setdefault("pendingJobs", 0)
     return result

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { makeTask, type YahooTask } from "../providers/yahoo-contracts.js";
 import { parseRule, ruleFromRequest, type Rule } from "../providers/yahoo-criteria.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
@@ -16,11 +17,26 @@ function invalid(failure: string): Continuation {
 }
 
 const MAX_WINDOW = 10_000;
+const EQUITY_PARTITION_FIELDS = ["intradaymarketcap", "marketCap", "regularMarketVolume", "volume"];
+const OPTION_PARTITION_FIELDS = ["expiration", "expirationDate", "strike", "openInterest", "volume", "intradaymarketcap"];
+
+function choosePartitionField(rows: any[], rule: Rule | null): { field: string; values: number[] } | null {
+  const candidates = [
+    ...(rule?.sortField ? [rule.sortField] : []),
+    ...(rule?.quoteType === "OPTION" ? OPTION_PARTITION_FIELDS : EQUITY_PARTITION_FIELDS),
+  ].filter((field, index, all) => all.indexOf(field) === index);
+  for (const field of candidates) {
+    const values = rows.map((row) => Number(row?.[field])).filter(Number.isFinite).sort((a, b) => a - b);
+    if (new Set(values).size >= 2) return { field, values };
+  }
+  return null;
+}
+
 function partition(task: YahooTask, rows: any[]): Continuation {
   const body = task.request.body as any;
-  const field = "intradaymarketcap";
-  const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
-  const spawn = (name: string, ...conditions: unknown[]) =>
+  const rule = ruleFromRequest(body);
+  const picked = choosePartitionField(rows, rule);
+  const spawnFor = (field: string) => (name: string, ...conditions: unknown[]) =>
     makeTask({
       dataset: task.dataset,
       scopeKey: task.scopeKey,
@@ -36,28 +52,34 @@ function partition(task: YahooTask, rows: any[]): Continuation {
         },
       },
     });
-  if (/^(?:retry:)?custom:region:\d+$/.test(task.variant)) {
-    // Yahoo clamps offsets above 10k. Use disjoint half-open bands, including absent caps.
-    return {
-      terminal: "partitioned",
-      children: [
-        spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }),
-        spawn("small", condition("gte", 0), condition("lt", 1e8)),
-        spawn("medium", condition("gte", 1e8), condition("lt", 1e9)),
-        spawn("large", condition("gte", 1e9)),
-      ],
-    };
+  if (!picked) {
+    if (/^(?:retry:)?custom:region:\d+$/.test(task.variant)) {
+      const field = "intradaymarketcap";
+      const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
+      const spawn = spawnFor(field);
+      return {
+        terminal: "partitioned",
+        children: [
+          spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }),
+          spawn("small", condition("gte", 0), condition("lt", 1e8)),
+          spawn("medium", condition("gte", 1e8), condition("lt", 1e9)),
+          spawn("large", condition("gte", 1e9)),
+        ],
+      };
+    }
+    return invalid("screener truncated: no separating verified dimension");
   }
-  const caps = [...new Set<number>(rows.map((r) => r.marketCap).filter(Number.isFinite))].sort((a, b) => a - b);
-  if (caps.length < 2) return invalid("screener truncated: no separating market cap");
-  const pivot = caps[Math.floor(caps.length / 2)];
+  const { field, values } = picked;
+  const pivot = values[Math.floor(values.length / 2)];
+  const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
+  const spawn = spawnFor(field);
   const stagnant = body.query.operands.some(
     (op: any) =>
       op.operands[0] === field && (op.operator === "gte" ? pivot <= op.operands[1] : pivot >= op.operands[1]),
   );
   if (stagnant) return invalid("screener partition did not narrow the range");
   const children = [spawn("lo", condition("lt", pivot)), spawn("hi", condition("gte", pivot))];
-  if (rows.some((row) => !Number.isFinite(row.marketCap))) {
+  if (rows.some((row) => !Number.isFinite(Number(row?.[field])))) {
     children.push(spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }));
   }
   return { terminal: "partitioned", children };
@@ -77,9 +99,37 @@ function screenFamily(variant: string) {
 
 // One fresh generation per query. Keep every superseded response for audit,
 // but never seed a universe or count its rows against the replacement snapshot.
-export async function screenPage(runId: string, task: YahooTask, data: any): Promise<Continuation> {
+export async function screenPage(runId: string, task: YahooTask, data: any, sourceVersion?: string): Promise<Continuation> {
   const family = screenFamily(task.variant);
   const db = await sqliteDatabase();
+  const result = data?.finance?.result?.[0];
+  const requestRule = task.request.method === "POST" ? ruleFromRequest(task.request.body) : null;
+  const responseRule = requestRule ?? parseRule(result?.rawCriteria ?? result?.criteria ?? result);
+  const ruleEquivalent = requestRule && responseRule
+    ? requestRule.quoteType === responseRule.quoteType &&
+      JSON.stringify(requestRule.filters) === JSON.stringify(responseRule.filters)
+    : null;
+  const sortEquivalent = requestRule && responseRule
+    ? requestRule.sortField === responseRule.sortField && requestRule.sortType === responseRule.sortType
+    : null;
+  const digest = sourceVersion ?? createHash("sha256").update(JSON.stringify(data ?? null)).digest("hex");
+  db.prepare(
+    `INSERT INTO yahoo_screen_evidence
+     (run_id,task_key,source,source_version,rule_json,sort_field,sort_type,quote_type,
+      rule_equivalent,sort_equivalent,created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(run_id,task_key) DO UPDATE SET
+       source=excluded.source,source_version=excluded.source_version,rule_json=excluded.rule_json,
+       sort_field=excluded.sort_field,sort_type=excluded.sort_type,quote_type=excluded.quote_type,
+       rule_equivalent=excluded.rule_equivalent,sort_equivalent=excluded.sort_equivalent,created_at=excluded.created_at`
+  ).run(
+    runId, task.taskKey, task.request.path, digest,
+    responseRule ? JSON.stringify(responseRule) : null,
+    responseRule?.sortField ?? null, responseRule?.sortType ?? null, responseRule?.quoteType ?? null,
+    ruleEquivalent == null ? null : ruleEquivalent ? 1 : 0,
+    sortEquivalent == null ? null : sortEquivalent ? 1 : 0,
+    new Date().toISOString()
+  );
   const retry = "retry:" + family + "0";
   if (
     !family.startsWith("retry:") &&

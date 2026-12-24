@@ -104,6 +104,13 @@ class DatasetManifest(StrictModel):
         return self
 
 
+class YahooV6Request(StrictModel):
+    reader: Literal["sqlite", "warehouse"] = "warehouse"
+    version_id: Identifier
+    as_of_ms: int = Field(ge=0)
+    exploratory: bool = False
+
+
 class StockDatasetRequest(StrictModel):
     source: Identifier = "yahoo"
     symbols: list[Identifier] = Field(min_length=1, max_length=1000)
@@ -114,7 +121,7 @@ class StockDatasetRequest(StrictModel):
     universe_definition: dict[str, Any] = Field(default_factory=dict)
     availability_policy: AvailabilityPolicy = "modeled_bar_end_plus_delay"
     adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
-    yahoo_v6: dict[str, Any] | None = None
+    yahoo_v6: YahooV6Request | None = None
 
     @field_validator("symbols")
     @classmethod
@@ -125,6 +132,13 @@ class StockDatasetRequest(StrictModel):
         if len(set(normalized)) != len(normalized):
             raise ValueError("Symbols must be unique")
         return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def v6_default_availability(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("yahoo_v6") is not None and "availability_policy" not in data:
+            return {**data, "availability_policy": "observed"}
+        return data
 
     @model_validator(mode="after")
     def period(self):

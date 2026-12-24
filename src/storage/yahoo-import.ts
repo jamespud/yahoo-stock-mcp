@@ -7,6 +7,7 @@ import { openDatabase } from "./database.js";
 import { loadSqliteMigrations, applySqliteMigrations } from "./migrations.js";
 import { defaultObjectRoot, objectKind, stageObject } from "./yahoo-objects.js";
 import { withSqliteTransaction } from "./sqlite.js";
+import { flattenResponseText } from "../providers/yahoo-transport.js";
 
 export interface ImportReport {
   files: number;
@@ -98,6 +99,14 @@ export async function importV5(source: string, target: string, dryRun = false): 
         const leafCount = Number((conn.db.prepare(
           "SELECT COUNT(*) c FROM yahoo_leaves WHERE run_id = ? AND capture_id = ?"
         ).get(row.run_id, row.id) as any).c);
+        if (bodyText) {
+          const rebuiltLeaves = flattenResponseText(bodyText, String(row.content_type ?? "")).leaves.length;
+          if (rebuiltLeaves !== leafCount) {
+            throw new Error(`source capture leaf count mismatch: ${row.run_id}/${row.id}`);
+          }
+        } else if (leafCount !== 0) {
+          throw new Error(`source capture body missing for leaves: ${row.run_id}/${row.id}`);
+        }
         leafTotal += leafCount;
         const nextSeq = Number((conn.db.prepare(
           "SELECT COALESCE(MAX(commit_index),0)+1 seq FROM yahoo_capture_refs WHERE run_id = ?"
@@ -118,6 +127,11 @@ export async function importV5(source: string, target: string, dryRun = false): 
       applySqliteMigrations(conn, remaining, { allowV5Upgrade: true });
       conn.db.prepare("UPDATE yahoo_runs SET status='cancelled', finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP) WHERE status IN ('running','paused','partial')").run();
       conn.db.prepare("UPDATE yahoo_tasks SET status='unprobed' WHERE status IN ('running','pending')").run();
+      const foreignKeyErrors = conn.db.prepare("PRAGMA foreign_key_check").all();
+      if (foreignKeyErrors.length) throw new Error("imported archive failed foreign_key_check");
+      const integrity = conn.db.prepare("PRAGMA integrity_check").get() as any;
+      if (String(Object.values(integrity)[0]) !== "ok") throw new Error("imported archive failed integrity_check");
+      conn.db.exec("VACUUM");
       conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       const files = 1 + Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_objects").get() as any).c);
       const capturesCount = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);

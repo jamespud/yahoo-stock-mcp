@@ -334,6 +334,69 @@ function discoveryTasks(symbol: string): YahooTask[] {
   });
 }
 
+
+function datasetMatches(requested: readonly string[], dataset: string): boolean {
+  const values = new Set(requested.map((value) => value.trim().toLowerCase()));
+  if (values.has("all") || values.has("archive")) return true;
+  const aliases: Record<string, string[]> = {
+    quotes: ["quote"], quote: ["quote"], financials: ["statements", "series"], statements: ["statements"],
+    series: ["series"], bars: ["chart"], chart: ["chart"], options: ["options"], news: ["search"],
+    search: ["search"], market: ["market", "screener", "taxonomy"], screener: ["screener"],
+    taxonomy: ["taxonomy"], calendar: ["calendar"], profile: ["summary"], summary: ["summary"],
+    research: ["peers", "insights", "lookup", "extensions"], discovery: ["discovery-page", "discovery-asset"],
+    stream: ["stream"], probe: ["probe"],
+  };
+  for (const value of values) {
+    if (value === dataset || (aliases[value] ?? []).includes(dataset)) return true;
+  }
+  return false;
+}
+
+function applyScopeFilters(tasks: YahooTask[], input: Manifest): YahooTask[] {
+  const fromSec = input.from ? Math.floor(Date.parse(input.from) / 1000) : null;
+  const toSec = input.to ? Math.floor(Date.parse(input.to) / 1000) : null;
+  const filtered = input.datasets?.length
+    ? tasks.filter((task) => datasetMatches(input.datasets!, task.dataset))
+    : tasks;
+  if (fromSec == null && toSec == null) return filtered;
+  const out: YahooTask[] = [];
+  for (const task of filtered) {
+    const query = task.request.query;
+    if (!query || (query.period1 === undefined && query.period2 === undefined)) {
+      out.push(task);
+      continue;
+    }
+    const period1 = Number(query.period1 ?? 0);
+    const period2 = Number(query.period2 ?? Math.floor(Date.now() / 1000));
+    const next1 = fromSec == null ? period1 : Math.max(period1, fromSec);
+    const next2 = toSec == null ? period2 : Math.min(period2, toSec);
+    if (!Number.isFinite(next1) || !Number.isFinite(next2) || next1 >= next2) continue;
+    out.push(makeTask({
+      dataset: task.dataset,
+      scopeKey: task.scopeKey,
+      variant: task.variant,
+      parentKey: task.parentKey,
+      dynamic: task.dynamic,
+      request: { ...task.request, query: { ...query, period1: next1, period2: next2 } },
+    }));
+  }
+  return out;
+}
+
+export function probeTasksForMarket(marketRaw: string, lang = "en-US", nowMs = Date.now()): YahooTask[] {
+  const market = marketRaw.trim().toUpperCase();
+  const scope = `probe:${market}`;
+  const nowSec = Math.floor(nowMs / 1000);
+  return [
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "market-summary", request: queryHost("/v6/finance/quote/marketSummary", { lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "market-time", request: queryHost("/v6/finance/markettime", { market, lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "screener-day-gainers", request: queryHost("/v1/finance/screener/predefined/saved", { scrIds: "day_gainers", count: 1, start: 0, lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "template-aapl", request: queryHost("/v10/finance/quoteSummary/AAPL", { modules: "price,assetProfile,financialData", formatted: "false", lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "chart-window-aapl", request: queryHost("/v8/finance/chart/AAPL", { interval: "1d", range: "5d" }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "known-value-aapl", request: queryHost("/ws/fundamentals-timeseries/v1/finance/timeseries/AAPL", { type: "EQT07_12M,shares_out", period1: 0, period2: nowSec }) }),
+  ];
+}
+
 export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[], marketOverride?: string): YahooTask[] {
   const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
@@ -346,10 +409,7 @@ export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor
   }
   for (const region of regions) tasks.push(...regionTasks(region, input, nowMs));
   for (const market of [...new Set((input.probeMarkets ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))]) {
-    const lang = input.lang ?? "en-US";
-    const scope = `probe:${market}`;
-    tasks.push(makeTask({ dataset: "probe", scopeKey: scope, variant: "market-summary", request: queryHost("/v6/finance/quote/marketSummary", { lang, region: market }) }));
-    tasks.push(makeTask({ dataset: "probe", scopeKey: scope, variant: "market-time", request: queryHost("/v6/finance/markettime", { market, lang, region: market }) }));
+    tasks.push(...probeTasksForMarket(market, input.lang ?? "en-US", nowMs));
   }
   const universe = [...new Set((input.universe ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   for (const region of universe) tasks.push(...regionTasks(region, input, nowMs, `universe:${region}`));
@@ -379,7 +439,7 @@ export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor
   }
   if (input.includeDiscovery !== false) for (const symbol of symbols) tasks.push(...discoveryTasks(symbol));
   const seen = new Set<string>();
-  return tasks.filter((task) => {
+  return applyScopeFilters(tasks, input).filter((task) => {
     if (seen.has(task.taskKey)) return false;
     seen.add(task.taskKey);
     return true;

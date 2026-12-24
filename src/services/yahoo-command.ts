@@ -15,7 +15,8 @@ import { getYahooRun } from "../storage/yahoo-full.js";
 import { freezeInput } from "../storage/yahoo-input.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 import { project } from "./yahoo-project.js";
-import { makeTask, type Manifest, type RunReport, type YahooTask } from "../providers/yahoo-contracts.js";
+import { type Manifest, type RunReport, type YahooTask } from "../providers/yahoo-contracts.js";
+import { probeTasksForMarket } from "../providers/yahoo-catalog.js";
 
 export interface CommandOptions extends RunYahooOptions {
   dryRun?: boolean;
@@ -53,23 +54,7 @@ function reportReasons(report: RunReport): string[] {
 }
 
 function probeTasks(market: string, manifest: Manifest): YahooTask[] {
-  const region = market.toUpperCase();
-  const lang = manifest.lang ?? "en-US";
-  const scopeKey = `probe:${region}`;
-  return [
-    makeTask({
-      dataset: "probe",
-      scopeKey,
-      variant: "market-summary",
-      request: { host: "query1.finance.yahoo.com", method: "GET", path: "/v6/finance/quote/marketSummary", query: { lang, region }, purpose: "business" },
-    }),
-    makeTask({
-      dataset: "probe",
-      scopeKey,
-      variant: "market-time",
-      request: { host: "query1.finance.yahoo.com", method: "GET", path: "/v6/finance/markettime", query: { market: region, lang, region }, purpose: "business" },
-    }),
-  ];
+  return probeTasksForMarket(market, manifest.lang ?? "en-US", Date.now());
 }
 
 export interface ProbeResult {
@@ -292,7 +277,7 @@ export async function execute(input: Manifest | { resume: string }, options: Com
       parts.push({ id: `probe:${scope.key}`, status: result.status, required: false, reasons: result.diagnostics });
       continue;
     }
-    const report = await runYahooFull(scope.manifest, options);
+    const report = await runYahooFull(scope.manifest, { ...options, snapshotKey: group.id });
     reports.push(report);
     const outcome = outcomeFor(report);
     await replaceGroupRun(group.id, placeholder, report.runId, {

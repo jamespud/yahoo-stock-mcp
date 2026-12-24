@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { withSqliteTransaction } from "./sqlite.js";
 import type { Capture } from "../providers/yahoo-contracts.js";
@@ -55,6 +55,29 @@ export async function readCaptureBody(db: any, runId: string, captureId: string)
   return Buffer.from(String(row.body_text ?? ""), "utf8");
 }
 
+function objectPath(rootPath: string, digest: string): string {
+  if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error(`DIGEST invalid object digest: ${digest}`);
+  const base = resolve(rootPath, "objects");
+  const path = resolve(base, `${digest}.gz`);
+  if (!path.startsWith(base + sep)) throw new Error("DIGEST object path escapes root");
+  return path;
+}
+
+export async function readObjectByDigest(db: any, digest: string): Promise<Buffer> {
+  const row = db.prepare("SELECT root_path FROM yahoo_objects WHERE digest = ?").get(digest);
+  if (!row) throw new Error(`DIGEST object not found: ${digest}`);
+  const path = objectPath(String(row.root_path), digest);
+  let text: string;
+  try {
+    text = gunzipSync(readFileSync(path)).toString("utf8");
+  } catch {
+    throw new Error(`CORRUPT gzip object: ${digest}`);
+  }
+  const actual = createHash("sha256").update(text, "utf8").digest("hex");
+  if (actual !== digest) throw new Error(`DIGEST mismatch: ${digest}`);
+  return Buffer.from(text, "utf8");
+}
+
 export async function readBody(db: any, runId: string, captureId: string): Promise<Buffer> {
   const row = db.prepare(
     `SELECT o.digest, o.root_path FROM yahoo_capture_refs r
@@ -62,7 +85,7 @@ export async function readBody(db: any, runId: string, captureId: string): Promi
      WHERE r.run_id = ? AND r.capture_id = ?`
   ).get(runId, captureId);
   if (!row) throw new Error(`DIGEST missing object ref for ${runId}/${captureId}`);
-  const path = join(resolve(row.root_path, "objects"), `${row.digest}.gz`);
+  const path = objectPath(String(row.root_path), String(row.digest));
   let text: string;
   try {
     text = gunzipSync(readFileSync(path)).toString("utf8");

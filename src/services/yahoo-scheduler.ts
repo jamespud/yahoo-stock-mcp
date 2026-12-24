@@ -51,22 +51,35 @@ export async function tick(nowMs: number, signal: AbortSignal): Promise<string |
   if (signal.aborted) return null;
   const db = await sqliteDatabase();
   const rows = db.prepare(
-    `SELECT t.task_key,t.dataset,t.scope_key,t.updated_at,r.started_at,r.manifest_json,r.retry_at_ms
+    `SELECT t.task_key,t.dataset,t.scope_key,t.query_json,t.updated_at,r.started_at,r.manifest_json,r.retry_at_ms,
+            r.catalog_version,h.retry_at_ms host_retry_at_ms
      FROM yahoo_tasks t JOIN yahoo_runs r ON r.id = t.run_id
-     WHERE t.status = 'pending' ORDER BY t.updated_at ASC, t.task_key ASC LIMIT 5000`
-  ).all() as any[];
+     LEFT JOIN yahoo_host_retry_at h ON h.host = t.host
+     WHERE t.status = 'pending' AND (h.retry_at_ms IS NULL OR h.retry_at_ms <= ?)
+     ORDER BY t.updated_at ASC, t.task_key ASC LIMIT 5000`
+  ).all(nowMs) as any[];
   if (!rows.length) return null;
   const jobs: Job[] = rows.map((row: any) => {
     const layer = layerFor(String(row.dataset));
     const queuedAt = Date.parse(String(row.started_at)) || nowMs;
-    const dueAt = Math.max(queuedAt, Number(row.retry_at_ms ?? 0));
+    const dueAt = Math.max(queuedAt, Number(row.retry_at_ms ?? 0), Number(row.host_retry_at_ms ?? 0));
     const scope = String(row.scope_key);
-    const market = /^(?:market|universe|probe):([^:]+)/.exec(scope)?.[1] ?? "GLOBAL";
     let priority = 100;
+    let manifest: Record<string, any> = {};
     try {
-      const manifest = JSON.parse(String(row.manifest_json ?? "{}"));
+      const parsed = JSON.parse(String(row.manifest_json ?? "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) manifest = parsed;
       priority = Number.isInteger(manifest.priority) ? Number(manifest.priority) : 100;
     } catch { /* malformed manifests are handled by the run executor */ }
+    let query: Record<string, any> = {};
+    try {
+      const parsed = JSON.parse(String(row.query_json ?? "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) query = parsed;
+    } catch { /* malformed query metadata falls back to the manifest */ }
+    const market = String(
+      /^(?:market|universe|probe):([^:]+)/.exec(scope)?.[1] ??
+      query.region ?? query.market ?? manifest.regions?.[0] ?? "GLOBAL"
+    ).toUpperCase();
     return {
       id: String(row.task_key),
       market,
@@ -83,10 +96,16 @@ export async function tick(nowMs: number, signal: AbortSignal): Promise<string |
     const slot = Number(state?.slot ?? 0) + 1;
     const job = choose(jobs, slot, nowMs);
     if (!job) return null;
+    const calendarVersion = String(rows.find((row) => String(row.task_key) === job.id)?.catalog_version ?? "unknown");
     db.prepare(
-      `INSERT INTO yahoo_scheduler_state(id,slot,updated_at) VALUES (1,?,CURRENT_TIMESTAMP)
-       ON CONFLICT(id) DO UPDATE SET slot = excluded.slot, updated_at = CURRENT_TIMESTAMP`
-    ).run(slot);
+      `INSERT INTO yahoo_scheduler_state
+       (id,slot,last_job_id,last_market,last_layer,last_priority,last_due_at,last_until,last_calendar_version,updated_at)
+       VALUES (1,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+       ON CONFLICT(id) DO UPDATE SET
+         slot=excluded.slot,last_job_id=excluded.last_job_id,last_market=excluded.last_market,
+         last_layer=excluded.last_layer,last_priority=excluded.last_priority,last_due_at=excluded.last_due_at,
+         last_until=excluded.last_until,last_calendar_version=excluded.last_calendar_version,updated_at=CURRENT_TIMESTAMP`
+    ).run(slot, job.id, job.market, job.layer, job.priority, job.dueAt, job.until ?? null, calendarVersion);
     return job.id;
   });
 }

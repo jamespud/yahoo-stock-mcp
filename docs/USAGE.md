@@ -93,18 +93,21 @@ CLI `--full` selects `all` by default. Incremental runs remember the mode per sy
 
 A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
 
-Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening. Permanent leaf tables are retired, duplicate bodies share one compressed object, and `--universe` is the only mode that expands discovered members into per-symbol work. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
+Request and byte budgets are cumulative per run. The budget ledger also records UTC day and market dimensions; optional `global`, `global:day:<UTC-date>`, `market:<REGION>`, and `market:<REGION>:day:<UTC-date>` limits are enforced as the minimum remaining allowance. Authentication, retries, redirects and stream handshakes consume requests. A response that would exceed the archive ceiling pauses without committing a partial body. HTTP 429 is isolated by host so another Yahoo host can continue; the same host resumes after `retryAt`. MCP pauses outstanding work after a 20-second slice. A symbol scope never injects a market-wide screener. Permanent leaf tables are retired, duplicate bodies share one compressed object, and `--universe` is the only mode that expands discovered members into per-symbol work. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
 
 Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `probe_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, `get_yahoo_series`, `get_yahoo_analytics`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
 
 ### v6 archive, scopes and optional analytics
 
-Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice.
+Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice. Shared fetch work is bound to the frozen snapshot, scope, language, region, dataset, rule version, canonical request and fixed window; it is reused only inside the 5-minute freshness window and never for real-time streams. Frozen inputs also bind member versions and scoped watermarks, and incremental warehouse generations carry forward unaffected parent partitions.
 
 ```bash
 # Explicit market and scope combinations
 yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
 yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
+
+# Explicit bounded foreground scheduling; server startup never starts a scheduler
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 
 # Read-only market diagnostics; no business snapshot or budget change
 yahoo-stock-mcp probe --market US
@@ -117,9 +120,12 @@ yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored
 
 # Optional warehouse (Python >=3.12, pyarrow and duckdb)
 yahoo-stock-mcp analytics check
-yahoo-stock-mcp analytics build --input-id <inputId>
+yahoo-stock-mcp analytics build --input-id <inputId> --job-id <optional-resume-id>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
 ```
+
+`requireLatest` returns `state: "not_ready"` with no rows when the requested generation is not the newest ready one; an explicit old generation remains readable. Reusing a committed `--job-id` returns the original result without starting Python, and a new job can resume after an interrupted build.
 
 The base npm install still requires no Python. A request with `outputs:["analytics"]` fails before network access when the optional runtime is unavailable. Published Parquet generations are immutable; queries reject missing, tampered or cross-library manifests. Research reads use the same evidence rule in SQLite and Parquet and exclude missing or conflicting availability evidence.
 
@@ -159,6 +165,7 @@ Commands:
   db:init                Create the database if missing, then bootstrap schema + migrations
   db:migrate             Apply pending migrations to an existing database
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics
   analytics             Check, build or query the optional versioned warehouse
   version                Print the version number

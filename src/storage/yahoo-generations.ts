@@ -58,6 +58,25 @@ export function publishGeneration(db: any, jobId: string, inputId: string, expec
         ).run(id, dataset, market, period, row.row_key, row.row_json);
       }
     }
+    if (expectedParent) {
+      const inherited = db.prepare(
+        `SELECT dataset,market,period,row_count,digest
+         FROM yahoo_generation_partitions WHERE generation_id = ? ORDER BY dataset,market,period`
+      ).all(expectedParent) as any[];
+      for (const part of inherited) {
+        const key = `${part.dataset}:${part.market}:${part.period}`;
+        if (groups.has(key)) continue;
+        db.prepare(
+          "INSERT INTO yahoo_generation_partitions(generation_id,dataset,market,period,row_count,digest) VALUES (?,?,?,?,?,?)"
+        ).run(id, part.dataset, part.market, part.period, part.row_count, part.digest);
+        db.prepare(
+          `INSERT INTO yahoo_partition_rows(generation_id,dataset,market,period,row_key,row_json)
+           SELECT ?, dataset, market, period, row_key, row_json
+           FROM yahoo_partition_rows
+           WHERE generation_id = ? AND dataset = ? AND market = ? AND period = ?`
+        ).run(id, expectedParent, part.dataset, part.market, part.period);
+      }
+    }
     db.prepare("UPDATE yahoo_generation_jobs SET state = 'committed' WHERE job_id = ?").run(jobId);
   });
   return id;

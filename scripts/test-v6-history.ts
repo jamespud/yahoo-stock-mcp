@@ -74,6 +74,10 @@ test("cursor_binds_capture_and_pages_exact_leaves", async () => {
     const first = await scanLeaves(db, { runId: "run", captureId: "c2", limit: 2 }, 4096, Date.now() + 1000);
     assert.equal(first.rows.length, 2);
     assert.ok(first.nextCursor);
+    const library = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get() as any;
+    db.prepare("UPDATE yahoo_library SET library_id = 'other-library' WHERE id = 1").run();
+    await assert.rejects(scanLeaves(db, { runId: "run", captureId: "c2", limit: 2, cursor: first.nextCursor! }, 4096, Date.now() + 1000), /another library/);
+    db.prepare("UPDATE yahoo_library SET library_id = ? WHERE id = 1").run(library.library_id);
     const second = await scanLeaves(db, { runId: "run", captureId: "c2", limit: 2, cursor: first.nextCursor! }, 4096, Date.now() + 1000);
     assert.equal(second.rows.length, 1);
     assert.equal(second.nextCursor, null);
