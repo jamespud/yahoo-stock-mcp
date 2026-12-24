@@ -60,7 +60,12 @@ export async function readBody(db: any, runId: string, captureId: string): Promi
   ).get(runId, captureId);
   if (!row) throw new Error(`DIGEST missing object ref for ${runId}/${captureId}`);
   const path = join(resolve(row.root_path, "objects"), `${row.digest}.gz`);
-  const text = gunzipSync(readFileSync(path)).toString("utf8");
+  let text: string;
+  try {
+    text = gunzipSync(readFileSync(path)).toString("utf8");
+  } catch {
+    throw new Error(`CORRUPT gzip object for ${runId}/${captureId}`);
+  }
   const digest = createHash("sha256").update(text, "utf8").digest("hex");
   if (digest !== String(row.digest)) throw new Error(`DIGEST mismatch for ${runId}/${captureId}`);
   return Buffer.from(text, "utf8");

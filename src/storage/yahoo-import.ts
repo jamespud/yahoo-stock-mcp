@@ -91,6 +91,8 @@ export async function importV5(source: string, target: string, dryRun = false): 
       }
       const remaining = all.filter((m) => m.version >= "0014_retire_yahoo_leaves");
       applySqliteMigrations(conn, remaining, { allowV5Upgrade: true });
+      conn.db.prepare("UPDATE yahoo_runs SET status='cancelled', finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP) WHERE status IN ('running','paused','partial')").run();
+      conn.db.prepare("UPDATE yahoo_tasks SET status='unprobed' WHERE status IN ('running','pending')").run();
       conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       const files = 1 + Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_objects").get() as any).c);
       const capturesCount = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);

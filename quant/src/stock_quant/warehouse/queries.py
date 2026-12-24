@@ -60,12 +60,19 @@ def query(db: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -
             decoded.append(value)
     page = decoded[offset: offset + limit]
     next_cursor = str(offset + len(page)) if offset + len(page) < len(decoded) else None
+    gaps: list[str] = []
+    if kind == "daily" and not page:
+        gaps.append("open_session")
+    missing = 0
+    expected = request.get("expectedCount")
+    if expected is not None:
+        missing = max(0, int(expected) - len(decoded))
     return {
         "generationId": generation_id,
         "through": int(gen[1]),
         "rows": page,
-        "gaps": [],
-        "missingCount": 0,
+        "gaps": gaps,
+        "missingCount": missing,
         "sourceVersions": ["2026-12-24.v1"],
         "nextCursor": next_cursor,
     }

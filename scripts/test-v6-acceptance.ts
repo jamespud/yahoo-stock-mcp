@@ -32,6 +32,11 @@ test("no_false_green", async () => {
     const result = await verifyV6(["--db", dbPath]);
     assert.equal(result.exitCode, 0);
     assert.equal(result.results.archive, "complete");
+    assert.equal(result.results.live, "unverified");
+    assert.equal(result.results.rankComplete, true);
+    const oversize = await verifyV6(["--db", dbPath, "--max-bytes", "1"]);
+    assert.equal(oversize.exitCode, 1);
+    assert.equal(oversize.results.archive, "failed");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

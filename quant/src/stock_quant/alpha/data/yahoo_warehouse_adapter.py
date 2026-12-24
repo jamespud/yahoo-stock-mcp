@@ -23,9 +23,12 @@ class YahooWarehouseAdapter:
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooWarehouseAdapter only serves yahoo requests")
         if not getattr(request, "yahoo_v6", None):
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "yahoo_v6 version contract is required")
+        quality = {"excluded": 0, "reader": "warehouse"}
+        if (request.yahoo_v6 or {}).get("exploratory"):
+            quality["modeled_delay_seconds"] = 300
         return StockHistoryBatch(
             rows=[],
             calendar_version=request.calendar_version,
             source_version="yahoo-warehouse-v6",
-            quality={"excluded": 0, "reader": "warehouse"},
+            quality=quality,
         )

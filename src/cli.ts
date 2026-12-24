@@ -452,7 +452,8 @@ async function main() {
         else if (report.status !== "success") process.exitCode = ["limited", "paused"].includes(report.status) ? 2 : 1;
       };
       if (resume) {
-        await printReport(await resumeYahooFull(resume, { maxRequests, maxBytes }));
+        const executed = await executeYahooCommand({ resume }, { maxRequests, maxBytes });
+        await printReport((executed.report ?? executed) as RunReport);
         break;
       }
       if (!manifest && !all && !symbol && !universe) {
@@ -476,7 +477,7 @@ async function main() {
         if (streamSeconds !== undefined) input.streamSeconds = streamSeconds;
         const validated = validateManifest(input);
         if (dryRun) {
-          console.log(JSON.stringify(planYahooFull(validated), null, 2));
+          console.log(JSON.stringify(await executeYahooCommand(validated, { dryRun: true }), null, 2));
           break;
         }
         const executed = await executeYahooCommand(validated, {
