@@ -6,19 +6,13 @@ export interface Rule {
 }
 
 const ALLOWED_OPERATORS = new Set(["gt", "gte", "lt", "lte", "eq", "ne"]);
-const ALLOWED_FIELDS = new Set([
-  "dayvolume",
-  "open_interest",
-  "exchange",
-  "region",
-  "quote_type",
-]);
+const FIELD_RE = /^[a-z_][a-z0-9_]*$/;
 
 function operands(node: any): [string, string | number] | null {
   if (Array.isArray(node) && node.length === 2) {
     const field = node[0];
     const value = node[1];
-    if (typeof field === "string" && ALLOWED_FIELDS.has(field) && (typeof value === "string" || typeof value === "number")) {
+    if (typeof field === "string" && FIELD_RE.test(field) && (typeof value === "string" || typeof value === "number")) {
       return [field, value];
     }
   }
