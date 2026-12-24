@@ -272,6 +272,27 @@ async function checkNewsLimits() {
   console.log("  ok  news respects zero and requested cap");
 }
 
+async function checkNewsIdentity() {
+  const malformed = [{}, null, "bad", { title: "No ID" }, { uuid: "x", title: " " },
+    { title: "No key", id: {} }, { title: "No time", providerPublishTime: "invalid" }];
+  await withYahooMock(async (agent) => {
+    const pool = agent.get("https://query1.finance.yahoo.com");
+    const path = (p: string) => p.startsWith("/v1/finance/search");
+    for (const item of malformed) {
+      pool.intercept({ path }).reply(200, { news: [{ uuid: "a", title: "Valid" }, item] });
+      await assert.rejects(fetchYahooNews("BAD", 2), /yahoo news/i);
+    }
+    pool.intercept({ path }).reply(200, { news: [
+      { id: 12, title: "Numeric" },
+      { title: "Fallback", providerPublishTime: 1760000000 },
+      {},
+    ] });
+    const valid = await fetchYahooNews("GOOD", 2);
+    assert.deepEqual(valid.map((article) => article.id), ["12", "1760000000-Fallback"]);
+  });
+  console.log("  ok  malformed news cannot generate shared placeholder IDs");
+}
+
 function httpJsonReply(body: unknown) {
   return {
     statusCode: 200,
@@ -380,6 +401,7 @@ try {
   await checkIntradayPagination();
   checkRevenueSelection();
   await checkNewsLimits();
+  await checkNewsIdentity();
   checkCanaryAssertions();
   console.log("Yahoo correctness regressions passed");
 } catch (err) {

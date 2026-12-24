@@ -224,7 +224,7 @@ if (process.argv.includes("--news-limit-child")) {
   p1.intercept({ path: (p: string) => p.startsWith("/v1/finance/search"), method: "GET" })
     .reply((opts: any) => {
       seenUrls.push(new URL(String(opts.path), "https://query1.finance.yahoo.com"));
-      return httpJsonReply(twoArticles);
+      return httpJsonReply(seenUrls.length > 2 ? { news: [{}] } : twoArticles);
     }).persist();
 
   const { config } = await import("../src/config.js");
@@ -233,6 +233,9 @@ if (process.argv.includes("--news-limit-child")) {
   const investingDisabled = async () => ({ status: 403, text: "blocked" });
   const first = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
   const second = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
+  const invalid = await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true }));
+  assert.equal(invalid.components.news.status, "failed");
+  assert.match(invalid.components.news.error ?? "", /yahoo news/);
   const db = await sqliteDatabase();
   const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
   const links = db.prepare(
@@ -243,7 +246,7 @@ if (process.argv.includes("--news-limit-child")) {
   closeStorageBackend();
   await newsAgent.close();
 
-  const validRequests = seenUrls.length === 2 && seenUrls.every((url) =>
+  const validRequests = seenUrls.length === 3 && seenUrls.every((url) =>
     url.searchParams.get("newsCount") === "1" &&
     !url.searchParams.has("news_count") &&
     url.searchParams.get("q") === "FIX"

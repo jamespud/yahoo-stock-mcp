@@ -239,13 +239,24 @@ export async function fetchYahooNews(symbol: string, count: number): Promise<New
   if (!Array.isArray(resp?.news)) throw new Error("yahoo news: missing news array");
   const items: NewsItem[] = [];
   for (const n of resp.news.slice(0, count)) {
+    if (typeof n?.title !== "string" || !n.title.trim()) {
+      throw new Error("yahoo news: missing article title");
+    }
+    const time = n.providerPublishTime;
+    if (time != null && (!Number.isSafeInteger(time) || time <= 0 || !Number.isFinite(new Date(time * 1000).getTime()))) {
+      throw new Error("yahoo news: invalid publication time");
+    }
+    const key = [n.uuid, n.id].find((id) =>
+      (typeof id === "string" && id.trim()) || Number.isSafeInteger(id)
+    );
+    if (key == null && time == null) throw new Error("yahoo news: missing article identity");
     items.push({
-      id: String(n.uuid ?? n.id ?? `${n.providerPublishTime}-${n.title}`),
+      id: key == null ? `${time}-${n.title}` : String(key).trim(),
       symbols: symbol,
-      title: n.title ?? "",
+      title: n.title,
       link: n.link ?? null,
       publisher: n.publisher ?? null,
-      publishedAt: n.providerPublishTime ? new Date(n.providerPublishTime * 1000).toISOString().slice(0, 19).replace("T", " ") : null,
+      publishedAt: time != null ? new Date(time * 1000).toISOString().slice(0, 19).replace("T", " ") : null,
       type: n.type ?? null,
     });
   }
