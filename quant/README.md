@@ -602,3 +602,18 @@ calendar hash and operator version. OHLCV aggregation currently requires raw
 source prices; it does not infer corporate actions or convert adjusted provider
 history into executable raw prices. Calendar interval expansion is capped at
 100,000 cells and derived snapshots retain the 10,000-bar import bound.
+
+
+## Versioned Yahoo warehouse
+
+The optional `warehouse` extra adds DuckDB for read-only analytics over frozen Yahoo
+v6 inputs. The base npm package does not install Python or require this extra. Use
+`npm run test:v6-warehouse` for the Node and Python warehouse contract tests.
+
+Frozen input manifests are addressed by input ID and expose `open_input` /
+`iter_rows` from `stock_quant.warehouse.inputs`. Generation publication is owned
+by Node (`src/storage/yahoo-generations.ts`); Python reads published generation
+IDs and never mutates production pointers. Warehouse query requests accept only
+`members`, `daily`, `financials` and `options`, with bounded pagination and
+as-of filters. Optional exploratory reruns mark modeled availability delays but
+never promote them to verified evidence.
