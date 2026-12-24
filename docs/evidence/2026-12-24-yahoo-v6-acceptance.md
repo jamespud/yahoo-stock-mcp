@@ -10,7 +10,7 @@ Commit: `c1bfd29` (implementation includes `2678eaa`, `2d081f5`, `0f4cad3`, `c1b
 |---|---|---|
 | Core Yahoo v6 implementation | PASS | `npm test`, `npm run test:yahoo-full` |
 | v6 contracts and failure fixtures | PASS | `npm run test:v6` |
-| Optional warehouse | PASS | `npm run test:v6-warehouse` |
+| Optional warehouse | PASS | `npm run test:v6-warehouse` on Node 22.24.0, 24.24.0 and 26.13.0 |
 | Quant research boundaries | PASS | `npm run test:quant-alpha`, `npm run test:quant-regression` |
 | Node 22.24.0 base install without Python | PASS | `YAHOO_STOCK_MCP_PYTHON=/nonexistent npm test` |
 | Node 24.24.0 base install without Python | PASS | `YAHOO_STOCK_MCP_PYTHON=/nonexistent npm test` |
@@ -28,7 +28,7 @@ Commit: `c1bfd29` (implementation includes `2678eaa`, `2d081f5`, `0f4cad3`, `c1b
   SQLite/stdio-MCP replay verifier.
 - `npm run test:v6`: 28 tests passed with the optional Python runtime available; 27 passed
   and 1 skipped when Python was disabled.
-- `npm run test:v6-warehouse`: 2 Node tests and 9 Python tests passed.
+- `npm run test:v6-warehouse`: 2 Node tests and 9 Python tests passed on Node 22.24.0, 24.24.0 and 26.13.0.
 - `npm run test:quant-alpha`: 438 passed.
 - `npm run test:quant-regression`: 652 passed, 25 skipped.
 - `npm run test:quant-mcp` and `npm run test:quant-data-validity` passed.
@@ -52,7 +52,8 @@ provided.
 - The historical 1,319-response frozen v5 reference archive is not present on this host.
   The v5 import-to-v6 acceptance path was exercised with a synthetic frozen archive in
   `verify_v6_imports_v5_source_before_archive_checks`.
-- Optional warehouse tests were run with the repository Python 3.14 environment; the
-  Python-disabled Node 22/24 runs prove the base package does not require Python.
+- Optional warehouse tests were run with the repository Python 3.14 environment on all
+  three Node versions; the Python-disabled Node 22/24 runs prove the base package does
+  not require Python.
 - No production database pointer was changed, no long-running scheduler was started,
   and no push or PR was created.
