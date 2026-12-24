@@ -11,6 +11,8 @@ import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 import { checkBody, connectArchive, snapshot } from "./yahoo-verifier-archive.js";
 import { businessAudit } from "./yahoo-verifier-business.js";
+import { readBody } from "../src/storage/yahoo-objects.js";
+import { flattenResponseText } from "../src/providers/yahoo-transport.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const tsxBin = resolve(root, "node_modules/.bin/tsx" + (process.platform === "win32" ? ".cmd" : ""));
@@ -84,7 +86,6 @@ async function verify(copy: ReturnType<typeof snapshot>) {
   const coverage: any[] = db.prepare("SELECT * FROM yahoo_coverage WHERE run_id=? ORDER BY scope_key,dataset,variant").all(id);
   const captures = db.prepare("SELECT id FROM yahoo_captures WHERE run_id=? ORDER BY rowid").all(id);
   const get = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
-  const leaves = db.prepare("SELECT * FROM yahoo_leaves WHERE run_id=? AND capture_id=? ORDER BY pointer");
   const blockers: string[] = [];
   const limits: string[] = [];
   const manifest = JSON.parse(run.manifest_json);
@@ -122,11 +123,29 @@ async function verify(copy: ReturnType<typeof snapshot>) {
       const c: any = get.get(id, row.id);
       const t = byKey.get(c.task_key);
       const fail = (msg: string) => blockers.push(label(c) + " " + c.id + " " + msg);
-      const rows = leaves.all(id, row.id);
-      const expected = checkBody(c, rows, fail);
+      let bodyText = "";
+      try {
+        bodyText = (await readBody(db, id, String(c.id))).toString("utf8");
+      } catch (error: any) {
+        fail("leaf mismatch: " + (error?.message ?? String(error)));
+      }
+      const verifiedCapture = { ...c, body_text: bodyText };
+      const flattened = flattenResponseText(bodyText, String(c.content_type ?? ""));
+      const rows = [...flattened.leaves].sort((a, b) => Buffer.compare(Buffer.from(a.pointer), Buffer.from(b.pointer))).map((leaf) => ({
+        run_id: id,
+        capture_id: String(c.id),
+        task_key: String(c.task_key),
+        dataset: String(c.dataset),
+        scope_key: String(c.scope_key),
+        variant: String(c.variant),
+        pointer: leaf.pointer,
+        value_type: leaf.type,
+        value_text: leaf.text,
+      }));
+      const expected = checkBody(verifiedCapture, rows, fail);
       actualLeaves += rows.length;
       expectedLeaves += expected;
-      await mcp.capture(c, rows);
+      await mcp.capture(verifiedCapture, rows);
       if (!t || group(t) !== group(c)) { fail("missing or mismatched task"); continue; }
       observed.add(t.task_key);
       const g = groups.get(group(t))!;
@@ -149,7 +168,7 @@ async function verify(copy: ReturnType<typeof snapshot>) {
     }
     await normalized.finish(mcp);
   } catch (error) { blockers.push(String(error)); } finally { await mcp.close(); }
-  const total = db.prepare("SELECT COUNT(*) n FROM yahoo_leaves WHERE run_id=?").get(id)!.n;
+  const total = Number(db.prepare("SELECT COALESCE(SUM(leaf_count),0) n FROM yahoo_capture_refs WHERE run_id=?").get(id)!.n);
   if (actualLeaves !== total) blockers.push("orphan leaf rows");
   for (const t of tasks) {
     if (!observed.has(t.task_key) && t.dataset !== "symbol-seed" && t.status !== "unprobed")

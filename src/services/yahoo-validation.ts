@@ -3,6 +3,7 @@ import type { YahooObservation } from "../providers/yahoo-observations.js";
 import { makeTask, type YahooTask, type Capture } from "../providers/yahoo-contracts.js";
 import { YAHOO_EXTRA_PROBE_KEYS } from "../providers/yahoo-financial-catalog.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
+import { readCaptureBody } from "../storage/yahoo-objects.js";
 
 const extra = new Set<string>(YAHOO_EXTRA_PROBE_KEYS);
 const revenueKeys = ["EQT07_12M", "annualTotalRevenue", "EQT07_3M", "quarterlyTotalRevenue"];
@@ -40,11 +41,12 @@ export async function revenueGap(runId: string, task: YahooTask, page: SeriesPag
   if (pending) return null;
   const quote = db
     .prepare(
-      "SELECT body_text FROM yahoo_captures WHERE run_id=? AND dataset='quote' AND scope_key=? AND http_status=200",
+      "SELECT id AS capture_id FROM yahoo_captures WHERE run_id=? AND dataset='quote' AND scope_key=? AND http_status=200",
     )
     .get(runId, task.scopeKey);
   const symbol = task.scopeKey.slice(7).toUpperCase();
-  const quoteType = quote && readJson(String(quote.body_text))?.quoteResponse?.result?.[0]?.quoteType;
+  const quoteText = quote ? (await readCaptureBody(db, runId, String(quote.capture_id))).toString("utf8") : "";
+  const quoteType = quote && readJson(quoteText)?.quoteResponse?.result?.[0]?.quoteType;
   if (quoteType && quoteType !== "EQUITY") return null;
   // Only validated, current observations can establish revenue. The last
   // batch is still in memory until its capture and status commit together.

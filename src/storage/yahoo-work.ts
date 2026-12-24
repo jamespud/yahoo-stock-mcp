@@ -8,6 +8,7 @@ import { stableRequestKey } from "../providers/yahoo-contracts.js";
 
 export interface Lease {
   key: string;
+  runId?: string;
   owner: string;
   generation: number;
   expiresAt: number;
@@ -28,7 +29,7 @@ function canonicalQueryFor(task: YahooTask): Record<string, string> {
 
 export function claim(db: any, runId: string, task: YahooTask, nowMs: number): Lease | null {
   const key = workKey(task);
-  const requestKey = stableRequestKey(task.request);
+  const requestKey = key;
   const now = nowMs;
   return withSqliteTransaction(db, () => {
     const existing = db.prepare("SELECT work_key FROM yahoo_works WHERE work_key = ?").get(key);
@@ -64,7 +65,7 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
        (work_key,generation,owner,run_id,expires_at,claimed_at)
        VALUES (?,?,?,?,?,?)`
     ).run(key, generation, owner, runId, expiresAt, now);
-    return { key, owner, generation, expiresAt };
+    return { key, runId, owner, generation, expiresAt };
   });
 }
 
@@ -83,7 +84,7 @@ export function publish(
     ).get(lease.key, lease.generation, lease.owner, now);
     if (!claimRow) throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
     db.prepare(
-      `INSERT INTO yahoo_work_captures
+      `INSERT OR REPLACE INTO yahoo_work_captures
        (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at)
        VALUES (?,?,?,?,?,?,?,1,1,?)`
     ).run(
@@ -97,8 +98,8 @@ export function publish(
       new Date(now).toISOString()
     );
     db.prepare(
-      `INSERT INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)
+      `INSERT OR REPLACE INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)
        VALUES (?,?,?,?,?)`
-    ).run(lease.key, capture.dataset, capture.variant, lease.generation, now);
+    ).run(lease.key, lease.runId ?? "unknown", capture.taskKey, lease.generation, now);
   });
 }

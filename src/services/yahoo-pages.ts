@@ -1,5 +1,6 @@
 import { makeTask, type YahooTask } from "../providers/yahoo-contracts.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
+import { readCaptureBody } from "../storage/yahoo-objects.js";
 
 export interface Continuation {
   children: YahooTask[];
@@ -134,12 +135,13 @@ async function checkScreen(runId: string, task: YahooTask, data: any, family: st
   const page = (variant: string) =>
     db
       .prepare(
-        "SELECT body_text FROM yahoo_captures WHERE run_id=? AND dataset='screener' AND scope_key=? AND variant=?",
+        "SELECT id, body_text FROM yahoo_captures WHERE run_id=? AND dataset='screener' AND scope_key=? AND variant=?",
       )
       .get(runId, task.scopeKey, variant);
   if (start > 0) {
-    const first = page(prefix + "0");
-    const initial = first && JSON.parse(String(first.body_text)).finance.result[0];
+    const first: any = page(prefix + "0");
+    const initialText = first ? (await readCaptureBody(db, runId, String(first.id))).toString("utf8") : "";
+    const initial = first && JSON.parse(initialText).finance.result[0];
     if (!initial || (initial.total ?? null) !== (result.total ?? null))
       return invalid("screener total changed while paging");
     if (rows.length && screenRows(initial)?.[0]?.symbol === rows[0].symbol)
@@ -178,12 +180,13 @@ async function checkScreen(runId: string, task: YahooTask, data: any, family: st
   let count = rows.length;
   for (const row of db
     .prepare(
-      `SELECT c.body_text,c.variant,t.terminal FROM yahoo_captures c
+      `SELECT c.id AS capture_id,c.variant,t.terminal FROM yahoo_captures c
     JOIN yahoo_tasks t USING(run_id,task_key) WHERE c.run_id=? AND c.dataset='screener' AND c.scope_key=?
     AND substr(c.variant,1,?)=? AND c.http_status=200`,
     )
-    .iterate(runId, task.scopeKey, check.length, check)) {
-    const saved = JSON.parse(String(row.body_text)).finance.result[0];
+    .all(runId, task.scopeKey, check.length, check)) {
+    const bodyText = (await readCaptureBody(db, runId, String(row.capture_id))).toString("utf8");
+    const saved = JSON.parse(bodyText).finance.result[0];
     if (row.variant === check + "0") expected = saved.total ?? null;
     if (row.terminal === "partitioned") continue;
     const previous = screenRows(saved) ?? [];
@@ -217,11 +220,12 @@ export async function searchPage(runId: string, task: YahooTask, data: any): Pro
   const seen = new Set<string>();
   for (const row of db
     .prepare(
-      `SELECT body_text FROM yahoo_captures WHERE run_id=? AND scope_key=?
+      `SELECT id AS capture_id FROM yahoo_captures WHERE run_id=? AND scope_key=?
     AND dataset='search' AND http_status=200 AND (variant='start:0' OR substr(variant,1,?)=?)`,
     )
-    .iterate(runId, task.scopeKey, family.length, family)) {
-    for (const key of searchIds(JSON.parse(String(row.body_text)))) seen.add(key);
+    .all(runId, task.scopeKey, family.length, family)) {
+    const bodyText = (await readCaptureBody(db, runId, String(row.capture_id))).toString("utf8");
+    for (const key of searchIds(JSON.parse(bodyText))) seen.add(key);
   }
   const ids = searchIds(data);
   const fresh = ids.some((id) => !seen.has(id));

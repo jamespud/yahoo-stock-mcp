@@ -38,8 +38,9 @@ import {
   saveYahooCapture,
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
-  yahooRequestCounter,
 } from "../storage/yahoo-full.js";
+import { reserve as reserveAttempt } from "../storage/yahoo-budget.js";
+import { claim, publish } from "../storage/yahoo-work.js";
 
 const FORBIDDEN_PATH_PART_RE = /(?:^|\/)(?:account|accounts|login|logout|signin|signout|subscribe|subscription|order|orders|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|oauth|consent|privacy|cookie|cookies|collect|telemetry|beacon|ads|ad[sd]?|pixel|track|graphql)(?:\/|$)/i;
 const STATIC_SUFFIX_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|html?)$/i;
@@ -436,7 +437,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const manifest = run.manifest;
   const transport = options.transport ?? new YahooCaptureTransport({ now });
   transport.signal = options.signal;
-  const reserve = await yahooRequestCounter(runId, owner);
+  const db = await sqliteDatabase();
   async function fits(task: YahooTask, capture: Capture) {
     if (run.maxBytes == null || run.bytesUsed + capture.byteLength <= run.maxBytes) return true;
     await markYahooTask(runId, task, "pending", "byte-budget",
@@ -483,7 +484,9 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       continue;
     }
     if (task.dataset === "stream") {
-      reserve(task);
+      const lease = claim(db, runId, task, now());
+      if (!lease) throw new Error("unable to claim stream lease");
+      reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
       const symbol = rootSymbolFromTask(task) ?? manifest.symbols?.[0] ?? "";
       const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
       const window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
@@ -498,6 +501,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         : null;
       const status: TaskStatus = capture.status === 200 ? "complete" : window.connected || continuation ? "limited" : "failed";
       const terminal = status === "complete" ? "stream-complete" : window.connected ? "stream-no-business-message-or-gap" : "stream-connect-failed";
+      publish(db, lease, capture, continuation ? [continuation] : [], now());
       await saveYahooCapture({
         runId, task, capture, status, terminal,
         issue: status === "complete" ? null : (window.errors[0] ?? (window.gaps[0]?.reason ?? "no pricing messages received")),
@@ -505,7 +509,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       });
       continue;
     }
-    transport.beforeRequest = () => reserve(task);
+    const lease = claim(db, runId, task, now());
+    if (!lease) throw new Error("unable to claim task lease");
+    transport.beforeRequest = () => {
+      reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
+    };
     let capture: Capture;
     try {
       capture = await transport.capture(task);
@@ -585,6 +593,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         byteLength: capture.byteLength,
         digest: capture.digest,
       };
+      publish(db, lease, stripped, newTasks, now());
       await saveYahooCapture({
         runId, task, capture: stripped, status: discoveryStatus,
         terminal: discoveryStatus === "complete" ? "discovery-source" : "discovery-source-failed",
@@ -726,6 +735,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       }
     }
 
+    publish(db, lease, capture, children, now());
     await saveYahooCapture({
       runId, task, capture, status, terminal, issue, attemptCount: 0, children, seriesPage,
     });

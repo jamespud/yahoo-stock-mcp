@@ -16,7 +16,8 @@ import type {
   YahooRequestSpec,
 } from "../providers/yahoo-contracts.js";
 import { canonicalQuery, validateJsonPointer } from "../providers/yahoo-contracts.js";
-import { sanitizeYahooQuery, sanitizeYahooBody, parseJsonExact, readJsonPointer, serializeJsonExact } from "../providers/yahoo-transport.js";
+import { sanitizeYahooQuery, sanitizeYahooBody, parseJsonExact, readJsonPointer, serializeJsonExact, flattenResponseText } from "../providers/yahoo-transport.js";
+import { defaultObjectRoot, objectKind, readBody, stageObject } from "./yahoo-objects.js";
 
 function dbNow(): string {
   return new Date().toISOString();
@@ -343,6 +344,8 @@ export async function saveYahooCapture(input: {
   const db = await sqliteDatabase();
   const { runId, task, capture } = input;
   const leaves: Leaf[] = capture.leaves ?? [];
+  const objectRoot = defaultObjectRoot();
+  const objectRef = await stageObject(objectRoot, capture);
   withSqliteTransaction(db, () => {
     db.prepare(
       `INSERT OR REPLACE INTO yahoo_captures
@@ -367,29 +370,25 @@ export async function saveYahooCapture(input: {
       capture.contentType,
       capture.byteLength,
       capture.digest,
-      capture.bodyText,
+      "",
       JSON.stringify(capture.redactedPaths),
       capture.dynamic ? 1 : 0,
       capture.error
     );
-    const leafStmt = db.prepare(
-      `INSERT OR IGNORE INTO yahoo_leaves
-       (run_id, capture_id, task_key, dataset, scope_key, variant, pointer, value_type, value_text)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    for (const leaf of leaves) {
-      leafStmt.run(
-        runId,
-        capture.id,
-        task.taskKey,
-        capture.dataset,
-        capture.scopeKey,
-        capture.variant,
-        leaf.pointer,
-        leaf.type,
-        leaf.text
-      );
-    }
+    db.prepare(
+      `INSERT OR IGNORE INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
+       VALUES (?,?,?,?,?)`
+    ).run(objectRef.digest, objectRef.bytes, objectKind(capture), objectRoot, new Date().toISOString());
+    const nextCommit = Number(db.prepare(
+      "SELECT COALESCE(MAX(commit_index),0) + 1 AS seq FROM yahoo_capture_refs WHERE run_id = ?"
+    ).get(runId).seq);
+    db.prepare(
+      `INSERT INTO yahoo_capture_refs
+       (run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(run_id,capture_id) DO UPDATE SET
+         object_digest=excluded.object_digest, leaf_count=excluded.leaf_count, commit_index=excluded.commit_index`
+    ).run(runId, capture.id, objectRef.digest, leaves.length, nextCommit, new Date().toISOString());
     db.prepare(
       `UPDATE yahoo_tasks SET status = ?, terminal = ?, issue = ?,
         attempts = attempts + ?, updated_at = CURRENT_TIMESTAMP
@@ -435,12 +434,11 @@ function refreshCoverage(db: any, runId: string, scopeKey: string, dataset: stri
             MAX(CASE WHEN http_status BETWEEN 200 AND 299 THEN fetched_at END) last_success_at
      FROM yahoo_captures WHERE run_id = ? AND scope_key = ? AND dataset = ? AND variant = ?`
   ).get(runId, scopeKey, dataset, variant);
-  // Look up only this variant's capture IDs, then count by the leaf primary key.
-  // Scanning the entire market's pointer index per page is quadratic.
   const leafAgg: any = db.prepare(
-    `SELECT COUNT(*) leaf_count FROM yahoo_captures c CROSS JOIN yahoo_leaves l
-     WHERE c.run_id = ? AND c.scope_key = ? AND c.dataset = ? AND c.variant = ?
-       AND l.run_id = c.run_id AND l.capture_id = c.id`
+    `SELECT COALESCE(SUM(r.leaf_count),0) leaf_count
+     FROM yahoo_captures c
+     JOIN yahoo_capture_refs r ON r.run_id = c.run_id AND r.capture_id = c.id
+     WHERE c.run_id = ? AND c.scope_key = ? AND c.dataset = ? AND c.variant = ?`
   ).get(runId, scopeKey, dataset, variant);
   const taskRows: any[] = db.prepare(
     `SELECT status, attempts, issue FROM yahoo_tasks
@@ -603,7 +601,6 @@ function decodeLeafCursor(cursor: string): LeafPosition {
 export async function queryYahooLeaves(input: LeafQuery): Promise<{ rows: LeafRow[]; nextCursor: string | null }> {
   const db = await sqliteDatabase();
   const cursor = input.cursor == null ? null : decodeLeafCursor(input.cursor);
-  // Resolve latest only on page one. A continuation always belongs to its original run.
   const requested = input.runId ?? cursor?.runId;
   const run = requested != null
     ? db.prepare("SELECT id, catalog_version FROM yahoo_runs WHERE id = ?").get(requested)
@@ -611,44 +608,63 @@ export async function queryYahooLeaves(input: LeafQuery): Promise<{ rows: LeafRo
   if (cursor && run?.id !== cursor.runId) throw new Error("invalid yahoo leaf cursor for run");
   if (!run) return { rows: [], nextCursor: null };
   const runId = String(run.id);
-  const safePrefix = input.pathPrefix != null ? input.pathPrefix.replace(/%/g, "\\%").replace(/_/g, "\\_") : null;
-  const safeContains = input.pathContains != null ? `%${input.pathContains.replace(/%/g, "\\%").replace(/_/g, "\\_")}%` : null;
-  const valueLike = input.valueContains != null ? `%${input.valueContains.replace(/%/g, "\\%").replace(/_/g, "\\_")}%` : null;
-  const where = ["run_id = ?"];
+  const binding = JSON.stringify([
+    run.catalog_version,
+    input.dataset ?? null,
+    input.scopeKey ?? null,
+    input.variant ?? null,
+    input.captureId ?? null,
+    input.pathPrefix ?? null,
+    input.pathContains ?? null,
+    input.valueContains ?? null,
+    input.valueType ?? null,
+  ]);
+  if (cursor && encodeLeafCursor(cursor, binding) !== input.cursor) throw new Error("invalid yahoo leaf cursor for query");
+  const where = ["c.run_id = ?"];
   const params: any[] = [runId];
-  if (input.dataset) { where.push("dataset = ?"); params.push(input.dataset); }
-  if (input.scopeKey) { where.push("scope_key = ?"); params.push(input.scopeKey); }
-  if (input.variant) { where.push("variant = ?"); params.push(input.variant); }
-  if (input.captureId) { where.push("capture_id = ?"); params.push(input.captureId); }
-  if (input.valueType) { where.push("value_type = ?"); params.push(input.valueType); }
-  if (safePrefix) { where.push("pointer LIKE ? ESCAPE '\\'"); params.push(`${safePrefix}%`); }
-  if (safeContains) { where.push("pointer LIKE ? ESCAPE '\\'"); params.push(safeContains); }
-  if (valueLike) { where.push("COALESCE(value_text,'') LIKE ? ESCAPE '\\'"); params.push(valueLike); }
-  // Bind the actual predicates before adding the page position or limit.
-  const binding = JSON.stringify([run.catalog_version, where, params]);
-  if (cursor) {
-    if (encodeLeafCursor(cursor, binding) !== input.cursor) throw new Error("invalid yahoo leaf cursor for query");
-    where.push("(capture_id, pointer) > (?, ?)");
-    params.push(cursor.captureId, cursor.pointer);
-  }
+  if (input.dataset) { where.push("c.dataset = ?"); params.push(input.dataset); }
+  if (input.scopeKey) { where.push("c.scope_key = ?"); params.push(input.scopeKey); }
+  if (input.variant) { where.push("c.variant = ?"); params.push(input.variant); }
+  if (input.captureId) { where.push("c.id = ?"); params.push(input.captureId); }
+  const captures = db.prepare(
+    `SELECT c.id, c.dataset, c.scope_key, c.variant, c.content_type
+     FROM yahoo_captures c
+     JOIN yahoo_capture_refs r ON r.run_id = c.run_id AND r.capture_id = c.id
+     WHERE ${where.join(" AND ")}
+     ORDER BY c.id ASC`
+  ).all(...params);
   const limit = Math.max(1, Math.min(500, input.limit ?? 100));
-  const rows = db.prepare(
-    `SELECT * FROM yahoo_leaves WHERE ${where.join(" AND ")}
-     ORDER BY capture_id ASC, pointer ASC LIMIT ?`
-  ).all(...params, limit + 1);
-  const hasMore = rows.length > limit;
-  const page = rows.slice(0, limit).map((r: any) => ({
-    runId: String(r.run_id),
-    captureId: String(r.capture_id),
-    dataset: String(r.dataset),
-    scopeKey: String(r.scope_key),
-    variant: String(r.variant),
-    pointer: String(r.pointer),
-    type: String(r.value_type),
-    text: r.value_text == null ? null : String(r.value_text),
-  }));
-  const last = page.at(-1);
-  return { rows: page, nextCursor: hasMore && last ? encodeLeafCursor(last, binding) : null };
+  const rows: LeafRow[] = [];
+  let hasMore = false;
+  for (const c of captures) {
+    const captureId = String(c.id);
+    if (cursor && captureId < cursor.captureId) continue;
+    const body = (await readBody(db, runId, captureId)).toString("utf8");
+    const flattened = flattenResponseText(body, String(c.content_type ?? ""));
+    const leaves = [...flattened.leaves].sort((a, b) => Buffer.compare(Buffer.from(a.pointer), Buffer.from(b.pointer)));
+    for (const leaf of leaves) {
+      if (cursor && captureId === cursor.captureId &&
+          Buffer.compare(Buffer.from(leaf.pointer), Buffer.from(cursor.pointer)) <= 0) continue;
+      if (input.valueType && leaf.type !== input.valueType) continue;
+      if (input.pathPrefix != null && !leaf.pointer.startsWith(input.pathPrefix)) continue;
+      if (input.pathContains != null && !leaf.pointer.includes(input.pathContains)) continue;
+      if (input.valueContains != null && !(leaf.text ?? "").includes(input.valueContains)) continue;
+      if (rows.length >= limit) { hasMore = true; break; }
+      rows.push({
+        runId,
+        captureId,
+        dataset: String(c.dataset),
+        scopeKey: String(c.scope_key),
+        variant: String(c.variant),
+        pointer: leaf.pointer,
+        type: leaf.type,
+        text: leaf.text,
+      });
+    }
+    if (hasMore) break;
+  }
+  const last = rows.at(-1);
+  return { rows, nextCursor: hasMore && last ? encodeLeafCursor(last, binding) : null };
 }
 
 export async function readYahooPayload(input: {
@@ -682,12 +698,14 @@ export async function readYahooPayload(input: {
   const row: any = db.prepare("SELECT * FROM yahoo_captures WHERE run_id = ? AND id = ?").get(runId, input.captureId);
   if (!row) return null;
   const redactedPaths = JSON.parse(String(row.redacted_paths_json));
+  const bodyBuf = await readBody(db, runId, String(row.id));
+  const bodyText = bodyBuf.toString("utf8");
   if (input.pointer !== undefined) {
     validateJsonPointer(input.pointer);
     let valueText: string | null = null;
     let valueType = "null";
     try {
-      const root = parseJsonExact(String(row.body_text));
+      const root = parseJsonExact(bodyText);
       const value = readJsonPointer(root, input.pointer);
       if (value) {
         valueType = value.kind;
@@ -701,7 +719,7 @@ export async function readYahooPayload(input: {
       captureId: String(row.id),
       digest: String(row.digest),
       contentType: String(row.content_type ?? ""),
-      totalBytes: Buffer.byteLength(String(row.body_text), "utf8"),
+      totalBytes: bodyBuf.length,
       offset: 0,
       nextOffset: null,
       encoding: "base64",
@@ -712,7 +730,7 @@ export async function readYahooPayload(input: {
       valueText,
     };
   }
-  const buf = Buffer.from(String(row.body_text), "utf8");
+  const buf = bodyBuf;
   const offset = Math.max(0, Math.min(buf.length, input.offset ?? 0));
   const maxBytes = Math.max(1, Math.min(256 * 1024, input.maxBytes ?? 64 * 1024));
   const end = Math.min(buf.length, offset + maxBytes);
@@ -737,7 +755,7 @@ export async function getYahooRunCounts(runId: string): Promise<{ tasks: Record<
     "SELECT status, COUNT(*) c FROM yahoo_tasks WHERE run_id = ? GROUP BY status ORDER BY status"
   ).all(runId)) tasks[String(row.status)] = Number(row.c);
   const captures = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_captures WHERE run_id = ?").get(runId).c);
-  const leaves = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_leaves WHERE run_id = ?").get(runId).c);
+  const leaves = Number(db.prepare("SELECT COALESCE(SUM(leaf_count),0) c FROM yahoo_capture_refs WHERE run_id = ?").get(runId).c);
   return { tasks, captures, leaves };
 }
 
@@ -792,7 +810,7 @@ export async function insertRunTasks(runId: string, tasks: YahooTask[]): Promise
 
 export async function countYahooLeaves(runId: string): Promise<number> {
   const db = await sqliteDatabase();
-  return Number(db.prepare("SELECT COUNT(*) c FROM yahoo_leaves WHERE run_id = ?").get(runId).c);
+  return Number(db.prepare("SELECT COALESCE(SUM(leaf_count),0) c FROM yahoo_capture_refs WHERE run_id = ?").get(runId).c);
 }
 
 export function selectTaskRequestSpec(task: YahooTask): YahooRequestSpec {

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { copyFileSync, constants, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, cpSync, constants, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -22,7 +22,11 @@ export function snapshot(source: string) {
     copyFileSync(source, path, constants.COPYFILE_FICLONE);
     if (existsSync(source + "-wal")) copyFileSync(source + "-wal", path + "-wal");
     if (before !== stamp()) throw new Error("Yahoo database changed during snapshot");
+    const objectsSource = process.env.YAHOO_STOCK_MCP_OBJECT_ROOT ? resolve(process.env.YAHOO_STOCK_MCP_OBJECT_ROOT) : source + "-objects";
+    const objectsTarget = path + "-objects";
+    if (existsSync(objectsSource)) cpSync(objectsSource, objectsTarget, { recursive: true });
     const conn = openDatabase(path);
+    conn.db.prepare("UPDATE yahoo_objects SET root_path = ?").run(objectsTarget);
     conn.db.exec("PRAGMA query_only=ON");
     return { db: conn.db, path, close() { conn.close(); remove(); } };
   } catch (error) {
