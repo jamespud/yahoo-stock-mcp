@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "./database.js";
 import { loadSqliteMigrations, applySqliteMigrations } from "./migrations.js";
 import { defaultObjectRoot, objectKind, stageObject } from "./yahoo-objects.js";
@@ -12,6 +13,7 @@ export interface ImportReport {
   captures: number;
   leaves: number;
   sealed: boolean;
+  estimatedBytes?: number;
 }
 
 function validateSqlite(path: string): void {
@@ -23,9 +25,29 @@ export async function importV5(source: string, target: string, dryRun = false): 
   const src = resolve(source);
   const dst = resolve(target);
   if (!statSync(src, { throwIfNoEntry: false })?.isFile()) throw new Error(`source is not a file: ${src}`);
+  if (resolve(src) === resolve(dst)) throw new Error("source and target must differ");
+  if (existsSync(dst) && readdirSync(dst).length) throw new Error(`target directory is not empty: ${dst}`);
+  const digestSource = () => {
+    const hash = createHash("sha256");
+    hash.update(readFileSync(src));
+    const wal = src + "-wal";
+    if (existsSync(wal)) hash.update(readFileSync(wal));
+    return hash.digest("hex");
+  };
+  const sourceDigest = digestSource();
+  if (dryRun) {
+    validateSqlite(src);
+    const dry = new DatabaseSync(src, { readOnly: true });
+    try {
+      const captures = Number((dry.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
+      const leaves = Number((dry.prepare("SELECT COUNT(*) c FROM yahoo_leaves").get() as any).c);
+      const bytes = statSync(src).size + (existsSync(src + "-wal") ? statSync(src + "-wal").size : 0);
+      return { files: 0, captures, leaves, sealed: false, estimatedBytes: bytes * 2 };
+    } finally {
+      dry.close();
+    }
+  }
   mkdirSync(dst, { recursive: true });
-  if (readdirSync(dst).length) throw new Error(`target directory is not empty: ${dst}`);
-  if (dryRun) return { files: 0, captures: 0, leaves: 0, sealed: false };
   const staging = mkdtempSync(join(dirname(dst), ".yahoo-import-"));
   const stagingDb = join(staging, basename(src));
   const stagingObjects = join(staging, `${basename(src)}-objects`);
@@ -47,6 +69,9 @@ export async function importV5(source: string, target: string, dryRun = false): 
       let leafTotal = 0;
       for (const row of captures) {
         const bodyText = String(row.body_text ?? "");
+        if (bodyText === "" && Number(row.byte_length) > 0) {
+          throw new Error(`source capture body is missing: ${row.run_id}/${row.id}`);
+        }
         const capture = {
           id: String(row.id),
           taskKey: String(row.task_key),
@@ -98,6 +123,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
       const capturesCount = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
       const sealed = !conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_leaves'").get();
       conn.close();
+      if (digestSource() !== sourceDigest) throw new Error("source archive changed during import");
       renameSync(stagingDb, finalDb);
       if (existsSync(stagingObjects)) renameSync(stagingObjects, finalObjects);
       published = true;

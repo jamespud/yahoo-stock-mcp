@@ -34,18 +34,27 @@ export function proveScreen(
     const runId = String(runIdOrRound);
     round = Number(roundArg ?? 1);
     let members: string[] = [];
+    let total: number | null = null;
     try {
-      const rows = db.prepare("SELECT symbol FROM yahoo_members WHERE version_id = ?").all(runId) as any[];
-      members = rows.map((r) => String(r.symbol));
+      const version = db.prepare("SELECT id,total FROM yahoo_member_versions WHERE run_id = ? ORDER BY created_at DESC LIMIT 1").get(runId) as any;
+      if (version) {
+        total = version.total == null ? null : Number(version.total);
+        const rows = db.prepare("SELECT symbol FROM yahoo_members WHERE version_id = ?").all(version.id) as any[];
+        members = rows.map((r) => String(r.symbol));
+      }
     } catch {
+      // Fall through to a published partition when member tables are absent.
+    }
+    if (!members.length) {
       try {
-        const rows = db.prepare("SELECT row_json FROM yahoo_partition_rows WHERE generation_id = ? ORDER BY row_key").all(runId) as any[];
+        const rows = db.prepare("SELECT row_json FROM yahoo_partition_rows WHERE generation_id = ? AND dataset = 'members' ORDER BY row_key").all(runId) as any[];
         members = rows.map((r) => String(JSON.parse(String(r.row_json)).symbol ?? r.row_key));
+        if (total == null) total = members.length;
       } catch {
         members = [];
       }
     }
-    source = { members, total: members.length };
+    source = { members, total };
   } else {
     source = sourceOrDb;
     round = Number(runIdOrRound);
@@ -57,8 +66,8 @@ export function proveScreen(
     rawUnique: unique.length,
     total,
     matched: total ?? source.members.length,
-    memberComplete: total != null,
-    rankComplete: false,
+    memberComplete: total != null && unique.length <= total,
+    rankComplete: total != null && unique.length >= total,
     gaps: total != null && unique.length < total ? ["incomplete partition"] : [],
   };
 }

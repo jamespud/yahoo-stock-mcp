@@ -12,8 +12,10 @@ def _db():
         """
         CREATE TABLE yahoo_generations (
           id TEXT PRIMARY KEY,
+          input_id TEXT NOT NULL,
           through INTEGER NOT NULL
         );
+        CREATE TABLE yahoo_inputs (id TEXT PRIMARY KEY, library_id TEXT, through INTEGER);
         CREATE TABLE yahoo_partition_rows (
           generation_id TEXT NOT NULL,
           dataset TEXT NOT NULL,
@@ -23,14 +25,15 @@ def _db():
           row_json TEXT NOT NULL,
           PRIMARY KEY (generation_id, dataset, market, period, row_key)
         );
-        INSERT INTO yahoo_generations VALUES ('g1', 8);
+        INSERT INTO yahoo_generations VALUES ('g1', 'input-8', 8);
+        INSERT INTO yahoo_inputs VALUES ('input-8', 'lib-1', 8);
         INSERT INTO yahoo_partition_rows VALUES
-          ('g1','members','US','2025-01','A','{"symbol":"A","id":"A"}'),
-          ('g1','daily','US','2025-01','A','{"symbol":"A","date":"2025-01-02","close":10,"closed":true}'),
+          ('g1','members','US','2025-01','A','{"symbol":"A","id":"A","availableAt":1}'),
+          ('g1','daily','US','2025-01','A','{"symbol":"A","date":"2025-01-02","close":10,"closed":true,"availableAt":1}'),
           ('g1','daily','US','2025-01','B','{"symbol":"B","date":"2025-01-03","close":20,"closed":false}'),
           ('g1','financials','US','2025-01','A','{"symbol":"A","value":"101.25","verified":true,"availableAt":1}'),
           ('g1','financials','US','2025-01','A2','{"symbol":"A","value":"999","verified":true,"availableAt":9999999999999}'),
-          ('g1','options','US','2025-01','A','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":12}');
+          ('g1','options','US','2025-01','A','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":12,"availableAt":1}');
         """
     )
     return db
@@ -40,7 +43,7 @@ def test_four_queries_respect_evidence():
     db = _db()
     common = {"market": "US", "fromMs": 0, "toMs": 9_999_999_999_999, "asOfMs": 10_000}
     members = query(db, "g1", {**common, "query": "members"})
-    assert members["rows"] == [{"symbol": "A", "id": "A"}]
+    assert members["rows"] == [{"symbol": "A", "id": "A", "availableAt": 1}]
     daily = query(db, "g1", {**common, "query": "daily"})
     assert [row["symbol"] for row in daily["rows"]] == ["A"]
     financials = query(db, "g1", {**common, "query": "financials"})

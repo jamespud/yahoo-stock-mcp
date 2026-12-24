@@ -178,11 +178,11 @@ export function seriesTasks(symbol: string, keys: string[], endMs: number, varia
   }));
 }
 
-function symbolTasks(symbol: string, manifest: Manifest, nowMs: number): YahooTask[] {
+function symbolTasks(symbol: string, manifest: Manifest, nowMs: number, marketOverride?: string): YahooTask[] {
   const out: YahooTask[] = [];
   const scope = `symbol:${symbol}`;
   const lang = manifest.lang ?? "en-US";
-  const region = manifest.regions?.[0]?.toUpperCase() ?? "US";
+  const region = marketOverride?.toUpperCase() ?? manifest.regions?.[0]?.toUpperCase() ?? "US";
   out.push(makeTask({
     dataset: "quote", scopeKey: scope, variant: "quote",
     request: queryHost("/v7/finance/quote", { symbols: symbol, formatted: "false", lang, region }),
@@ -334,17 +334,23 @@ function discoveryTasks(symbol: string): YahooTask[] {
   });
 }
 
-export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[]): YahooTask[] {
+export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[], marketOverride?: string): YahooTask[] {
   const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   const tasks: YahooTask[] = [];
   const staticKeys = new Set(YAHOO_ALL_FINANCIAL_KEYS);
   const fallback = !seriesFor && symbols.length ? [...seedCatalog(input.strategy).keys()] : [];
   for (const symbol of symbols) {
-    tasks.push(...symbolTasks(symbol, input, nowMs));
+    tasks.push(...symbolTasks(symbol, input, nowMs, marketOverride));
     tasks.push(...seriesTasks(symbol, (seriesFor?.(symbol) ?? fallback).filter(k=>!staticKeys.has(k)), nowMs));
   }
   for (const region of regions) tasks.push(...regionTasks(region, input, nowMs));
+  for (const market of [...new Set((input.probeMarkets ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))]) {
+    const lang = input.lang ?? "en-US";
+    const scope = `probe:${market}`;
+    tasks.push(makeTask({ dataset: "probe", scopeKey: scope, variant: "market-summary", request: queryHost("/v6/finance/quote/marketSummary", { lang, region: market }) }));
+    tasks.push(makeTask({ dataset: "probe", scopeKey: scope, variant: "market-time", request: queryHost("/v6/finance/markettime", { market, lang, region: market }) }));
+  }
   const universe = [...new Set((input.universe ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   for (const region of universe) tasks.push(...regionTasks(region, input, nowMs, `universe:${region}`));
   const sectors = input.sectors?.length ? input.sectors : regions.length ? [...YAHOO_SECTORS] : [];

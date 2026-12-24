@@ -611,9 +611,11 @@ v6 inputs. The base npm package does not install Python or require this extra. U
 `npm run test:v6-warehouse` for the Node and Python warehouse contract tests.
 
 Frozen input manifests are addressed by input ID and expose `open_input` /
-`iter_rows` from `stock_quant.warehouse.inputs`. Generation publication is owned
-by Node (`src/storage/yahoo-generations.ts`); Python reads published generation
-IDs and never mutates production pointers. Warehouse query requests accept only
-`members`, `daily`, `financials` and `options`, with bounded pagination and
-as-of filters. Optional exploratory reruns mark modeled availability delays but
-never promote them to verified evidence.
+`iter_rows` from `stock_quant.warehouse.inputs`. `stock_quant.warehouse` verifies every frozen object digest, writes immutable Parquet partitions into a staging root, and `src/quant/warehouse.ts` verifies partition sizes, SHA-256 digests, schema metadata and the manifest digest before publishing one SQLite generation. Queries read only the published manifest with DuckDB and reject missing, modified or cross-library files. Generation publication is owned
+by Node (`src/quant/warehouse.ts` and `src/storage/yahoo-generations.ts`); Python reads published generation
+IDs and never mutates production pointers. Warehouse query requests accept
+`members`, `daily`, `intraday`, `financials`, `options` and `news`, with opaque
+pagination cursors and strict as-of filters. CLI and MCP use the same
+`analytics check|build|query` / `get_yahoo_analytics` operation allowlist.
+Optional exploratory reruns mark modeled availability delays but never promote
+them to verified evidence.

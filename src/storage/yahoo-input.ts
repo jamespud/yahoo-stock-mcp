@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { SqliteConnection } from "./database.js";
 import { withSqliteTransaction } from "./sqlite.js";
 
@@ -32,6 +32,19 @@ export function inputIdFor(libraryId: string, through: number, refs: InputObject
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
+function libraryIdFor(db: SqliteConnection["db"]): string {
+  try {
+    const row = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get() as any;
+    if (row?.library_id) return String(row.library_id);
+    const id = randomUUID();
+    db.prepare("INSERT OR IGNORE INTO yahoo_library(id,library_id,created_at) VALUES (1,?,?)")
+      .run(id, new Date().toISOString());
+    return id;
+  } catch {
+    return createHash("sha256").update("legacy-library").digest("hex").slice(0, 16);
+  }
+}
+
 export function freezeInput(db: SqliteConnection["db"], runIds: string[]): InputManifest {
   if (!runIds.length) throw new Error("cannot freeze an empty Yahoo input manifest");
   const objects: InputObjectRef[] = [];
@@ -40,7 +53,9 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
       `SELECT r.capture_id,r.object_digest,r.commit_index,c.dataset
        FROM yahoo_capture_refs r
        JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
-       WHERE r.run_id = ? ORDER BY r.commit_index`
+       JOIN yahoo_objects o ON o.digest = r.object_digest
+       WHERE r.run_id = ? AND c.http_status >= 200 AND c.http_status < 300 AND o.kind IN ('body','empty')
+       ORDER BY r.commit_index`
     ).all(runId);
     for (const row of rows) {
       objects.push({
@@ -52,7 +67,7 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
       });
     }
   }
-  const libraryId = createHash("sha256").update(runIds.slice().sort().join("\n")).digest("hex").slice(0, 16);
+  const libraryId = libraryIdFor(db);
   const through = Math.max(0, ...objects.map((o) => o.seq));
   const id = inputIdFor(libraryId, through, objects);
   const manifest: InputManifest = {

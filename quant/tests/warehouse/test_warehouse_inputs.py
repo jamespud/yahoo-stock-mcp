@@ -1,11 +1,23 @@
+import gzip
+import hashlib
+import json
 import sqlite3
 
-from stock_quant.warehouse.inputs import open_input, iter_rows
+import pytest
+
+from stock_quant.warehouse.inputs import input_id_for, iter_rows, open_input
 
 
-def test_open_input_and_iter_rows(tmp_path):
-    db_path = tmp_path / "inputs.db"
-    conn = sqlite3.connect(db_path)
+def _object(tmp_path, body: bytes, digest: str | None = None) -> tuple[str, str]:
+    digest = digest or hashlib.sha256(body).hexdigest()
+    root = tmp_path / "root"
+    (root / "objects").mkdir(parents=True, exist_ok=True)
+    (root / "objects" / f"{digest}.gz").write_bytes(gzip.compress(body))
+    return digest, str(root)
+
+
+def _db(tmp_path):
+    conn = sqlite3.connect(tmp_path / "inputs.db")
     conn.executescript(
         """
         CREATE TABLE yahoo_inputs (
@@ -29,16 +41,70 @@ def test_open_input_and_iter_rows(tmp_path):
           created_at TEXT NOT NULL,
           PRIMARY KEY (input_id, run_id, capture_id)
         );
-        INSERT INTO yahoo_inputs
-        VALUES ('input-1','lib-1',1,1,'["run-1"]','2026-12-24.v1','2026-12-24.v1','2026-12-24.v1','2026-01-01T00:00:00Z');
-        INSERT INTO yahoo_input_objects
-        VALUES ('input-1','run-1','c1','d1',1,'quote','2026-01-01T00:00:00Z');
+        CREATE TABLE yahoo_objects (
+          digest TEXT PRIMARY KEY,
+          bytes INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          root_path TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
         """
     )
+    return conn
+
+
+def test_open_input_and_iter_rows(tmp_path):
+    conn = _db(tmp_path)
+    body = b'{"ok":true}'
+    digest, root = _object(tmp_path, body)
+    objects = [{"captureId": "c1", "runId": "run-1", "digest": digest, "seq": 1, "dataset": "quote"}]
+    input_id = input_id_for("lib-1", 1, 1, objects)
+    conn.execute(
+        "INSERT INTO yahoo_objects VALUES (?,?,?,?,?)",
+        (digest, len(body), "body", root, "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?)",
+        (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO yahoo_input_objects VALUES (?,?,?,?,?,?,?)",
+        (input_id, "run-1", "c1", digest, 1, "quote", "2026-01-01T00:00:00Z"),
+    )
     conn.commit()
-    manifest = open_input(conn, "lib-1", "input-1")
-    assert manifest["id"] == "input-1"
+    manifest = open_input(conn, "lib-1", input_id)
+    assert manifest["id"] == input_id
     assert manifest["through"] == 1
-    rows = list(iter_rows(conn, "input-1", 0))
-    assert [row["capture_id"] for row in rows] == ["c1"]
+    assert manifest["objects"][0]["captureId"] == "c1"
+    rows = list(iter_rows(conn, input_id, 0))
+    assert [row["captureId"] for row in rows] == ["c1"]
+    assert list(iter_rows(conn, input_id, 1)) == []
+    conn.close()
+
+
+def test_rejects_cross_library_tampered_and_path_escape(tmp_path):
+    conn = _db(tmp_path)
+    body = b'{"ok":true}'
+    digest, root = _object(tmp_path, body)
+    objects = [{"captureId": "c1", "runId": "run-1", "digest": digest, "seq": 1, "dataset": "quote"}]
+    input_id = input_id_for("lib-1", 1, 1, objects)
+    conn.execute("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)", (digest, len(body), "body", root, "2026-01-01T00:00:00Z"))
+    conn.execute(
+        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?)",
+        (input_id, "lib-1", 1, 1, '["run-1"]', "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z"),
+    )
+    conn.execute(
+        "INSERT INTO yahoo_input_objects VALUES (?,?,?,?,?,?,?)",
+        (input_id, "run-1", "c1", digest, 1, "quote", "2026-01-01T00:00:00Z"),
+    )
+    conn.commit()
+    with pytest.raises(ValueError, match="not found"):
+        open_input(conn, "lib-2", input_id)
+    (tmp_path / "root" / "objects" / f"{digest}.gz").write_bytes(gzip.compress(b"tampered"))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        open_input(conn, "lib-1", input_id)
+    conn.execute("UPDATE yahoo_objects SET root_path = ? WHERE digest = ?", (str(tmp_path / "outside"), digest))
+    conn.commit()
+    with pytest.raises(ValueError, match="missing"):
+        open_input(conn, "lib-1", input_id)
     conn.close()

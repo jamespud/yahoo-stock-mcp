@@ -68,7 +68,7 @@ yahoo-stock-mcp server
 
 ## Yahoo 激进全覆盖
 
-`all` 模式是持久化、可续跑的全量采集引擎。它同时保存脱敏原文和无损 JSON Pointer 叶子索引，新出现的深层字段不需要先写解析器就能查询。
+`all` 模式是持久化、可续跑的全量采集引擎。它把脱敏原文保存为内容寻址 gzip 对象，读取时重建无损 JSON Pointer 叶子，并在 SQLite 中保存清单、预算和标准投影。新出现的深层字段不需要先写解析器就能查询。
 
 ```bash
 # 只生成计划，不联网也不写数据库
@@ -93,9 +93,35 @@ CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模
 
 `--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的 all 任务，不能和 `--resume` 同用。显式参数优先于清单值。
 
-请求和字节上限按整次运行累计。鉴权和重试计入请求数，单个响应放不下时暂停，增加预算后重新获取。HTTP 429 会返回 `retryAt`，到期后用原 ID 续跑。MCP 每次分配 20 秒，超时保留待办。单只股票也会触发所在市场的筛选，叶子索引可能占用数 GB。只有 `--universe` 会进一步逐股采集，建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
+请求和字节上限按整次运行累计。鉴权和重试计入请求数，单个响应放不下时暂停，增加预算后重新获取。HTTP 429 会返回 `retryAt`，到期后用原 ID 续跑。MCP 每次分配 20 秒，超时保留待办。单只股票也会触发所在市场的筛选。永久叶子表已退役，相同正文共享一个压缩对象，只有 `--universe` 会把发现成员进一步展开为逐股任务。建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
 
-退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`probe_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_series`、`get_yahoo_analytics`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+
+### v6 归档、作用域与可选分析
+
+显式列出的每个标的、市场、标的池、榜单、查询、行业、板块或探测都成为独立必需范围运行。`--market US,HK` 只采集市场范围，不展开成员。清单可以请求 `outputs: ["archive"]`、`["standard"]` 或 `["analytics"]`；标准投影从已归档对象重建，不发起第二次 Yahoo 请求；分析请求在第一次 HTTP 前预检依赖。MCP 每片 20 秒后持久化暂停。
+
+```bash
+# 显式市场与范围组合
+yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
+yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
+
+# 只读市场诊断，不写业务快照、不改变预算
+yahoo-stock-mcp probe --market US
+
+# v5 离线导入与校验后备份恢复
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
+yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
+yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored
+
+# 可选分析仓库（Python >=3.12、pyarrow、duckdb）
+yahoo-stock-mcp analytics check
+yahoo-stock-mcp analytics build --input-id <inputId>
+yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
+```
+
+基础 npm 安装仍不依赖 Python。显式请求 `outputs:["analytics"]` 而分析运行环境不可用时，会在联网前失败。已发布的 Parquet 代不可变，查询会拒绝缺失、被篡改或跨库的清单。SQLite 与 Parquet 研究读取使用同一套证据规则，缺少或冲突的可用时间证据会被排除。
 
 ### 模板目录与历史回填
 
@@ -133,6 +159,8 @@ Commands:
   db:init               创建本地 SQLite 数据库并应用全部迁移
   db:migrate            对已有数据库执行尚未应用的迁移
   sync                  从 Yahoo Finance / Investing.com 拉取股票数据到 SQLite
+  probe                 运行只读 Yahoo 市场诊断
+  analytics             检查、构建或查询可选版本化分析仓库
   version               打印版本号
   help [command]        查看总帮助或某个命令的帮助
 
@@ -221,6 +249,10 @@ Investing GraphQL transport 对 HTTP / HTTPS 正向代理都使用 CONNECT 隧�
 | `YAHOO_STOCK_MCP_BARS_START_DATE` | 2000-01-01 | 全量同步起点 |
 | `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` | yahoo | 两家都有值时以谁为准（yahoo/investing），另一家只补主源缺失的数据 |
 | `YAHOO_STOCK_MCP_NEWS_COUNT` | 20 | 每次抓取的新闻条数 |
+| `YAHOO_STOCK_MCP_OBJECT_ROOT` | `<sqlite>-objects` | 内容寻址的脱敏 gzip 对象目录 |
+| `YAHOO_STOCK_MCP_WAREHOUSE_ROOT` | `<sqlite>-warehouse` | 可选不可变 Parquet 分析仓库目录 |
+| `YAHOO_STOCK_MCP_PYTHON` | 本地 `.venv` 或 `python3` | 可选分析 worker 使用的 Python 解释器 |
+| `QUANT_ENABLED` | 未设置 | 设为 `1` 时注册 Quant MCP 工具 |
 
 
 ## 从 v0.4.0 升级

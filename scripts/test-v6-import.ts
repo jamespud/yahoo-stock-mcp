@@ -30,9 +30,11 @@ test("v5_roundtrip_with_wal", async () => {
       `INSERT INTO yahoo_leaves(run_id,capture_id,task_key,dataset,scope_key,variant,pointer,value_type,value_text)
        VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','\"AAPL\"')`
     ).run();
-    legacy.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    legacy.close();
-
+    legacy.db.exec("PRAGMA wal_autocheckpoint = 0");
+    const dryTarget = resolve(tmp, "dry-target");
+    const dry = await importV5(src, dryTarget, true);
+    assert.equal(dry.captures, 1);
+    assert.equal(existsSync(dryTarget), false);
     const report = await importV5(src, dst);
     assert.equal(report.sealed, true);
     assert.equal(report.captures, 1);
@@ -47,6 +49,7 @@ test("v5_roundtrip_with_wal", async () => {
     const corrupt = resolve(tmp, "corrupt.db");
     writeFileSync(corrupt, "not a database");
     await assert.rejects(importV5(corrupt, resolve(tmp, "corrupt-target")));
+    legacy.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

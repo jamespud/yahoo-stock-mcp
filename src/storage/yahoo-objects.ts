@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { withSqliteTransaction } from "./sqlite.js";
@@ -22,9 +22,10 @@ export interface ObjectRef {
 }
 
 export function objectKind(capture: Capture): ObjectRef["kind"] {
-  if (capture.status === 200 && capture.byteLength === 0) return "empty";
+  if (capture.dataset === "discovery-page" || capture.dataset === "discovery-asset") return "evidence";
+  const storedBytes = Buffer.byteLength(capture.bodyText, "utf8");
+  if (capture.status === 200 && storedBytes === 0) return "empty";
   if (capture.status === 200) return "body";
-  if (capture.byteLength === 0) return "evidence";
   return "evidence";
 }
 
@@ -35,9 +36,11 @@ export async function stageObject(root: string, capture: Capture): Promise<Objec
   const dir = resolve(root, "objects");
   mkdirSync(dir, { recursive: true });
   const finalPath = join(dir, `${digest}.gz`);
-  const tempPath = join(dir, `${digest}.gz.tmp-${randomUUID()}`);
-  writeFileSync(tempPath, gzipSync(capture.bodyText, { level: 9 }));
-  renameSync(tempPath, finalPath);
+  if (!existsSync(finalPath)) {
+    const tempPath = join(dir, `${digest}.gz.tmp-${randomUUID()}`);
+    writeFileSync(tempPath, gzipSync(capture.bodyText, { level: 9 }));
+    renameSync(tempPath, finalPath);
+  }
   return { digest, bytes, kind };
 }
 

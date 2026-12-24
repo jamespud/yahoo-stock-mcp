@@ -1,11 +1,21 @@
 import type { SqliteConnection } from "../storage/database.js";
+import { withSqliteTransaction } from "../storage/sqlite.js";
 import { freezeInput, type InputManifest } from "../storage/yahoo-input.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
+import { readVersions, recordVersion } from "./yahoo-quality.js";
 import {
   parseYahooFundamentalsResponse,
-  extractRatiosFromSummary,
+  extractCalendarEvents,
   extractDividendsFromSummary,
+  extractEarningsTrend,
+  extractFundHolders,
+  extractHolderBreakdown,
+  extractInsiderTransactions,
   extractInstitutionalHolders,
+  extractRatiosFromSummary,
+  extractRecommendationTrend,
+  extractShortInterest,
+  extractUpgradeDowngrades,
   yahooNum,
 } from "../providers/yahoo.js";
 
@@ -73,7 +83,7 @@ function projectQuote(db: SqliteConnection["db"], data: any): boolean {
   return true;
 }
 
-function projectSummary(db: SqliteConnection["db"], data: any): boolean {
+function projectSummary(db: SqliteConnection["db"], data: any, capture: any): boolean {
   const result = data?.quoteSummary?.result?.[0];
   const symbol = result?.price?.symbol ?? result?.quoteType?.symbol;
   if (typeof symbol !== "string" || !symbol.trim()) return false;
@@ -96,7 +106,7 @@ function projectSummary(db: SqliteConnection["db"], data: any): boolean {
     profile.website ?? null,
     id
   );
-  const asOf = new Date().toISOString().slice(0, 10);
+  const asOf = String(capture.fetched_at ?? new Date().toISOString()).slice(0, 10);
   for (const ratio of extractRatiosFromSummary(result, symbol, asOf)) {
     if (ratio.value == null || !Number.isFinite(ratio.value)) continue;
     db.prepare(
@@ -128,7 +138,7 @@ function projectSummary(db: SqliteConnection["db"], data: any): boolean {
        VALUES (?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       id,
-      new Date().toISOString().slice(0, 19).replace("T", " "),
+      String(capture.fetched_at ?? new Date().toISOString()).slice(0, 19).replace("T", " "),
       fd.recommendationKey ?? null,
       null,
       null,
@@ -160,6 +170,94 @@ function projectSummary(db: SqliteConnection["db"], data: any): boolean {
       holder.totalValue == null ? null : String(holder.totalValue)
     );
   }
+  for (const event of extractCalendarEvents(result)) {
+    db.prepare(
+      `INSERT INTO company_events(instrument_id,event_type,event_date,details,source)
+       VALUES (?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,event_type) DO UPDATE SET event_date=excluded.event_date, details=excluded.details, source=excluded.source`
+    ).run(id, event.eventType, event.eventDate, event.details ?? null);
+  }
+  const shortInterest = extractShortInterest(result);
+  if (shortInterest) {
+    db.prepare(
+      `INSERT INTO short_interest
+       (instrument_id,as_of,shares_short,shares_short_prior_month,short_ratio,short_percent_of_float,shares_percent_shares_out,short_date,source)
+       VALUES (?,?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,as_of,source) DO UPDATE SET
+         shares_short=excluded.shares_short, shares_short_prior_month=excluded.shares_short_prior_month,
+         short_ratio=excluded.short_ratio, short_percent_of_float=excluded.short_percent_of_float,
+         shares_percent_shares_out=excluded.shares_percent_shares_out, short_date=excluded.short_date`
+    ).run(id, shortInterest.asOf, shortInterest.sharesShort, shortInterest.sharesShortPriorMonth, shortInterest.shortRatio,
+      shortInterest.shortPercentOfFloat, shortInterest.sharesPercentSharesOut, shortInterest.shortDate);
+  }
+  const breakdown = extractHolderBreakdown(result);
+  if (breakdown) {
+    breakdown.asOf = asOf;
+    db.prepare(
+      `INSERT INTO holder_breakdown
+       (instrument_id,as_of,insiders_percent,institutions_percent,institutions_float_percent,institutions_count,source)
+       VALUES (?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,as_of,source) DO UPDATE SET
+         insiders_percent=excluded.insiders_percent, institutions_percent=excluded.institutions_percent,
+         institutions_float_percent=excluded.institutions_float_percent, institutions_count=excluded.institutions_count`
+    ).run(id, breakdown.asOf, breakdown.insidersPercent, breakdown.institutionsPercent,
+      breakdown.institutionsFloatPercent, breakdown.institutionsCount);
+  }
+  for (const insider of extractInsiderTransactions(result)) {
+    db.prepare(
+      `INSERT INTO insider_transactions
+       (instrument_id,transaction_date,insider_name,title,transaction_text,shares,value,ownership,source)
+       VALUES (?,?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,transaction_date,insider_name,transaction_text_key) DO UPDATE SET
+         title=excluded.title, shares=excluded.shares, value=excluded.value, ownership=excluded.ownership`
+    ).run(id, insider.transactionDate, insider.insiderName, insider.title, insider.transactionText,
+      insider.shares, insider.value, insider.ownership);
+  }
+  for (const action of extractUpgradeDowngrades(result)) {
+    db.prepare(
+      `INSERT INTO analyst_actions
+       (instrument_id,action_date,firm,from_grade,to_grade,action_type,price_target_action,current_price_target,prior_price_target,source)
+       VALUES (?,?,?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,action_date,firm_key,to_grade_key,from_grade_key,action_type_key,price_target_action_key) DO UPDATE SET
+         current_price_target=excluded.current_price_target, prior_price_target=excluded.prior_price_target`
+    ).run(id, action.actionDate, action.firm, action.fromGrade, action.toGrade, action.actionType,
+      action.priceTargetAction, action.currentPriceTarget, action.priorPriceTarget);
+  }
+  for (const trend of extractEarningsTrend(result)) {
+    db.prepare(
+      `INSERT INTO earnings_trend
+       (instrument_id,period_end,period_label,eps_estimate,eps_low,eps_high,eps_growth,revenue_estimate,revenue_growth,n_analysts,
+        eps_current,eps_7d_ago,eps_30d_ago,eps_60d_ago,eps_90d_ago,up_7d,up_30d,down_7d,down_30d,source)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,period_end,source) DO UPDATE SET
+         period_label=excluded.period_label, eps_estimate=excluded.eps_estimate, eps_low=excluded.eps_low,
+         eps_high=excluded.eps_high, eps_growth=excluded.eps_growth, revenue_estimate=excluded.revenue_estimate,
+         revenue_growth=excluded.revenue_growth, n_analysts=excluded.n_analysts, eps_current=excluded.eps_current,
+         eps_7d_ago=excluded.eps_7d_ago, eps_30d_ago=excluded.eps_30d_ago, eps_60d_ago=excluded.eps_60d_ago,
+         eps_90d_ago=excluded.eps_90d_ago, up_7d=excluded.up_7d, up_30d=excluded.up_30d,
+         down_7d=excluded.down_7d, down_30d=excluded.down_30d`
+    ).run(id, trend.periodEnd, trend.periodLabel, trend.epsEstimate, trend.epsLow, trend.epsHigh, trend.epsGrowth,
+      trend.revenueEstimate, trend.revenueGrowth, trend.nAnalysts, trend.epsCurrent, trend.eps7dAgo, trend.eps30dAgo,
+      trend.eps60dAgo, trend.eps90dAgo, trend.up7d, trend.up30d, trend.down7d, trend.down30d);
+  }
+  for (const trend of extractRecommendationTrend(result)) {
+    db.prepare(
+      `INSERT INTO recommendation_trend
+       (instrument_id,period_label,strong_buy,buy,hold,sell,strong_sell,source)
+       VALUES (?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,period_label,source) DO UPDATE SET
+         strong_buy=excluded.strong_buy, buy=excluded.buy, hold=excluded.hold, sell=excluded.sell, strong_sell=excluded.strong_sell`
+    ).run(id, trend.periodLabel, trend.strongBuy, trend.buy, trend.hold, trend.sell, trend.strongSell);
+  }
+  for (const fund of extractFundHolders(result)) {
+    db.prepare(
+      `INSERT INTO fund_holders
+       (instrument_id,holding_date,owner_name,pct_held,position,value,pct_change,source)
+       VALUES (?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,holding_date,owner_name,source) DO UPDATE SET
+         pct_held=excluded.pct_held, position=excluded.position, value=excluded.value, pct_change=excluded.pct_change`
+    ).run(id, fund.holdingDate, fund.ownerName, fund.pctHeld, fund.position, fund.value, fund.pctChange);
+  }
   return true;
 }
 
@@ -188,7 +286,21 @@ function projectFinancials(db: SqliteConnection["db"], data: any, capture: any):
        value = COALESCE(excluded.value, financial_statements.value),
        currency = excluded.currency, source = excluded.source, value_basis = excluded.value_basis`
   );
+  const observedAt = Date.parse(String(capture.fetched_at ?? new Date().toISOString()));
   for (const field of fields) {
+    const valueText = field.value == null ? null : String(field.value);
+    const entityKey = [symbol, field.statementType, field.periodType, field.periodEnd, field.fieldName, field.valueBasis ?? "unknown", field.currency].join("|");
+    const existing = readVersions(db, entityKey);
+    const sameTime = existing.some((version) => version.observedAt === observedAt && version.value !== valueText);
+    recordVersion(db, {
+      entityKey,
+      observedAt,
+      availableAt: Number.isFinite(observedAt) ? observedAt : null,
+      revision: String(capture.digest ?? capture.id ?? ""),
+      value: valueText,
+      flags: field.valueBasis === "unknown" ? ["unverified"] : [],
+    });
+    if (sameTime) continue;
     stmt.run(
       instrumentId,
       field.statementType,
@@ -330,27 +442,34 @@ function projectNews(db: SqliteConnection["db"], data: any, capture: any): boole
 async function projectCapture(db: SqliteConnection["db"], runId: string, capture: any): Promise<boolean> {
   const status = Number(capture.http_status);
   if (status < 200 || status >= 300) return true;
+  if (["discovery-page", "discovery-asset", "stream"].includes(String(capture.dataset))) return true;
   const body = (await readCaptureBody(db, runId, String(capture.id))).toString("utf8");
+  if (!body.length && Number(capture.byte_length ?? 0) === 0) return true;
   let data: any;
   try {
     data = JSON.parse(body);
   } catch {
-    return true;
+    return false;
   }
-  if (capture.dataset === "quote") return projectQuote(db, data);
-  if (capture.dataset === "summary") return projectSummary(db, data);
-  if (capture.dataset === "chart") return projectChart(db, data, capture);
-  if (capture.dataset === "options") return projectOptions(db, data, capture);
-  if (capture.dataset === "search") return projectNews(db, data, capture);
-  if (capture.dataset === "series" || capture.dataset === "statements") return projectFinancials(db, data, capture);
-  return true;
+  return withSqliteTransaction(db, () => {
+    if (capture.dataset === "quote") return projectQuote(db, data);
+    if (capture.dataset === "summary") return projectSummary(db, data, capture);
+    if (capture.dataset === "chart") return projectChart(db, data, capture);
+    if (capture.dataset === "options") return projectOptions(db, data, capture);
+    if (capture.dataset === "search") return projectNews(db, data, capture);
+    if (capture.dataset === "series" || capture.dataset === "statements") return projectFinancials(db, data, capture);
+    return true;
+  });
 }
 
 export async function project(db: SqliteConnection["db"], runId: string, scopeId: string): Promise<ProjectionResult> {
   const direct = db.prepare("SELECT * FROM yahoo_captures WHERE run_id = ? AND id = ?").get(runId, scopeId);
-  const captures = direct
+  const scoped = direct
     ? [direct]
     : db.prepare("SELECT * FROM yahoo_captures WHERE run_id = ? AND scope_key = ? ORDER BY rowid").all(runId, scopeId);
+  const captures = scoped.length
+    ? scoped
+    : db.prepare("SELECT * FROM yahoo_captures WHERE run_id = ? ORDER BY rowid").all(runId);
   if (!captures.length) {
     return { id: scopeId, status: "failed", required: true, reasons: [`missing Yahoo input object: ${runId}/${scopeId}`] };
   }

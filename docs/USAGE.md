@@ -68,7 +68,7 @@ yahoo-stock-mcp server
 
 ## Exhaustive Yahoo capture
 
-The `all` mode is a persistent, resumable capture engine. It stores redacted raw responses plus a lossless JSON Pointer leaf index, so unknown nested fields remain readable without changing a hand-written parser first.
+The `all` mode is a persistent, resumable capture engine. It stores redacted raw responses in content-addressed gzip objects, reconstructs lossless JSON Pointer leaves on read, and keeps manifests, budgets and standard projections in SQLite. Unknown nested fields remain readable without changing a hand-written parser first.
 
 ```bash
 # Plan only: no network and no database writes
@@ -93,9 +93,35 @@ CLI `--full` selects `all` by default. Incremental runs remember the mode per sy
 
 A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
 
-Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening and several GB of indexed data. Only `--universe` expands the resulting symbols individually. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
+Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening. Permanent leaf tables are retired, duplicate bodies share one compressed object, and `--universe` is the only mode that expands discovered members into per-symbol work. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
 
-Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
+Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `probe_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, `get_yahoo_series`, `get_yahoo_analytics`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
+
+### v6 archive, scopes and optional analytics
+
+Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice.
+
+```bash
+# Explicit market and scope combinations
+yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
+yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
+
+# Read-only market diagnostics; no business snapshot or budget change
+yahoo-stock-mcp probe --market US
+
+# Offline v5 import and verified backup/restore
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
+yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
+yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored
+
+# Optional warehouse (Python >=3.12, pyarrow and duckdb)
+yahoo-stock-mcp analytics check
+yahoo-stock-mcp analytics build --input-id <inputId>
+yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
+```
+
+The base npm install still requires no Python. A request with `outputs:["analytics"]` fails before network access when the optional runtime is unavailable. Published Parquet generations are immutable; queries reject missing, tampered or cross-library manifests. Research reads use the same evidence rule in SQLite and Parquet and exclude missing or conflicting availability evidence.
 
 ### Template catalog and backfill
 
@@ -133,6 +159,8 @@ Commands:
   db:init                Create the database if missing, then bootstrap schema + migrations
   db:migrate             Apply pending migrations to an existing database
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  probe                  Run read-only Yahoo market diagnostics
+  analytics             Check, build or query the optional versioned warehouse
   version                Print the version number
   help [command]         Show general help, or help for a specific command
 
@@ -222,6 +250,10 @@ The proxy is a connectivity option, not a challenge solver. If the upstream prov
 | `YAHOO_STOCK_MCP_BARS_START_DATE` | 2000-01-01 | Full-sync start date |
 | `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` | yahoo | Which source has priority when both return a value (yahoo/investing); the other fills only what the primary lacks |
 | `YAHOO_STOCK_MCP_NEWS_COUNT` | 20 | News count per fetch |
+| `YAHOO_STOCK_MCP_OBJECT_ROOT` | `<sqlite>-objects` | Content-addressed redacted gzip object root |
+| `YAHOO_STOCK_MCP_WAREHOUSE_ROOT` | `<sqlite>-warehouse` | Optional immutable Parquet warehouse root |
+| `YAHOO_STOCK_MCP_PYTHON` | local `.venv` or `python3` | Python interpreter used by the optional warehouse worker |
+| `QUANT_ENABLED` | unset | Set to `1` to register Quant MCP tools |
 
 
 ## Upgrading from v0.4.0

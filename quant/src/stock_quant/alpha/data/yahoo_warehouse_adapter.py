@@ -1,24 +1,13 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ...warehouse.queries import query as warehouse_query
 from .yahoo_stock_adapter import eligible_at
 
 __all__ = ["eligible_at", "YahooWarehouseAdapter"]
-
-
-def _ms(value: object) -> int | None:
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str) and value:
-        try:
-            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
-        except ValueError:
-            return None
-    return None
 
 
 class YahooWarehouseAdapter:
@@ -31,7 +20,6 @@ class YahooWarehouseAdapter:
         return eligible_at(row, as_of_ms)
 
     def read(self, request):
-        from ..contracts import StockDatasetRequest
         from ..errors import AlphaError, AlphaErrorCode
         from .partitions import StockBarRow
         from .stock_dataset import StockHistoryBatch
@@ -45,32 +33,41 @@ class YahooWarehouseAdapter:
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Warehouse database is unavailable")
         version_id = str(v6["version_id"])
         as_of_ms = int(v6.get("as_of_ms") or request.end.timestamp() * 1000)
+        start_ms = int(request.start.timestamp() * 1000)
+        end_ms = int(request.end.timestamp() * 1000)
+        symbols = [str(symbol).upper() for symbol in request.symbols]
         conn = sqlite3.connect(f"file:{self.database_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
+        records: list[dict] = []
+        excluded = 0
         try:
-            generation = conn.execute("SELECT id FROM yahoo_generations WHERE id = ?", (version_id,)).fetchone()
-            if generation is None:
-                raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, f"generation not found: {version_id}")
-            records = conn.execute(
-                "SELECT row_json FROM yahoo_partition_rows WHERE generation_id = ? AND dataset = 'daily' ORDER BY row_key",
-                (version_id,),
-            ).fetchall()
+            cursor: int | str | None = 0
+            while cursor is not None:
+                page = warehouse_query(
+                    conn,
+                    version_id,
+                    {
+                        "query": "daily",
+                        "symbols": symbols,
+                        "fromMs": start_ms,
+                        "toMs": end_ms,
+                        "asOfMs": as_of_ms,
+                        "cursor": cursor,
+                        "limit": 500,
+                    },
+                )
+                records.extend(page.get("rows", []))
+                excluded += int(page.get("excludedCount", 0))
+                next_cursor = page.get("nextCursor")
+                cursor = next_cursor if next_cursor is not None else None
+        except ValueError as exc:
+            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, str(exc)) from exc
         finally:
             conn.close()
 
-        symbols = {symbol.upper() for symbol in request.symbols}
-        start_ms = int(request.start.timestamp() * 1000)
-        end_ms = int(request.end.timestamp() * 1000)
         rows: list[StockBarRow] = []
-        excluded = 0
-        for record in records:
-            raw = json.loads(record[0])
+        for raw in records:
             symbol = str(raw.get("symbol", "")).upper()
             if symbol not in symbols:
-                continue
-            date = str(raw.get("date") or raw.get("trade_date") or "")
-            day = int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp() * 1000) if date else None
-            if day is None or day < start_ms or day >= end_ms:
                 continue
             if eligible_at(raw, as_of_ms) is None:
                 excluded += 1
@@ -79,13 +76,16 @@ class YahooWarehouseAdapter:
             if not isinstance(close, (int, float)) or close <= 0:
                 excluded += 1
                 continue
-            start_at = raw.get("start_at")
-            end_at = raw.get("end_at")
-            available_at = raw.get("available_at")
-            if not start_at or not end_at or not available_at:
-                start_at = datetime.fromtimestamp((day - 3_600_000) / 1000, tz=timezone.utc).isoformat()
-                end_at = datetime.fromtimestamp(day / 1000, tz=timezone.utc).isoformat()
-                available_at = datetime.fromtimestamp(int(raw.get("availableAt", as_of_ms)) / 1000, tz=timezone.utc).isoformat()
+            day = str(raw.get("date") or raw.get("trade_date") or "")
+            start_at = raw.get("startAt") or raw.get("start_at")
+            end_at = raw.get("endAt") or raw.get("end_at")
+            if not start_at or not end_at:
+                if not day:
+                    excluded += 1
+                    continue
+                start_at = day + "T00:00:00+00:00"
+                end_at = day + "T23:59:59+00:00"
+            available_at = datetime.fromtimestamp(int(raw["availableAt"]) / 1000, tz=timezone.utc).isoformat()
             rows.append(
                 StockBarRow(
                     instrument_id=symbol,
@@ -99,11 +99,11 @@ class YahooWarehouseAdapter:
                     volume=raw.get("volume"),
                     adjustment=str(raw.get("adjustment", "unknown")),
                     source=str(raw.get("source", "yahoo")),
-                    source_version=str(raw.get("source_version", "yahoo-warehouse-v6")),
+                    source_version=str(raw.get("sourceVersion", "yahoo-warehouse-v6")),
                     currency=str(raw.get("currency", "USD")),
                 )
             )
-        quality = {"excluded": excluded, "reader": "warehouse"}
+        quality = {"excluded": excluded, "reader": "warehouse-duckdb"}
         if v6.get("exploratory"):
             quality["modeled_delay_seconds"] = 300
         return StockHistoryBatch(

@@ -1,4 +1,5 @@
 import { makeTask, type YahooTask } from "../providers/yahoo-contracts.js";
+import { parseRule, ruleFromRequest, type Rule } from "../providers/yahoo-criteria.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
 
@@ -7,6 +8,7 @@ export interface Continuation {
   terminal?: string;
   failure?: string;
   members?: string[];
+  rule?: Rule;
 }
 
 function invalid(failure: string): Continuation {
@@ -54,10 +56,11 @@ function partition(task: YahooTask, rows: any[]): Continuation {
       op.operands[0] === field && (op.operator === "gte" ? pivot <= op.operands[1] : pivot >= op.operands[1]),
   );
   if (stagnant) return invalid("screener partition did not narrow the range");
-  return {
-    terminal: "partitioned",
-    children: [spawn("lo", condition("lt", pivot)), spawn("hi", condition("gte", pivot))],
-  };
+  const children = [spawn("lo", condition("lt", pivot)), spawn("hi", condition("gte", pivot))];
+  if (rows.some((row) => !Number.isFinite(row.marketCap))) {
+    children.push(spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }));
+  }
+  return { terminal: "partitioned", children };
 }
 
 function screenRows(result: any): any[] | undefined {
@@ -113,10 +116,12 @@ export async function screenPage(runId: string, task: YahooTask, data: any): Pro
 
 async function checkScreen(runId: string, task: YahooTask, data: any, family: string): Promise<Continuation> {
   const result = data?.finance?.result?.[0];
+  const post = task.request.method === "POST";
+  const rule = post ? ruleFromRequest(task.request.body) : parseRule(result?.rawCriteria ?? result?.criteria ?? result);
+  if ((post || result?.rawCriteria || result?.criteria) && !rule) return invalid("unrecognized screener criteria");
   const rows = screenRows(result);
   if (!rows || rows.some((r) => typeof r?.symbol !== "string" || !r.symbol.trim()))
     return invalid("invalid screener members");
-  const post = task.request.method === "POST";
   const body = task.request.body as any;
   const start = Number(post ? body.offset : (task.request.query?.start ?? 0));
   const total = result.total;
@@ -196,7 +201,7 @@ async function checkScreen(runId: string, task: YahooTask, data: any, family: st
   if (count !== seen.size || (expected != null && seen.size !== Number(expected))) {
     return invalid(`screener unique members ${seen.size}, rows ${count}, expected ${expected}`);
   }
-  return { children: [], terminal: rows.length ? "verified-members" : "empty", members: other ? undefined : [...seen] };
+  return { children: [], terminal: rows.length ? "verified-members" : "empty", members: other ? undefined : [...seen], rule: rule ?? undefined };
 }
 
 function searchIds(data: any): string[] {

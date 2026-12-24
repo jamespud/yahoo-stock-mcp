@@ -39,7 +39,7 @@ import {
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
-import { reserve as reserveAttempt } from "../storage/yahoo-budget.js";
+import { reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
 import { claim, publish, release } from "../storage/yahoo-work.js";
 import { freezeMembers } from "../storage/yahoo-members.js";
 
@@ -323,22 +323,38 @@ function calendarChildren(task: YahooTask, capture: Capture): YahooTask[] {
   })];
 }
 
-function universeSeedChildren(task: YahooTask, symbols: string[]): YahooTask[] {
+function universeSeedChildren(
+  task: YahooTask,
+  members: Array<{ id: string; symbol: string; market: string; asset: string }>
+): YahooTask[] {
   if (!task.scopeKey.startsWith("universe:")) return [];
-  return symbols.map((symbol) => makeTask({
-    dataset: "symbol-seed",
-    scopeKey: "global:universe",
-    variant: `symbol:${symbol}`,
-    parentKey: task.taskKey,
-    dynamic: true,
-    request: {
-      host: "query1.finance.yahoo.com",
-      method: "GET",
-      path: `/__symbol_seed__/${encodeURIComponent(symbol)}`,
-      query: {},
-      purpose: "business",
-    },
-  }));
+  const market = /^universe:([^:]+)/.exec(task.scopeKey)?.[1]?.toUpperCase() ?? "";
+  const seen = new Set<string>();
+  const out: YahooTask[] = [];
+  for (const member of members) {
+    if (member.asset.toUpperCase() !== "EQUITY") continue;
+    if (market && member.market.toUpperCase() !== market) continue;
+    const symbol = member.symbol.trim();
+    if (!symbol) continue;
+    const variant = market && market !== "US" ? `symbol:${symbol}@${market}` : `symbol:${symbol}`;
+    if (seen.has(variant)) continue;
+    seen.add(variant);
+    out.push(makeTask({
+      dataset: "symbol-seed",
+      scopeKey: "global:universe",
+      variant,
+      parentKey: task.taskKey,
+      dynamic: true,
+      request: {
+        host: "query1.finance.yahoo.com",
+        method: "GET",
+        path: `/__symbol_seed__/${encodeURIComponent(symbol)}`,
+        query: market ? { region: market } : {},
+        purpose: "business",
+      },
+    }));
+  }
+  return out;
 }
 
 function taxonomyChildren(task: YahooTask, capture: Capture): YahooTask[] {
@@ -471,7 +487,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       continue;
     }
     if (task.dataset === "symbol-seed") {
-      const symbol = task.variant.replace(/^symbol:/, "");
+      const raw = task.variant.replace(/^symbol:/, "");
+      const [symbol, seedMarket] = raw.includes("@") ? raw.split("@", 2) : [raw, ""];
       const db = await sqliteDatabase();
       const pinned = pinnedKeys(db, runId);
       const start = Date.parse(run.startedAt);
@@ -479,20 +496,30 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const expanded = buildCatalogTasks({
         symbols: [symbol], lang: manifest.lang, streamSeconds: manifest.streamSeconds,
         strategy: manifest.strategy, includeDiscovery: discover,
-      }, start, () => keys);
+      }, start, () => keys, seedMarket || undefined);
       await addYahooTasks(runId, expanded, { symbol, keys });
       await markYahooTask(runId, task, "complete", "expanded", null);
       continue;
     }
     if (task.dataset === "stream") {
       const lease = claim(db, runId, task, now());
-      if (!lease) throw new Error("unable to claim stream lease");
-      reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
+      if (!lease) {
+        await markYahooTask(runId, task, "pending", "shared-work-in-progress", "another run is capturing the same request");
+        pausedForBudget = true;
+        break;
+      }
+      const streamAttempt = reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
       const symbol = rootSymbolFromTask(task) ?? manifest.symbols?.[0] ?? "";
       const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
       const window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
       const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
-      if (!await fits(task,capture)) { release(db, lease, now()); pausedForBudget = true; break; }
+      if (!await fits(task,capture)) {
+        settleAttempt(db, streamAttempt, 0, capture.byteLength);
+        release(db, lease, now());
+        pausedForBudget = true;
+        break;
+      }
+      settleAttempt(db, streamAttempt, capture.byteLength, capture.byteLength);
       // An MCP slice may end inside a longer requested stream. Preserve actual frames
       // and the gap, and schedule the remaining duration without inventing continuity.
       const elapsed = Math.max(0, Math.floor((Date.parse(window.finishedAt) - Date.parse(window.startedAt)) / 1000));
@@ -506,20 +533,26 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       await saveYahooCapture({
         runId, task, capture, status, terminal,
         issue: status === "complete" ? null : (window.errors[0] ?? (window.gaps[0]?.reason ?? "no pricing messages received")),
-        attemptCount: 0, children: continuation ? [continuation] : [],
+        attemptCount: 0, accountBytes: false, lease, children: continuation ? [continuation] : [],
       });
       continue;
     }
     const lease = claim(db, runId, task, now());
-    if (!lease) throw new Error("unable to claim task lease");
+    if (!lease) {
+      await markYahooTask(runId, task, "pending", "shared-work-in-progress", "another run is capturing the same request");
+      pausedForBudget = true;
+      break;
+    }
+    const attemptIds: string[] = [];
     transport.beforeRequest = () => {
-      reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
+      attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
     };
     let capture: Capture;
     try {
       capture = await transport.capture(task);
+      if (!attemptIds.length) attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
     } catch (err: any) {
-      if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || options.signal?.aborted || Number.isFinite(err?.retryAfterMs)) {
+      if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || err?.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || options.signal?.aborted || Number.isFinite(err?.retryAfterMs)) {
         if (Number.isFinite(err?.retryAfterMs)) await setYahooRetryAt(runId, now() + Math.ceil(err.retryAfterMs));
         const reason = options.signal?.aborted ? "interrupted" : err.retryAfterMs != null ? "rate-limited" : "request-budget";
         release(db, lease, now());
@@ -531,7 +564,12 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
       continue;
     }
-    if (!await fits(task,capture)) { release(db, lease, now()); pausedForBudget = true; break; }
+    if (!await fits(task,capture)) {
+      for (const attemptId of attemptIds) settleAttempt(db, attemptId, 0, 0);
+      release(db, lease, now());
+      pausedForBudget = true;
+      break;
+    }
 
     const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
     if (discovery) {
@@ -597,11 +635,14 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         digest: capture.digest,
       };
       publish(db, lease, stripped, newTasks, now());
+      for (let index = 0; index < attemptIds.length; index++) {
+        settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
+      }
       await saveYahooCapture({
         runId, task, capture: stripped, status: discoveryStatus,
         terminal: discoveryStatus === "complete" ? "discovery-source" : "discovery-source-failed",
         issue: discoveryStatus === "complete" ? null : (capture.error ?? `HTTP ${capture.status}`),
-        attemptCount: 0,
+        attemptCount: 0, accountBytes: false, lease,
         children: newTasks, template,
       });
       continue;
@@ -721,22 +762,23 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           }
           if (page.members) {
             const members = [...new Set(page.members.map((symbol) => symbol.trim()).filter(Boolean))];
-            const market = /^universe:([^:]+)/.exec(task.scopeKey)?.[1] ?? inferredRegion;
+            const market = (/^universe:([^:]+)/.exec(task.scopeKey)?.[1] ?? inferredRegion).toUpperCase();
+            const frozenRows = members.map((symbol) => ({
+              id: `${market}:${symbol}`,
+              symbol,
+              market,
+              exchange: "",
+              asset: "EQUITY",
+              firstSeen: now(),
+              validUntil: null,
+            }));
             freezeMembers(
               db,
               runId,
               { round: 1, rawUnique: members.length, total: members.length, matched: members.length, memberComplete: true, rankComplete: false, gaps: [] },
-              members.map((symbol) => ({
-                id: symbol,
-                symbol,
-                market,
-                exchange: "",
-                asset: "EQUITY",
-                firstSeen: now(),
-                validUntil: null,
-              }))
+              frozenRows
             );
-            children.push(...universeSeedChildren(task, members));
+            if (manifest.depth !== 0) children.push(...universeSeedChildren(task, frozenRows));
           }
         }
       }
@@ -757,8 +799,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     publish(db, lease, capture, children, now());
+    for (let index = 0; index < attemptIds.length; index++) {
+      settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
+    }
     await saveYahooCapture({
-      runId, task, capture, status, terminal, issue, attemptCount: 0, children, seriesPage,
+      runId, task, capture, status, terminal, issue, attemptCount: 0, accountBytes: false, lease, children, seriesPage,
     });
 
   }
@@ -927,11 +972,12 @@ export function validateManifest(value: unknown): Manifest {
     }
   }
   if ((out.streamSeconds ?? 0) > 3600) throw new Error("streamSeconds exceeds the 3600-second capture window");
+  if (out.depth === 4 && !out.streamSeconds) throw new Error("depth 4 requires a bounded streamSeconds subscription window");
   if (input.fullHistory !== undefined) {
     if (typeof input.fullHistory !== "boolean") throw new Error("manifest.fullHistory must be boolean");
     out.fullHistory = input.fullHistory;
   }
-  if (!out.symbols?.length && !out.regions?.length && !out.universe?.length && !out.screens?.length && !out.queries?.length && !out.sectors?.length && !out.industries?.length) {
+  if (!out.symbols?.length && !out.regions?.length && !out.universe?.length && !out.screens?.length && !out.queries?.length && !out.sectors?.length && !out.industries?.length && !out.probeMarkets?.length) {
     throw new Error("manifest must contain at least one of symbols, regions, universe, queries, screens, sectors or industries");
   }
   return out;

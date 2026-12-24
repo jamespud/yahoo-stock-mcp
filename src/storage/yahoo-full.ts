@@ -337,6 +337,8 @@ export async function saveYahooCapture(input: {
   terminal: string;
   issue?: string | null;
   attemptCount?: number;
+  accountBytes?: boolean;
+  lease?: { key: string; owner: string; generation: number };
   children?: YahooTask[];
   seriesPage?: SeriesPage;
   template?: TemplateEvidence;
@@ -347,6 +349,14 @@ export async function saveYahooCapture(input: {
   const objectRoot = defaultObjectRoot();
   const objectRef = await stageObject(objectRoot, capture);
   withSqliteTransaction(db, () => {
+    if (input.lease) {
+      const latest = db.prepare(
+        "SELECT MAX(generation) generation FROM yahoo_work_claims WHERE work_key = ?"
+      ).get(input.lease.key) as any;
+      if (Number(latest?.generation ?? 0) !== input.lease.generation) {
+        throw new Error(`STALE_LEASE: ${input.lease.key}/${input.lease.generation}`);
+      }
+    }
     db.prepare(
       `INSERT OR REPLACE INTO yahoo_captures
        (run_id, id, task_key, dataset, scope_key, variant, method, host, path, query_json, request_body,
@@ -401,10 +411,12 @@ export async function saveYahooCapture(input: {
       runId,
       task.taskKey
     );
+    const accountedRequests = input.attemptCount ?? 1;
+    const accountedBytes = input.accountBytes === false ? 0 : capture.byteLength;
     db.prepare(
       `UPDATE yahoo_runs SET requests_used = requests_used + ?, bytes_used = bytes_used + ?,
         updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-    ).run(input.attemptCount ?? 1, capture.byteLength, runId);
+    ).run(accountedRequests, accountedBytes, runId);
     if (input.children?.length) insertTasks(db, runId, input.children);
     if (input.template || input.seriesPage) {
       const run=mapRun(db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId));

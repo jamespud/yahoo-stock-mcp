@@ -45,11 +45,13 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | Tool | Description |
 |---|---|
 | `sync_stock` | Full/incremental sync of one stock into SQLite |
-| `sync_yahoo` | Persistent exhaustive Yahoo capture with discovery, budgets and resume IDs |
-| `get_yahoo_coverage` | Per-run/dataset task, capture, leaf, byte and issue coverage |
+| `sync_yahoo` | Persistent exhaustive Yahoo capture with explicit scopes, outputs, budgets and resume IDs |
+| `probe_yahoo` | Read-only market diagnostics without business snapshots or budget changes |
+| `get_yahoo_coverage` | Per-run/dataset task, capture, reconstructed-leaf, byte and issue coverage |
 | `get_yahoo_history` | Cursor-paginated lossless JSON Pointer leaf query |
 | `get_yahoo_payload` | Redacted raw capture chunks or one exact JSON Pointer value |
 | `get_yahoo_series` | Page through fields, templates, symbol capabilities and observations with value basis by runId |
+| `get_yahoo_analytics` | Check, build or query the optional versioned DuckDB/Parquet warehouse |
 | `get_yahoo_catalog` | Built-in exhaustive catalog and fixed coverage floor |
 | `search_symbol` | Search stored instruments by symbol/name |
 | `get_quote` | Latest quote + key metrics |

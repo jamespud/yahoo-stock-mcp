@@ -15,7 +15,10 @@ export interface Lease {
 }
 
 function workKey(task: YahooTask): string {
-  return stableRequestKey(task.request) + ":" + task.dataset + ":" + task.scopeKey + ":" + task.variant;
+  // The canonical request is the shared-fetch identity. Scope and variant stay
+  // with each consumer so two runs can reuse one response without confusing
+  // their completion state.
+  return stableRequestKey(task.request);
 }
 
 function canonicalQueryFor(task: YahooTask): Record<string, string> {
@@ -100,7 +103,7 @@ export function publish(
       capture.id,
       capture.digest,
       capture.byteLength,
-      capture.bodyText,
+      null,
       capture.fetchedAt,
       new Date(now).toISOString()
     );

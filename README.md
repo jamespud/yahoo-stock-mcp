@@ -19,7 +19,8 @@ An MCP server for stock-market data with unofficial Yahoo Finance and Investing.
 ## What it does
 
 - syncs quotes, fundamentals, ratios, dividends, earnings, holders, news, options, events, and sector data;
-- supports exhaustive Yahoo capture: 3,559 template candidates plus legacy financial fields and share history, every returned option expiration, all chart intervals, market/taxonomy/screener traversal, public same-origin endpoint discovery, bounded WebSocket push capture, redacted SQLite archiving and resumable budgets ([modes and resource usage](docs/USAGE.md#exhaustive-yahoo-capture));
+- supports exhaustive Yahoo capture: 3,559 template candidates plus legacy financial fields and share history, every returned option expiration, all chart intervals, market/taxonomy/screener traversal, public same-origin endpoint discovery, bounded WebSocket push capture, content-addressed gzip archiving with reconstructable JSON Pointer leaves, frozen scope runs and resumable budgets ([modes and resource usage](docs/USAGE.md#exhaustive-yahoo-capture));
+- provides an optional DuckDB/PyArrow warehouse for as-of member, daily, financial, option and news queries plus strict Quant daily-bar inputs ([Quant research](docs/QUANT_ALPHA_RESEARCH.md));
 - stores normalized data in a local SQLite database and exposes it through MCP tools;
 - computes 42 technical indicators locally from stored bars;
 - uses Yahoo for daily/intraday bars and Yahoo + Investing for complementary fundamentals;

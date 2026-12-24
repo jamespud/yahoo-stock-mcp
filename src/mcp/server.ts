@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { resolveTargets } from "../services/yahoo-sync-mode.js";
-import { execute as executeYahooCommand } from "../services/yahoo-command.js";
+import { execute as executeYahooCommand, probe as probeYahooCommand } from "../services/yahoo-command.js";
 import { checkWarehouse, buildWarehouse, queryWarehouse } from "../quant/warehouse.js";
 import { syncOne, syncSectors } from "../services/sync.service.js";
 import {
@@ -483,6 +483,13 @@ const yahooManifestSchema = z.object({
   symbols: z.array(z.string().min(1)).optional(),
   regions: z.array(z.string().min(1)).optional(),
   universe: z.array(z.string().min(1)).optional(),
+  probeMarkets: z.array(z.string().min(1)).optional(),
+  depth: z.number().int().min(0).max(4).optional(),
+  priority: z.number().int().optional(),
+  datasets: z.array(z.string().min(1)).optional(),
+  outputs: z.array(z.enum(["archive", "standard", "analytics"])).optional(),
+  from: z.string().min(1).optional(),
+  to: z.string().min(1).optional(),
   queries: z.array(z.string().min(1)).optional(),
   screens: z.array(z.string().min(1)).optional().describe("Yahoo predefined screener IDs"),
   sectors: z.array(z.string().min(1)).optional(),
@@ -527,6 +534,13 @@ server.tool(
     }
     return executeYahooCommand(validated, { ...options, dryRun });
   })
+);
+
+server.tool(
+  "probe_yahoo",
+  "Run bounded read-only Yahoo market diagnostics without writing business snapshots or changing budgets.",
+  { market: z.string().trim().min(1).describe("Yahoo market region, e.g. US, HK or JP") },
+  async ({ market }) => guard(() => probeYahooCommand(market))
 );
 
 server.tool(

@@ -245,3 +245,8 @@ multiple_testing_scope = CURRENT_PREREGISTERED_FAMILY_ONLY
 Registry integrity is not Alpha confirmation. Campaign-level correction is not estimated from trial
 count, and the report never reads or copies protected Test/OOS rows. See
 [the experiment-registry design](superpowers/specs/alpha-research-experiment-registry-v1.md).
+
+
+## Versioned Yahoo warehouse inputs
+
+The optional `warehouse` extra installs DuckDB and uses the existing PyArrow dependency. Frozen Yahoo input manifests are read-only, cross-library manifests are rejected, and published Parquet generations are immutable. `YahooWarehouseAdapter` reads daily bars through the same DuckDB query path used by MCP and applies the same strict as-of evidence rule as the SQLite adapter. Missing availability evidence, conflicts and open sessions are excluded and reported in quality diagnostics rather than filled by assumption. The base npm installation continues to work without Python.
