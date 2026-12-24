@@ -1,7 +1,20 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { resolveTargets } from "../services/yahoo-sync-mode.js";
 import { syncOne, syncSectors } from "../services/sync.service.js";
+import {
+  catalogForQuery,
+  planYahooFull,
+  resumeYahooFull,
+  runYahooFull,
+  validateManifest,
+} from "../services/yahoo-full.service.js";
+import {
+  queryYahooLeaves,
+  readYahooCoverage,
+  readYahooPayload,
+} from "../storage/yahoo-full.js";
 import { fetchYahooOptionChain } from "../providers/yahoo.js";
 import * as q from "../services/query.service.js";
 import { listIndicatorMeta } from "../indicators/registry.js";
@@ -459,6 +472,111 @@ server.tool(
       const r = await syncOne(symbol, { full: mode === "full", intraday: intraday ?? null });
       return { synced: symbol, mode, syncedIntraday: intraday ?? null, ...r };
     })
+);
+
+const yahooManifestSchema = z.object({
+  symbols: z.array(z.string().min(1)).optional(),
+  regions: z.array(z.string().min(1)).optional(),
+  universe: z.array(z.string().min(1)).optional(),
+  queries: z.array(z.string().min(1)).optional(),
+  screens: z.array(z.string().min(1)).optional().describe("Yahoo predefined screener IDs"),
+  sectors: z.array(z.string().min(1)).optional(),
+  industries: z.array(z.string().min(1)).optional(),
+  lang: z.string().min(1).optional(),
+  includeDiscovery: z.boolean().optional(),
+  maxRequests: z.number().int().positive().optional(),
+  maxBytes: z.number().int().positive().optional(),
+  streamSeconds: z.number().int().positive().optional(),
+  fullHistory: z.boolean().optional(),
+}).strict();
+
+server.tool(
+  "sync_yahoo",
+  "Run or resume a persistent exhaustive Yahoo capture. Captures all built-in datasets and read-only same-origin endpoints discovered during the run; returns a resume id when the 20-second MCP work slice or a budget pauses it.",
+  {
+    manifest: yahooManifestSchema.optional().describe("Symbols/regions/queries/sectors plus optional discovery and budgets"),
+    resume: z.string().trim().min(1).optional().describe("runId returned by a paused sync_yahoo call"),
+    dryRun: z.boolean().optional().default(false).describe("Return the catalog plan without network or database writes"),
+    maxRequests: z.number().int().positive().optional().describe("Increase/limit HTTP request budget for this slice or resume"),
+    maxBytes: z.number().int().positive().optional().describe("Increase/limit archived byte budget for this slice or resume"),
+  },
+  async ({ manifest, resume, dryRun, maxRequests, maxBytes }) => guard(async () => {
+    if (manifest && resume) throw new Error("manifest and resume are mutually exclusive");
+    const options = { maxRequests, maxBytes, timeBudgetMs: 20_000 };
+    if (resume) {
+      if (dryRun) throw new Error("dryRun requires manifest and cannot resume a run");
+      return resumeYahooFull(resume, options);
+    }
+    if (!manifest) throw new Error("one of manifest or resume is required");
+    const validated = validateManifest({
+      ...manifest,
+      ...(maxRequests === undefined ? {} : { maxRequests }),
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+    });
+    if (validated.symbols?.length) {
+      const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, validated.symbols, "all");
+      validated.symbols = [...new Set(targets.map(target => target.yahooSymbol))];
+    }
+    if (dryRun) return planYahooFull(validated);
+    return runYahooFull(validated, options);
+  })
+);
+
+server.tool(
+  "get_yahoo_coverage",
+  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset.",
+  {
+    runId: z.string().optional(),
+    dataset: z.string().optional(),
+    scopeKey: z.string().optional(),
+    status: z.string().optional(),
+    limit: z.number().int().min(1).max(500).optional().default(100),
+    offset: z.number().int().min(0).optional().default(0),
+  },
+  async (filters) => guard(() => readYahooCoverage(filters))
+);
+
+server.tool(
+  "get_yahoo_history",
+  "Query lossless flattened Yahoo business leaves by run, dataset, scope, variant, JSON Pointer prefix/contains or value. Cursor pagination is stable.",
+  {
+    runId: z.string().optional(),
+    dataset: z.string().optional(),
+    scopeKey: z.string().optional(),
+    variant: z.string().optional(),
+    captureId: z.string().optional(),
+    pathPrefix: z.string().optional().describe("JSON Pointer prefix, e.g. /quoteSummary/result/0"),
+    pathContains: z.string().optional(),
+    valueContains: z.string().optional(),
+    valueType: z.enum(["null", "boolean", "number", "string", "array", "object"]).optional(),
+    cursor: z.string().optional(),
+    limit: z.number().int().min(1).max(500).optional().default(100),
+  },
+  async (args) => guard(() => queryYahooLeaves(args))
+);
+
+server.tool(
+  "get_yahoo_payload",
+  "Read a redacted Yahoo capture. Omit pointer to read raw UTF-8 bytes in base64 chunks; provide a JSON Pointer to read the exact original value including unsafe-size numeric literals.",
+  {
+    runId: z.string().optional(),
+    captureId: z.string().describe("captureId returned by get_yahoo_coverage or get_yahoo_history"),
+    pointer: z.string().optional().describe("Optional JSON Pointer inside the captured body"),
+    offset: z.number().int().min(0).optional().default(0),
+    maxBytes: z.number().int().min(1).max(262144).optional().default(65536),
+  },
+  async ({ runId, captureId, pointer, offset, maxBytes }) => guard(async () => {
+    const payload = await readYahooPayload({ runId, captureId, pointer, offset, maxBytes });
+    if (!payload) throw new Error(`Yahoo capture not found: ${captureId}`);
+    return payload;
+  })
+);
+
+server.tool(
+  "get_yahoo_catalog",
+  "List the built-in exhaustive Yahoo catalog, fixed 1,143-series/45-module/13-interval floor, endpoints and dynamic discovery rules.",
+  {},
+  async () => guard(async () => catalogForQuery())
 );
 
 export async function startMcpServer(): Promise<void> {

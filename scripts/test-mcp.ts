@@ -26,7 +26,7 @@ const setup = openDatabase(dbPath);
 applySqliteMigrations(setup);
 setup.db.exec(`
   INSERT INTO instruments (symbol, name, exchange, currency, yahoo_symbol)
-    VALUES ('ZZZ', 'Zed Corp', 'NMS', 'USD', 'ZZZ');
+    VALUES ('ZZZ', 'Zed Corp', 'NMS', 'USD', 'ZZZ.Y');
   INSERT INTO daily_bars (instrument_id, trade_date, open, high, low, close, adj_close, volume, source)
     VALUES (1, '2026-08-03', '10.0000', '11.0000', '9.5000', '10.5000', '10.2500', 1000, 'yahoo');
   INSERT INTO ratios (instrument_id, metric, as_of, value, source)
@@ -40,6 +40,7 @@ const EXPECTED_TOOLS = [
   "get_options", "get_company_events", "get_insider_transactions", "get_analyst_actions",
   "get_earnings_trend", "get_recommendation_trend", "get_fund_holders", "get_short_interest",
   "get_holder_breakdown", "get_intraday_bars", "get_indicators", "list_indicators",
+  "sync_yahoo", "get_yahoo_coverage", "get_yahoo_history", "get_yahoo_payload", "get_yahoo_catalog",
 ];
 
 let failures = 0;
@@ -57,6 +58,13 @@ const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [tsxBin, r
   cwd: root,
   env: {
     ...process.env,
+    NODE_OPTIONS: "--import=data:text/javascript," + encodeURIComponent(`
+      const { createRequire } = await import("node:module");
+    createRequire(process.cwd() + "/package.json")("undici").fetch = async () => new Response('{"value":42}', {
+        headers: { "set-cookie": "sample=1", "content-type": "application/json" }
+      });
+    `),
+    YAHOO_STOCK_MCP_REQUEST_DELAY_MS: "0",
     YAHOO_STOCK_MCP_SQLITE_PATH: dbPath,
     YAHOO_STOCK_MCP_DATABASE_URL: "",
     YAHOO_STOCK_MCP_DB_HOST: "",
@@ -86,7 +94,7 @@ function request(method: string, params?: unknown): Promise<any> {
   const id = nextId++;
   const promise = new Promise<any>((res, rej) => {
     pending.set(id, res);
-    setTimeout(() => rej(new Error(`timeout waiting for ${method}`)), 30_000);
+    setTimeout(() => rej(new Error(`timeout waiting for ${method}`)), 30_000).unref();
   });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   return promise;
@@ -123,6 +131,45 @@ try {
       assert.equal(typeof tool.description, "string", `${tool.name} description`);
       assert.ok(tool.inputSchema, `${tool.name} inputSchema`);
     }
+  });
+
+  const yahoo = (args: unknown) => request("tools/call", { name: "sync_yahoo", arguments: args });
+  const manifest = { symbols: ["ZZZ"], includeDiscovery: false, maxRequests: 4, maxBytes: 10000 };
+  const limits = { maxRequests: 1, maxBytes: 1 };
+  const plan = await yahoo({ manifest, dryRun: true, ...limits });
+  check("dry-run reflects top-level Yahoo limits before first execution", () => {
+    assert.deepEqual(JSON.parse(plan.result.content[0].text).manifest, { ...manifest, ...limits, symbols: ["ZZZ.Y"] });
+  });
+  const screens = await yahoo({ manifest: { screens: ["day_gainers"] }, dryRun: true });
+  check("sync_yahoo accepts preset screen IDs", () => {
+    assert.ok(!screens.error && !screens.result.isError, JSON.stringify(screens));
+    const data = JSON.parse(screens.result.content[0].text);
+    assert.deepEqual(data.manifest.screens, ["day_gainers"]);
+    assert.ok(data.knownRequests > 0);
+  });
+  const invalid = await yahoo({ resume: "no-run", dryRun: true });
+  check("resume cannot bypass dry-run", () => assert.ok(invalid.result?.isError || invalid.error));
+  const first = await yahoo({ manifest, ...limits });
+  check("first sync_yahoo slice persists both overriding limits and pauses", () => {
+    const report = JSON.parse(first.result.content[0].text);
+    assert.equal(report.status, "paused");
+    assert.equal(report.requestsUsed, 1);
+    const conn = openDatabase(dbPath);
+    try {
+      const run = conn.db.prepare("SELECT max_requests, max_bytes FROM yahoo_runs WHERE id=?").get(report.runId);
+      const stored = conn.db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(report.runId);
+      assert.deepEqual(JSON.parse(String(stored?.manifest_json)).symbols, ["ZZZ.Y"]);
+      assert.equal(run?.max_requests, 1);
+      assert.equal(run?.max_bytes, 1);
+      assert.equal(conn.db.prepare("SELECT COUNT(*) n FROM yahoo_runs").get()?.n, 1);
+    } finally {
+      conn.close();
+    }
+  });
+
+  const legacy = tools.find(t => t.name === "sync_stock");
+  check("sync_stock keeps its original arguments", () => {
+    assert.deepEqual(Object.keys(legacy.inputSchema.properties).sort(), ["intraday", "mode", "symbol"]);
   });
 
   const quote = await request("tools/call", { name: "get_quote", arguments: { symbol: "ZZZ" } });

@@ -1,7 +1,12 @@
 // CLI behaviour test: version / help / unknown-command handling (no DB required).
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { openDatabase } from "../src/storage/database.js";
+import { initSqliteSchema } from "../src/storage/migrations.js";
+import { closeStorageBackend } from "../src/storage/sqlite.js";
+import { getBars, getFinancials, getQuote } from "../src/services/query.service.js";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import {
@@ -48,7 +53,144 @@ function runCli(args: string[], extraEnv: Record<string, string> = {}): Promise<
   });
 }
 
+async function testYahooSync() {
+  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-cli-"));
+  const path = resolve(tmp, "stocks.db");
+  const manifest = resolve(tmp, "manifest.json");
+  const log = resolve(tmp, "requests.log");
+  const previousPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+  const fixture = `
+    import net from "node:net";
+    import { appendFileSync } from "node:fs";
+    const record = url => appendFileSync(process.env.REQUEST_LOG, url + "\\n");
+    const connect = net.connect;
+    net.connect = function (options, ...rest) {
+      if (!options?.host) return connect.call(this, options, ...rest);
+      record(options.host);
+      throw new Error("offline Investing fixture");
+    };
+    const { createRequire } = await import("node:module");
+    createRequire(process.cwd() + "/package.json")("undici").fetch = async raw => {
+      record(raw);
+      if (process.env.PAUSE_ON_REQUEST) return new Response("", { status: 429, headers: { "retry-after": "60" } });
+      const url = new URL(raw);
+      if (url.hostname === "fc.yahoo.com") return new Response("", { headers: { "set-cookie": "test=1" } });
+      if (url.pathname.endsWith("getcrumb")) return new Response("test");
+      if (url.pathname.includes("/chart/") && !url.searchParams.has("events")) {
+        return Response.json({ chart: { result: [{ timestamp: [Number(url.searchParams.get("period1"))],
+          indicators: { quote: [{ close: [42], volume: [100] }] } }] } });
+      }
+      if (url.pathname.includes("timeseries/") && url.searchParams.get("type")?.includes("annualNetIncome")) {
+        const obs = [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 123 } }];
+        return Response.json({ timeseries: { result: [{ annualTotalRevenue: obs, EQ2CG_12M: obs }] } });
+      }
+      return new Response("restricted", { status: 403 });
+    };
+  `;
+  const env = {
+    NODE_OPTIONS: "--import=data:text/javascript;base64," + Buffer.from(fixture).toString("base64"),
+    PAUSE_ON_REQUEST: "", REQUEST_LOG: log, YAHOO_STOCK_MCP_SQLITE_PATH: path,
+    YAHOO_STOCK_MCP_BARS_START_DATE: "2000-01-01", YAHOO_STOCK_MCP_REQUEST_DELAY_MS: "0", YAHOO_STOCK_MCP_PROXY_URL: "",
+  };
+  const sync = (...args: string[]) => runCli(["sync", ...args], env);
+  const report = async (...args: string[]) => {
+    const r = await sync(...args);
+    assert.ok(r.stdout.startsWith("{"), r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = path;
+  try {
+    writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], includeDiscovery: false }));
+    const plan = await report("--manifest", manifest, "--dry-run");
+    assert.equal(plan.dynamicRequests, 0, "implicit discovery must preserve manifest false");
+    assert.equal((await report("--manifest", manifest, "--discover", "--dry-run")).manifest.includeDiscovery, true);
+    for (const args of [
+      ["--symbol", "NEW", "--dry-run"], ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
+      ["--symbol", "NEW", "--yahoo", "compact", "--max-requests", "1"],
+      ["--symbol", "NEW", "--all"], ["--manifest", manifest, "--symbol", "NEW"],
+      ["--resume", "unknown", "--no-discover"], ["--all", "--full", "--dry-run"],
+    ]) {
+      assert.equal((await sync(...args)).code, 1, args.join(" "));
+      assert.ok(!existsSync(path) && !existsSync(log), "invalid combinations must have zero side effects: " + args);
+    }
+
+    // An empty file (e.g. mktemp) must not force schema setup for an offline plan.
+    writeFileSync(path, "");
+    const offline = await report("--symbol", "NEW", "--full", "--dry-run");
+    assert.deepEqual(offline.manifest.symbols, ["NEW"]);
+    assert.equal(readFileSync(path).length, 0);
+    const conn = openDatabase(path);
+    try {
+      initSqliteSchema(conn);
+      const db = conn.db;
+      db.exec("INSERT INTO instruments(symbol, yahoo_symbol) VALUES ('LOCAL','REMOTE'), ('OTHER','OTHER')");
+      const preview = await report("--all", "--full", "--dry-run");
+      assert.deepEqual(preview.manifest.symbols, ["REMOTE", "OTHER"]);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM yahoo_sync_modes").get()?.n, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM yahoo_runs").get()?.n, 0);
+      assert.ok(!existsSync(log));
+      const paused = await report("--symbol", "LOCAL", "--full", "--max-requests", "1");
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.compatibility.reason, "budget");
+      const before = readFileSync(log, "utf8");
+      assert.equal(before.trim().split("\n").length, 1);
+      assert.equal((await sync("--resume", paused.runId, "--dry-run", "--max-requests", "4")).code, 1);
+      assert.equal(readFileSync(log, "utf8"), before);
+      assert.equal(db.prepare("SELECT requests_used FROM yahoo_runs").get()?.requests_used, 1);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM sync_state").get()?.n, 0);
+      const inherited = await report("--symbol", "LOCAL", "--incremental", "--dry-run");
+      assert.deepEqual(inherited.manifest.symbols, ["REMOTE"]);
+      env.PAUSE_ON_REQUEST = "1";
+      const throttled = await report("--symbol", "LOCAL", "--full", "--intraday", "5m", "--no-discover");
+      env.PAUSE_ON_REQUEST = "";
+      assert.equal(throttled.status, "paused");
+      assert.equal(throttled.compatibility.reason, "paused");
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM sync_state").get()?.n, 0);
+      db.prepare("UPDATE yahoo_runs SET retry_at_ms=0 WHERE id=?").run(throttled.runId);
+      // Simulate a process killed after claiming the compatible projection.
+      assert.equal(db.prepare("UPDATE yahoo_compat_sync SET status='running' WHERE run_id=?").run(throttled.runId).changes, 1);
+      const result = await report("--resume", throttled.runId);
+      assert.ok(["limited", "partial", "failed"].includes(result.status));
+      assert.equal(result.compatibility.results[0].symbol, "LOCAL");
+      assert.match(readFileSync(log, "utf8"), /gql.api.investing.com/);
+      assert.ok(db.prepare("SELECT 1 FROM sync_state WHERE instrument_id=1").get());
+      assert.equal(Number((await getQuote("LOCAL"))?.latestBar.close), 42);
+      assert.equal(Number((await getBars("LOCAL", "1d"))?.[0].close), 42);
+      assert.equal(Number((await getFinancials("LOCAL"))?.periods[0].fields["Total Revenue"]), 123);
+      const after = readFileSync(log, "utf8");
+      assert.match(after, /chart\/REMOTE\?interval=1d&period1=946684800&/, "full history survives resume");
+      assert.match(after, /chart\/REMOTE\?interval=5m&[^\n]*includePrePost=false(?:\n|$)/, "5m survives resume");
+      const repeated = await report("--resume", result.runId);
+      assert.deepEqual(repeated.compatibility.results, result.compatibility.results);
+      assert.equal(readFileSync(log, "utf8"), after, "terminal resume must not repeat legacy sync");
+      const mixed = await report("--all", "--incremental", "--no-discover");
+      assert.deepEqual(mixed.compatibility.results.map((r: any) => r.symbol), ["LOCAL", "OTHER"]);
+      const stored = db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(mixed.runId);
+      assert.deepEqual(JSON.parse(String(stored?.manifest_json)).symbols, ["REMOTE"]);
+      const beforeBudget = readFileSync(log, "utf8");
+      const budget = await report("--symbol", "LOCAL", "--full", "--no-discover", "--max-requests", "5000");
+      assert.notEqual(budget.status, "paused");
+      assert.equal(budget.compatibility.reason, "budget");
+      await report("--resume", budget.runId);
+      assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeBudget.length), /investing.com/);
+      const unknown = await report("--symbol", "NEW", "--full", "--no-discover");
+      assert.equal(unknown.compatibility.results.length, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM instruments").get()?.n, 2);
+      await sync("--symbol", "LOCAL", "--yahoo", "compact");
+      assert.match((await sync("--symbol", "LOCAL")).stdout, /synced LOCAL/);
+    } finally {
+      conn.close();
+    }
+  } finally {
+    closeStorageBackend();
+    if (previousPath === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+    else process.env.YAHOO_STOCK_MCP_SQLITE_PATH = previousPath;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
+  await testYahooSync();
   const validReleaseTag = spawnSync(process.execPath, [releaseTagScript, `v${pkg.version}`], {
     cwd: root,
     encoding: "utf8",
@@ -185,6 +327,16 @@ async function main() {
   const syncHelp = await runCli(["sync", "--help"]);
   assert.equal(syncHelp.code, 0, "sync --help exit code");
   assert.match(syncHelp.stdout, /--symbol/, "sync --help mentions --symbol");
+  assert.match(syncHelp.stdout, /--yahoo compact\|all/, "sync --help mentions exhaustive Yahoo mode");
+
+  const dryRun = await runCli(["sync", "--yahoo", "all", "--symbol", "AAPL", "--no-discover", "--dry-run"], {
+    YAHOO_STOCK_MCP_SQLITE_PATH: "/definitely/not/used/dry-run.db",
+  });
+  assert.equal(dryRun.code, 0, `yahoo dry-run failed: ${dryRun.stderr}`);
+  const dryPlan = JSON.parse(dryRun.stdout);
+  assert.ok(dryPlan.knownRequests > 100, "dry-run must expose the exhaustive task floor");
+  assert.equal(dryPlan.byDataset.statements, 21);
+  assert.equal(dryPlan.dynamicRequests, 0);
 
   // unknown command -> error on stderr + exit 1.
   const bad = await runCli(["frobnicate"]);
