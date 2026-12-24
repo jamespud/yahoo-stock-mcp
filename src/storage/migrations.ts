@@ -95,10 +95,10 @@ export function applySqliteMigrations(
       continue;
     }
 
-    if (migration.version === "0008_yahoo_scopes" && applied.size) {
+    if ((migration.version === "0008_yahoo_scopes" || migration.version === "0009_yahoo_work") && applied.size) {
       const runs = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_runs").get() as any)?.c ?? 0);
       if (runs > 0) {
-        throw new Error("migration 0008_yahoo_scopes cannot upgrade a v5 database in place; use the offline importer");
+        throw new Error(`migration ${migration.version} cannot upgrade a v5 database in place; use the offline importer`);
       }
     }
 
