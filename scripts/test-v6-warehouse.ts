@@ -13,6 +13,11 @@ test("required_analytics_is_preflighted", async () => {
     const dbPath = resolve(tmp, "warehouse.db");
     const conn = openDatabase(dbPath);
     applySqliteMigrations(conn, loadSqliteMigrations());
+    conn.db.prepare(
+      `INSERT INTO yahoo_inputs
+       (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at)
+       VALUES ('input-7','lib-1',7,1,'["run"]','2026-12-24.v1','2026-12-24.v1','2026-12-24.v1','2026-01-01T00:00:00Z')`
+    ).run();
     conn.close();
     process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
     assert.equal(await checkWarehouse(), true);

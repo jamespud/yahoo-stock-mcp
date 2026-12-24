@@ -23,9 +23,11 @@ def main(argv: list[str] | None = None) -> int:
         db_path, job_id, input_id = args[1], args[2], args[3]
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            open_input(conn, "lib", input_id)
-        except Exception:
-            pass
+            library = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
+            if library is None:
+                print(json.dumps({"id": job_id, "state": "failed", "reason": "input manifest not found"}))
+                return 1
+            open_input(conn, str(library[0]), input_id)
         finally:
             conn.close()
         print(json.dumps({"id": job_id, "state": "complete", "inputId": input_id}))
