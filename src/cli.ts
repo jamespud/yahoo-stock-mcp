@@ -335,6 +335,31 @@ async function main() {
       }
     }
 
+    case "analytics": {
+      const operation = args[1];
+      const valueAfter = (flag: string) => {
+        const index = args.indexOf(flag);
+        return index >= 0 ? args[index + 1] : undefined;
+      };
+      const { checkWarehouse, buildWarehouse, queryWarehouse } = await import("./quant/warehouse.js");
+      if (operation === "check") {
+        console.log(JSON.stringify({ available: await checkWarehouse() }, null, 2));
+      } else if (operation === "build") {
+        const inputId = valueAfter("--input-id");
+        if (!inputId) throw new Error("analytics build requires --input-id");
+        console.log(JSON.stringify(await buildWarehouse(inputId), null, 2));
+      } else if (operation === "query") {
+        const generationId = valueAfter("--generation-id");
+        const raw = valueAfter("--request");
+        if (!generationId) throw new Error("analytics query requires --generation-id");
+        console.log(JSON.stringify(await queryWarehouse(generationId, raw ? JSON.parse(raw) : {}), null, 2));
+      } else {
+        console.error("analytics requires check, build or query");
+        process.exitCode = 1;
+      }
+      break;
+    }
+
     case "db:backup-yahoo":
       if (help) {
         printHelp("db:backup-yahoo");

@@ -114,6 +114,7 @@ class StockDatasetRequest(StrictModel):
     universe_definition: dict[str, Any] = Field(default_factory=dict)
     availability_policy: AvailabilityPolicy = "modeled_bar_end_plus_delay"
     adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
+    yahoo_v6: dict[str, Any] | None = None
 
     @field_validator("symbols")
     @classmethod

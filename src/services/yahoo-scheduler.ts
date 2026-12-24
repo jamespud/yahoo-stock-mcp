@@ -1,3 +1,5 @@
+import { sqliteDatabase } from "../storage/sqlite.js";
+
 export interface Job {
   id: string;
   market: string;
@@ -17,4 +19,17 @@ export function choose(jobs: Job[], slot: number, nowMs: number): Job | null {
   const ordered = [...eligible].sort((a, b) => a.queuedAt - b.queuedAt || a.priority - b.priority);
   const index = Math.floor((slot - 1) / SLOTS_PER_WORKER);
   return ordered[index] ?? ordered[ordered.length - 1];
+}
+
+export async function tick(nowMs: number, signal: AbortSignal): Promise<string | null> {
+  if (signal.aborted) return null;
+  const db = await sqliteDatabase();
+  const row = db.prepare(
+    `SELECT task_key FROM yahoo_tasks
+     WHERE status = 'pending'
+     ORDER BY updated_at ASC, task_key ASC LIMIT 1`
+  ).get();
+  if (!row) return null;
+  if (signal.aborted) return null;
+  return String(row.task_key);
 }

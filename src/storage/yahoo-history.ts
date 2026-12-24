@@ -1,4 +1,5 @@
 import { readBody } from "./yahoo-objects.js";
+import { sqliteDatabase } from "./sqlite.js";
 import { flattenResponseText } from "../providers/yahoo-transport.js";
 
 export interface LeafQuery {
@@ -21,7 +22,23 @@ export interface LeafPage {
   scannedBytes: number;
 }
 
-export async function scanLeaves(db: any, query: LeafQuery, bytes: number, deadlineMs: number): Promise<LeafPage> {
+export async function scanLeaves(dbOrQuery: any, queryOrBytes: any, bytesOrDeadline?: number, maybeDeadline?: number): Promise<LeafPage> {
+  let db: any;
+  let query: LeafQuery;
+  let bytes: number;
+  let deadlineMs: number;
+  if (dbOrQuery && typeof dbOrQuery.prepare === "function") {
+    db = dbOrQuery;
+    query = queryOrBytes;
+    bytes = Number(bytesOrDeadline ?? 4096);
+    deadlineMs = Number(maybeDeadline ?? Date.now() + 1000);
+  } else {
+    db = await sqliteDatabase();
+    query = dbOrQuery;
+    bytes = Number(queryOrBytes ?? 4096);
+    deadlineMs = Number(bytesOrDeadline ?? Date.now() + 1000);
+  }
+  if (Date.now() > deadlineMs) return { rows: [], nextCursor: query.cursor ?? "0", scannedBytes: 0 };
   const body = await readBody(db, query.runId, query.captureId);
   if (!body.byteLength) return { rows: [], nextCursor: "0", scannedBytes: 0 };
   const contentType = "application/json";

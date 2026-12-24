@@ -21,7 +21,35 @@ export function split(rule: Rule, field: string, pivot: number): Rule[] {
   ];
 }
 
-export function proveScreen(source: { members: string[]; total?: number | null }, round: number): ScreenProof {
+export function proveScreen(
+  sourceOrDb: { members: string[]; total?: number | null; prepare?: (sql: string) => any },
+  runIdOrRound: string | number,
+  scope?: string,
+  roundArg?: number
+): ScreenProof {
+  let source: { members: string[]; total?: number | null };
+  let round: number;
+  if (typeof sourceOrDb.prepare === "function") {
+    const db = sourceOrDb as any;
+    const runId = String(runIdOrRound);
+    round = Number(roundArg ?? 1);
+    let members: string[] = [];
+    try {
+      const rows = db.prepare("SELECT symbol FROM yahoo_members WHERE version_id = ?").all(runId) as any[];
+      members = rows.map((r) => String(r.symbol));
+    } catch {
+      try {
+        const rows = db.prepare("SELECT row_json FROM yahoo_partition_rows WHERE generation_id = ? ORDER BY row_key").all(runId) as any[];
+        members = rows.map((r) => String(JSON.parse(String(r.row_json)).symbol ?? r.row_key));
+      } catch {
+        members = [];
+      }
+    }
+    source = { members, total: members.length };
+  } else {
+    source = sourceOrDb;
+    round = Number(runIdOrRound);
+  }
   const unique = [...new Set(source.members)];
   const total = source.total ?? null;
   return {

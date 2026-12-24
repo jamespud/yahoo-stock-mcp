@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { resolveTargets } from "../services/yahoo-sync-mode.js";
 import { execute as executeYahooCommand } from "../services/yahoo-command.js";
+import { checkWarehouse, buildWarehouse, queryWarehouse } from "../quant/warehouse.js";
 import { syncOne, syncSectors } from "../services/sync.service.js";
 import {
   catalogForQuery,
@@ -589,6 +590,26 @@ server.tool(
     const payload = await readYahooPayload({ runId, captureId, pointer, offset, maxBytes });
     if (!payload) throw new Error(`Yahoo capture not found: ${captureId}`);
     return payload;
+  })
+);
+
+server.tool(
+  "get_yahoo_analytics",
+  "Inspect, build or query the optional versioned Yahoo analytics warehouse.",
+  {
+    operation: z.enum(["check", "build", "query"]),
+    inputId: z.string().trim().min(1).optional(),
+    generationId: z.string().trim().min(1).optional(),
+    request: z.record(z.unknown()).optional(),
+  },
+  async ({ operation, inputId, generationId, request }) => guard(async () => {
+    if (operation === "check") return { available: await checkWarehouse() };
+    if (operation === "build") {
+      if (!inputId) throw new Error("inputId is required for build");
+      return buildWarehouse(inputId);
+    }
+    if (!generationId) throw new Error("generationId is required for query");
+    return queryWarehouse(generationId, request ?? {});
   })
 );
 
