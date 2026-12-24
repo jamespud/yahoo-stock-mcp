@@ -74,7 +74,7 @@ yahoo-stock-mcp server
 # 只生成计划，不联网也不写数据库
 yahoo-stock-mcp sync --yahoo all --symbol AAPL --dry-run
 
-# 全量采集：1,143 个财报/指标探针、45 个摘要模块、13 个图表周期、
+# 全量采集：3,559 个模板候选键、旧版财报字段和股本历史、45 个摘要模块、13 个图表周期、
 # 全部期权到期日、搜索/研究、市场/行业/筛选器以及同源动态发现
 yahoo-stock-mcp sync --yahoo all --symbol AAPL --stream-seconds 60
 
@@ -96,6 +96,32 @@ CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模
 请求和字节上限按整次运行累计。鉴权和重试计入请求数，单个响应放不下时暂停，增加预算后重新获取。HTTP 429 会返回 `retryAt`，到期后用原 ID 续跑。MCP 每次分配 20 秒，超时保留待办。单只股票也会触发所在市场的筛选，叶子索引可能占用数 GB。只有 `--universe` 会进一步逐股采集，建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
 
 退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+
+### 模板目录与历史回填
+
+升级已有数据库先运行 `yahoo-stock-mcp db:migrate`。迁移 0006 新增模板与观测表。旧版 compact 将 Yahoo 的补充披露误作总营收。迁移仅把来源为 Yahoo、口径为 restated 的旧 Total Revenue 原值转存到同一行的 unverified_yahoo_revenue，清空该行的 value 并从标准查询隐藏。重新同步可取期间后，标准查询恢复显示已验证值。旧版 reported、unknown 和其他来源不受影响，历史原始归档不变。
+
+迁移 0007 为每个标的单独保存初始扩展字段清单，用于独立核对请求批次。升级到目录 `2026-12-24.v5` 后需要新建采集任务。旧归档仍可读取，旧任务无法续跑，也无法通过 v5 验收器回放。
+
+```bash
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy full --max-requests 300
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy incremental --dry-run
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
+```
+
+| 策略 | 采集行为 |
+|---|---|
+| `full`（默认） | 内置目录、此前发现的候选、最新模板、历史回填 |
+| `incremental` | 保留核心检查，跳过 149 个资产负债表 trailing 组合。已探测的扩展字段中，仅有元数据或受限的间隔 7 天再试，不支持的间隔 30 天再试，默认关闭回填 |
+| `exhaustive` | 在 full 基础上增加适用的 6M 和 9M 候选。空结果不会当成有效数据 |
+
+清单的 `fullHistory` 可覆盖上述回填默认值。各非 TTM 财报序列以当页最早新增记录日期的前一秒为下次截止时间，截止时间相同的键合批请求。没有更早记录的键停止回填。无效观测会标记为受限，不能据此确认历史边界。股本直接按时间戳配对，TTM 单独保留。请求预算包含历史任务。离线 dry-run 展示内置计划，实际请求数还取决于以往探测、发现、重试及回填。禁用发现可用 `"includeDiscovery":false`，仍可使用目录快照。
+
+MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`。用返回的 runId 调用 `get_yahoo_series`，例如 `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`。支持 `fields`（目录及口径）、`templates`（来源、摘要与变动）、`capabilities`（标的逐键状态）、`observations`（数值与采集出处）。使用 `nextOffset` 作为下页 `offset`，每页最多 500 行。稳定分页请在任务完成后读取。
+
+`EQT07` 对应总营收，`EQ2CG` 是补充披露。保留 reported 与 restated 及币种，存在冲突时返回多条并标记 conflict。模板名称或单位冲突时 canonical 留空。期间末日期与抓取时间均不能证明当时已披露。标准化扩展数据保存在独立归档，供 MCP 查询，不自动写入 Alpha。
+
+源码环境的 `npm run canary:yahoo-templates` 可独立验证模板。沿用现有 CI 日程，每日检查模板和 AAPL 核心字段，周日扩至 8 个标的，每月 1 日按月轮换其中一个标的，检查完整候选目录和历史窗口。探测逐个核对模板内的字段映射。月度检查还要求取到早于当前窗口的历史记录，并在有基线时核对每个已知有值的字段。探测只报告结果，不自动改写本地数据库。后续实际同步会建立新的字段快照，同一任务的断点续跑继续使用原有任务队列。
 
 ## 命令参考
 

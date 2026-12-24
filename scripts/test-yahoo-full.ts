@@ -15,19 +15,23 @@ import {
 } from "../src/providers/yahoo-financial-catalog.js";
 import { stableRequestKey, validateJsonPointer } from "../src/providers/yahoo-contracts.js";
 
-assert.equal(YAHOO_SERIES_SPECS.length, 994);
+for (const period of ["12M", "3M", "TTM"]) {
+  assert.equal(YAHOO_SERIES_SPECS.find(s => s.key === "EQT07_" + period)?.field, "TotalRevenue");
+  assert.equal(YAHOO_SERIES_SPECS.find(s => s.key === "EQ2CG_" + period)?.field, "TotalRevenueAsReportedSupplemental");
+}
+assert.equal(YAHOO_SERIES_SPECS.length, 997);
 assert.equal(YAHOO_EXTRA_PROBE_KEYS.length, 149);
-assert.equal(YAHOO_ALL_FINANCIAL_KEYS.length, 1143);
+assert.equal(YAHOO_ALL_FINANCIAL_KEYS.length, 1146);
 assert.equal(YAHOO_SUMMARY_ALL_MODULES.length, 45);
 assert.equal(YAHOO_CHART_INTERVALS.length, 13);
 assert.deepEqual(CATALOG_FLOOR_COUNTS, {
-  coreFinancialSeries: 994,
+  coreFinancialSeries: 997,
   extraProbeKeys: 149,
-  allFinancialKeys: 1143,
+  allFinancialKeys: 1146,
   summaryModules: 45,
   chartIntervals: 13,
 });
-assert.equal(new Set(YAHOO_ALL_FINANCIAL_KEYS).size, 1143);
+assert.equal(new Set(YAHOO_ALL_FINANCIAL_KEYS).size, 1146);
 
 const now = Date.UTC(2026, 11, 23, 0, 0, 0);
 const tasks = buildCatalogTasks({ symbols: ["AAPL"], regions: ["US"], includeDiscovery: true }, now);
@@ -54,7 +58,10 @@ for (const task of financial) {
     allKeys.add(key);
   }
 }
-assert.equal(allKeys.size, 1143);
+assert.equal(allKeys.size, 1146);
+for (const period of ["12M", "3M", "TTM"]) {
+  assert.ok(allKeys.has("EQT07_" + period) && allKeys.has("EQ2CG_" + period));
+}
 
 const chartVariants = new Set(tasks.filter((t) => t.dataset === "chart").map((t) => t.variant));
 for (const interval of YAHOO_CHART_INTERVALS) {
@@ -251,7 +258,7 @@ assert.equal(discovered[0].query.symbol, "AAPL");
 const assets = extractDiscoveryAssetUrls('<script src="/app.js"></script><script src="https://evil.example/x.js"></script>', "https://finance.yahoo.com/quote/AAPL/");
 assert.deepEqual(assets, ["https://finance.yahoo.com/app.js"]);
 const dry = planYahooFull({ symbols: ["AAPL"], regions: ["US"], includeDiscovery: true }, Date.UTC(2026, 11, 23));
-assert.equal(dry.knownRequests, 178);
+assert.equal(dry.knownRequests, 257);
 assert.equal(dry.byDataset.statements, 21);
 
 const tempDir2 = mkdtempSync(resolve(tmpdir(), "yahoo-full-runner-"));
@@ -318,8 +325,11 @@ const fakeFullFetch: any = async (url: string, init: any = {}) => {
   }
   if (u.pathname.includes("/timeseries/")) {
     const keys = u.searchParams.get("type")!.split(",");
+    if (keys[0] === "shares_out") return Response.json({ timeseries: { result: [{
+      meta: { symbol: ["AAPL"], type: keys }, timestamp: [1700000000], shares_out: [15000000000],
+    }] } });
     return Response.json({ timeseries: { result: keys.map(key => ({
-      meta: { type: [key], symbol: ["AAPL"] }, [key]: [{ asOfDate: "2026-09-30", periodType: key.split("_")[1], currencyCode: "USD", restatedValue: { raw: 42 } }],
+      meta: { type: [key], symbol: ["AAPL"] }, [key]: Number(u.searchParams.get("period2")) * 1000 < Date.parse("2026-09-30") ? [] : [{ asOfDate: "2026-09-30", periodType: key.split("_")[1], currencyCode: "USD", restatedValue: { raw: 42 } }],
     })) } });
   }
   if (u.pathname.includes("/quoteSummary/")) return Response.json({ quoteSummary: { result: [{ price: { symbol: "AAPL", regularMarketPrice: 42 } }] } });

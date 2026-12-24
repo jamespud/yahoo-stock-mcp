@@ -40,7 +40,7 @@ const EXPECTED_TOOLS = [
   "get_options", "get_company_events", "get_insider_transactions", "get_analyst_actions",
   "get_earnings_trend", "get_recommendation_trend", "get_fund_holders", "get_short_interest",
   "get_holder_breakdown", "get_intraday_bars", "get_indicators", "list_indicators",
-  "sync_yahoo", "get_yahoo_coverage", "get_yahoo_history", "get_yahoo_payload", "get_yahoo_catalog",
+  "sync_yahoo", "get_yahoo_coverage", "get_yahoo_history", "get_yahoo_payload", "get_yahoo_catalog", "get_yahoo_series",
 ];
 
 let failures = 0;
@@ -133,13 +133,47 @@ try {
     }
   });
 
+  const series = (args: unknown) => request("tools/call", { name: "get_yahoo_series", arguments: args });
+  for (const filters of [
+    {}, { view: "fields", symbol: "ZZZ.Y", key: "EQT07_12M", offset: 0, limit: 1 },
+    { view: "templates", limit: 500 }, { view: "capabilities" },
+  ]) {
+    const page = await series(filters);
+    check(`get_yahoo_series returns an empty ${filters.view ?? "observations"} page before any run`, () => {
+      assert.ok(!page.error && !page.result.isError, JSON.stringify(page));
+      assert.deepEqual(JSON.parse(page.result.content[0].text), {
+        runId: null, view: filters.view ?? "observations", rows: [], nextOffset: null,
+      });
+    });
+  }
+  for (const filters of [{ view: "unknown" }, { limit: 0 }, { limit: 501 }, { limit: 1.5 }, { offset: -1 }]) {
+    const badPage = await series(filters);
+    check(`get_yahoo_series rejects ${JSON.stringify(filters)}`, () => {
+      assert.ok(badPage.error || badPage.result?.isError);
+    });
+  }
+
   const yahoo = (args: unknown) => request("tools/call", { name: "sync_yahoo", arguments: args });
   const manifest = { symbols: ["ZZZ"], includeDiscovery: false, maxRequests: 4, maxBytes: 10000 };
   const limits = { maxRequests: 1, maxBytes: 1 };
   const plan = await yahoo({ manifest, dryRun: true, ...limits });
   check("dry-run reflects top-level Yahoo limits before first execution", () => {
-    assert.deepEqual(JSON.parse(plan.result.content[0].text).manifest, { ...manifest, ...limits, symbols: ["ZZZ.Y"] });
+    assert.deepEqual(JSON.parse(plan.result.content[0].text).manifest, {
+      ...manifest, ...limits, symbols: ["ZZZ.Y"], strategy: "full",
+    });
   });
+  for (const [strategy, args] of [
+    ["incremental", { manifest: { ...manifest, strategy: "incremental" } }],
+    ["exhaustive", { manifest: { ...manifest, strategy: "full" }, strategy: "exhaustive" }],
+  ] as const) {
+    const preview = await yahoo({ ...args, dryRun: true });
+    check(`sync_yahoo dry-run respects ${strategy} strategy`, () => {
+      assert.ok(!preview.error && !preview.result.isError, JSON.stringify(preview));
+      assert.equal(JSON.parse(preview.result.content[0].text).manifest.strategy, strategy);
+    });
+  }
+  const invalidStrategy = await yahoo({ manifest, dryRun: true, strategy: "fast" });
+  check("sync_yahoo rejects an unknown strategy", () => assert.ok(invalidStrategy.result?.isError || invalidStrategy.error));
   const screens = await yahoo({ manifest: { screens: ["day_gainers"] }, dryRun: true });
   check("sync_yahoo accepts preset screen IDs", () => {
     assert.ok(!screens.error && !screens.result.isError, JSON.stringify(screens));
@@ -149,22 +183,59 @@ try {
   });
   const invalid = await yahoo({ resume: "no-run", dryRun: true });
   check("resume cannot bypass dry-run", () => assert.ok(invalid.result?.isError || invalid.error));
-  const first = await yahoo({ manifest, ...limits });
+  const first = await yahoo({ manifest, strategy: "exhaustive", ...limits });
+  const report = JSON.parse(first.result.content[0].text);
   check("first sync_yahoo slice persists both overriding limits and pauses", () => {
-    const report = JSON.parse(first.result.content[0].text);
     assert.equal(report.status, "paused");
     assert.equal(report.requestsUsed, 1);
     const conn = openDatabase(dbPath);
     try {
       const run = conn.db.prepare("SELECT max_requests, max_bytes FROM yahoo_runs WHERE id=?").get(report.runId);
       const stored = conn.db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(report.runId);
-      assert.deepEqual(JSON.parse(String(stored?.manifest_json)).symbols, ["ZZZ.Y"]);
+      const saved = JSON.parse(String(stored?.manifest_json));
+      assert.deepEqual(saved.symbols, ["ZZZ.Y"]);
+      assert.equal(saved.strategy, "exhaustive");
       assert.equal(run?.max_requests, 1);
       assert.equal(run?.max_bytes, 1);
       assert.equal(conn.db.prepare("SELECT COUNT(*) n FROM yahoo_runs").get()?.n, 1);
     } finally {
       conn.close();
     }
+  });
+
+  const { runId } = report;
+  const changed = await yahoo({ resume: runId, strategy: "incremental" });
+  check("sync_yahoo cannot change strategy on resume", () => {
+    assert.ok(changed.result?.isError || changed.error, JSON.stringify(changed));
+  });
+  const selected = await series({ runId, view: "observations", symbol: "ZZZ.Y", key: "EQT07_12M" });
+  check("get_yahoo_series reads a specific run after a paused sync", () => {
+    assert.ok(!selected.error && !selected.result.isError, JSON.stringify(selected));
+    assert.deepEqual(JSON.parse(selected.result.content[0].text), {
+      runId, view: "observations", rows: [], nextOffset: null,
+    });
+  });
+
+  const seed = openDatabase(dbPath);
+  try {
+    const insert = seed.db.prepare(`INSERT INTO yahoo_field_capabilities
+      (run_id, symbol, series_key, status, checked_at, http_status) VALUES (?, ?, ?, ?, '2026-12-24', 200)`);
+    insert.run(runId, "ZZZ.Y", "EQT07_12M", "verified");
+    insert.run(runId, "ZZZ.Y", "EQT07_3M", "metadata_only");
+    insert.run(runId, "OTHER", "EQT07_12M", "metadata_only");
+  } finally {
+    seed.close();
+  }
+  const filters = { runId, view: "capabilities", symbol: "ZZZ.Y" };
+  const firstPage = await series({ ...filters, limit: 1 });
+  const lastPage = await series({ ...filters, offset: 1, limit: 1 });
+  const filtered = await series({ ...filters, key: "EQT07_12M" });
+  check("get_yahoo_series filters and paginates stored capabilities", () => {
+    const [start, end, exact] = [firstPage, lastPage, filtered].map(page => JSON.parse(page.result.content[0].text));
+    assert.equal(start.nextOffset, 1);
+    assert.equal(end.nextOffset, null);
+    assert.deepEqual([...start.rows, ...end.rows].map(row => row.status).sort(), ["metadata_only", "verified"]);
+    assert.deepEqual(exact.rows.map((row: any) => row.status), ["verified"]);
   });
 
   const legacy = tools.find(t => t.name === "sync_stock");

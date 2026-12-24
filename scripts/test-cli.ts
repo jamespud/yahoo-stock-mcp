@@ -82,7 +82,7 @@ async function testYahooSync() {
       }
       if (url.pathname.includes("timeseries/") && url.searchParams.get("type")?.includes("annualNetIncome")) {
         const obs = [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 123 } }];
-        return Response.json({ timeseries: { result: [{ annualTotalRevenue: obs, EQ2CG_12M: obs }] } });
+        return Response.json({ timeseries: { result: [{ annualTotalRevenue: obs, EQT07_12M: obs }] } });
       }
       return new Response("restricted", { status: 403 });
     };
@@ -103,12 +103,26 @@ async function testYahooSync() {
     writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], includeDiscovery: false }));
     const plan = await report("--manifest", manifest, "--dry-run");
     assert.equal(plan.dynamicRequests, 0, "implicit discovery must preserve manifest false");
+    const exhaustive = await report("--symbol", "LOCAL", "--yahoo", "all", "--strategy", "exhaustive", "--no-discover", "--dry-run");
+    assert.equal(exhaustive.manifest.strategy, "exhaustive");
+    assert.equal(plan.manifest.strategy, "full", "new Yahoo all plans default to full");
+    assert.ok(exhaustive.byDataset.series > plan.byDataset.series, "exhaustive plans include extra series batches");
     assert.equal((await report("--manifest", manifest, "--discover", "--dry-run")).manifest.includeDiscovery, true);
+    writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], strategy: "exhaustive" }));
+    assert.equal((await report("--manifest", manifest, "--dry-run")).manifest.strategy, "exhaustive");
+    assert.equal((await report("--manifest", manifest, "--strategy", "incremental", "--dry-run")).manifest.strategy, "incremental");
     for (const args of [
       ["--symbol", "NEW", "--dry-run"], ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
       ["--symbol", "NEW", "--yahoo", "compact", "--max-requests", "1"],
       ["--symbol", "NEW", "--all"], ["--manifest", manifest, "--symbol", "NEW"],
       ["--resume", "unknown", "--no-discover"], ["--all", "--full", "--dry-run"],
+      ["--symbol", "NEW", "--yahoo", "all", "--strategy", "fast", "--dry-run"],
+      ["--symbol", "NEW", "--yahoo", "all", "--strategy"],
+      ["--symbol", "NEW", "--yahoo", "compact", "--strategy", "full"],
+      ["--symbol", "NEW", "--strategy", "incremental"],
+      ["--symbol", "NEW", "--full", "--strategy", "incremental", "--dry-run"],
+      ["--symbol", "NEW", "--yahoo", "all", "--strategy", "exhaustive", "--incremental", "--dry-run"],
+      ["--sectors", "--strategy", "full"], ["--resume", "unknown", "--strategy", "full"],
     ]) {
       assert.equal((await sync(...args)).code, 1, args.join(" "));
       assert.ok(!existsSync(path) && !existsSync(log), "invalid combinations must have zero side effects: " + args);
@@ -140,6 +154,7 @@ async function testYahooSync() {
       assert.equal(db.prepare("SELECT COUNT(*) n FROM sync_state").get()?.n, 0);
       const inherited = await report("--symbol", "LOCAL", "--incremental", "--dry-run");
       assert.deepEqual(inherited.manifest.symbols, ["REMOTE"]);
+      assert.equal(inherited.manifest.strategy, "incremental");
       env.PAUSE_ON_REQUEST = "1";
       const throttled = await report("--symbol", "LOCAL", "--full", "--intraday", "5m", "--no-discover");
       env.PAUSE_ON_REQUEST = "";
@@ -328,14 +343,17 @@ async function main() {
   assert.equal(syncHelp.code, 0, "sync --help exit code");
   assert.match(syncHelp.stdout, /--symbol/, "sync --help mentions --symbol");
   assert.match(syncHelp.stdout, /--yahoo compact\|all/, "sync --help mentions exhaustive Yahoo mode");
+  assert.match(syncHelp.stdout, /--strategy incremental\|full\|exhaustive/);
 
   const dryRun = await runCli(["sync", "--yahoo", "all", "--symbol", "AAPL", "--no-discover", "--dry-run"], {
     YAHOO_STOCK_MCP_SQLITE_PATH: "/definitely/not/used/dry-run.db",
   });
   assert.equal(dryRun.code, 0, `yahoo dry-run failed: ${dryRun.stderr}`);
   const dryPlan = JSON.parse(dryRun.stdout);
+  assert.equal(dryPlan.manifest.strategy, "full");
   assert.ok(dryPlan.knownRequests > 100, "dry-run must expose the exhaustive task floor");
   assert.equal(dryPlan.byDataset.statements, 21);
+  assert.ok(dryPlan.byDataset.series > 0, "full plans include series even without discovery");
   assert.equal(dryPlan.dynamicRequests, 0);
 
   // unknown command -> error on stderr + exit 1.

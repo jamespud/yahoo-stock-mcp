@@ -112,16 +112,43 @@ function yahooFundamentalsResult(series: Record<string, any[]>) {
 }
 
 function checkRevenueSelection() {
+  // Yahoo income statement totals diverge from the supplemental disclosure for these issuers.
+  for (const [symbol, periodType, asOfDate, total, supplemental, expectedPeriod] of [
+    ["JPM", "12M", "2025-12-31", 181847000000, 182447000000, "ANNUAL"],
+    ["JPM", "3M", "2026-06-30", 52852000000, 57347000000, "QUARTERLY"],
+    ["BRK-B", "12M", "2025-12-31", 410522000000, 371444000000, "ANNUAL"],
+    ["BRK-B", "TTM", "2026-09-30", 438990000000, 395362000000, "LTM"],
+  ] as const) {
+    const row = (key: string, raw: number) => ({
+      meta: { symbol: [symbol], type: [key] },
+      [key]: [{ asOfDate, periodType, currencyCode: "USD", restatedValue: { raw } }],
+    });
+    const disclosure = row("EQ2CG_" + periodType, supplemental);
+    const actual = row("EQT07_" + periodType, total);
+    const keys = ["annualTotalRevenue", "quarterlyTotalRevenue", "trailingTotalRevenue"];
+    const fields = parseYahooFundamentalsResponse({ timeseries: { result: [disclosure, actual] } }, keys);
+    assert.deepEqual(fields.map(f => [f.fieldName, f.periodType, f.value, f.valueBasis]),
+      [["Total Revenue", expectedPeriod, total, "restated"]], symbol + " " + periodType);
+    const onlySupplemental = parseYahooFundamentalsResponse({ timeseries: { result: [disclosure] } },
+      ["EQ2CG_" + periodType]);
+    assert.deepEqual(onlySupplemental.map(f => [f.fieldName, f.value, f.valueBasis]),
+      [["Total Revenue As Reported Supplemental", supplemental, "restated"]]);
+    assert.throws(() => assertRevenueCoverage(onlySupplemental), /missing/);
+    const both = parseYahooFundamentalsResponse({ timeseries: { result: [actual, disclosure] } },
+      [...keys, "EQ2CG_" + periodType]);
+    assert.deepEqual(both.map(f => f.value), [total, supplemental]);
+  }
+
   const reported = {
     annualTotalRevenue: [
       { asOfDate: "2026-09-30", reportedValue: { raw: 0 }, currencyCode: "USD" },
     ],
   };
   const restated = {
-    EQ2CG_12M: [
+    EQT07_12M: [
       { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 99 }, currencyCode: "EUR" },
     ],
-    EQ2CG_3M: [
+    EQT07_3M: [
       { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 50 }, currencyCode: "USD" },
     ],
   };
@@ -161,8 +188,8 @@ function checkRevenueSelection() {
   );
 
   for (const [legacyKey, modernKey, code, wrongCode] of [
-    ["annualTotalRevenue", "EQ2CG_12M", "12M", "3M"],
-    ["quarterlyTotalRevenue", "EQ2CG_3M", "3M", "12M"],
+    ["annualTotalRevenue", "EQT07_12M", "12M", "3M"],
+    ["quarterlyTotalRevenue", "EQT07_3M", "3M", "12M"],
   ]) {
     const valid = { asOfDate: "2025-12-31", periodType: code, currencyCode: "CNY" };
     for (const invalid of [
@@ -179,16 +206,16 @@ function checkRevenueSelection() {
     }
   }
 
-  const duplicateModern = [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0] }];
+  const duplicateModern = [restated.EQT07_12M[0], { ...restated.EQT07_12M[0] }];
   assert.equal(
-    parseYahooFundamentalsResponse(yahooFundamentalsResult({ EQ2CG_12M: duplicateModern }), ["annualTotalRevenue"]).length,
+    parseYahooFundamentalsResponse(yahooFundamentalsResult({ EQT07_12M: duplicateModern }), ["annualTotalRevenue"]).length,
     1,
     "fully duplicated modern observations are deduplicated"
   );
   assert.throws(
     () => parseYahooFundamentalsResponse(
       yahooFundamentalsResult({
-        EQ2CG_12M: [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0], restatedValue: { raw: 100 } }],
+        EQT07_12M: [restated.EQT07_12M[0], { ...restated.EQT07_12M[0], restatedValue: { raw: 100 } }],
       }),
       ["annualTotalRevenue"]
     ),
@@ -198,7 +225,7 @@ function checkRevenueSelection() {
   assert.throws(
     () => parseYahooFundamentalsResponse(
       yahooFundamentalsResult({
-        EQ2CG_12M: [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0], currencyCode: "CAD" }],
+        EQT07_12M: [restated.EQT07_12M[0], { ...restated.EQT07_12M[0], currencyCode: "CAD" }],
       }),
       ["annualTotalRevenue"]
     ),
@@ -208,7 +235,7 @@ function checkRevenueSelection() {
 
   const invalidModern = parseYahooFundamentalsResponse(
     yahooFundamentalsResult({
-      EQ2CG_12M: [
+      EQT07_12M: [
         { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 1 }, currencyCode: "USD" },
         { asOfDate: "2026-02-30", periodType: "12M", restatedValue: { raw: 2 }, currencyCode: "USD" },
         { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: Number.NaN }, currencyCode: "USD" },

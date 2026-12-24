@@ -1,4 +1,7 @@
+import { missingCoreValues } from "./yahoo-coverage-baseline.js";
+import { matchesDataId, readObservations, seriesIdentity } from "../src/providers/yahoo-observations.js";
 import { buildCatalogTasks, YAHOO_CHART_INTERVALS } from "../src/providers/yahoo-catalog.js";
+import { isValidIsoDate } from "../src/validation.js";
 import { YAHOO_ALL_FINANCIAL_KEYS, YAHOO_SERIES_SPECS, YAHOO_SUMMARY_ALL_MODULES } from "../src/providers/yahoo-financial-catalog.js";
 
 export function hasData(value: any): boolean {
@@ -6,16 +9,20 @@ export function hasData(value: any): boolean {
   if (typeof value === "string") return !!value.trim();
   if (typeof value !== "object") return typeof value !== "number" || Number.isFinite(value);
   return Object.entries(value).some(([key, v]) =>
-    !/^(meta|metadata|error|count|start|total|offset|version|lang|status|timestamp|symbol)$/i.test(key) && hasData(v));
+    !/^(meta|metadata|error|count|start|total|offset|version|lang|status|timestamp|symbol|maxAge|ok)$/i.test(key) && hasData(v));
 }
 
-export function revenuePeriod(key: string, entries: any[]) {
-  const period = ["EQ2CG_12M", "annualTotalRevenue"].includes(key) ? "12M"
-    : ["EQ2CG_3M", "quarterlyTotalRevenue"].includes(key) ? "3M" : null;
+export function revenuePeriod(key: string, entries: any[], start = 0, end = Date.now() / 1000) {
+  const period = ["EQT07_12M", "annualTotalRevenue"].includes(key) ? "12M"
+    : ["EQT07_3M", "quarterlyTotalRevenue"].includes(key) ? "3M"
+    : ["EQT07_TTM", "trailingTotalRevenue"].includes(key) ? "TTM" : null;
   if (!period || !Array.isArray(entries)) return null;
-  return entries.some(v => v && (!v.periodType || v.periodType === period) &&
-    /^\d{4}-\d\d-\d\d$/.test(v.asOfDate) && Number.isFinite(Date.parse(v.asOfDate)) &&
-    [v.restatedValue?.raw, v.reportedValue?.raw].some(Number.isFinite)) ? period : null;
+  const modern = key.startsWith("EQT07_");
+  return entries.some(v => v && matchesDataId(key, v) && (v.periodType === period || (!modern && v.periodType === undefined)) &&
+    typeof v.asOfDate === "string" && isValidIsoDate(v.asOfDate) &&
+    Date.parse(v.asOfDate) / 1000 >= start && Date.parse(v.asOfDate) / 1000 < end &&
+    typeof v.currencyCode === "string" && v.currencyCode.trim() &&
+    Number.isFinite(modern ? v.restatedValue?.raw : v.reportedValue?.raw)) ? period : null;
 }
 
 const core = YAHOO_SERIES_SPECS.map(s => s.key);
@@ -61,13 +68,13 @@ function options(s: State, c: any, data: any, symbol: string, fail: (msg: string
   }
 }
 
-export function businessAudit(manifest: any, now: number, tasks: any[], blockers: string[]) {
+export function businessAudit(manifest: any, now: number, tasks: any[], blockers: string[], ambiguous = new Set<string>()) {
   const states = new Map<string, State>();
   function state(scope: string) {
     if (!states.has(scope)) states.set(scope, symbolState());
     return states.get(scope)!;
   }
-  const required = buildCatalogTasks(manifest, now);
+  const required = buildCatalogTasks(manifest, now, () => []);
   const catalog = new Set(tasks.map(t => JSON.stringify([t.scope_key, t.dataset, t.variant])));
   const screens = new Map<string, { total?: number; members: Set<string>; rows: number }>();
   const regions = new Set<string>();
@@ -77,7 +84,7 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
       const s = state(t.scope_key);
       s.requests += t.attempts;
       const query = JSON.parse(t.query_json);
-      if (t.dataset === "statements") {
+      if (t.dataset === "statements" && !t.variant.startsWith("history:") && t.attempts) {
         const keys = String(query.type).split(",");
         for (const key of keys) s.requested.add(key);
         if (keys.length === 1 && t.attempts) s.single.add(keys[0]);
@@ -116,6 +123,7 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
   }
   function observe(t: any, c: any, fail: (msg: string) => void) {
     const financial = t.dataset === "statements";
+    if (t.dataset === "series") return; // Reconciled separately, including empty split parents.
     const metadata = financial && t.status === "limited" && t.terminal === "metadata-only";
     if (t.status !== "complete" && !metadata) return;
     // A split can contain successful series as well as omissions. Only the
@@ -142,35 +150,49 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
     const q = JSON.parse(c.query_json);
     switch (t.dataset) {
       case "quote": {
-        const row = data?.quoteResponse?.result?.find((x: any) => x.symbol === symbol);
+        const row = data?.quoteResponse?.result?.find((x: any) => x?.symbol?.toUpperCase() === symbol.toUpperCase());
         if (!row?.quoteType || !hasData({ ...row, quoteType: null, region: null })) return fail("empty or wrong quote");
         s.kind = row.quoteType;
         if (row.region) regions.add(row.region);
         break;
       }
-      case "summary":
-        for (const [key, v] of Object.entries(data?.quoteSummary?.result?.[0] ?? {}))
-          if (hasData(v)) s.observedModules.add(key);
+      case "summary": {
+        const modules = data?.quoteSummary?.result?.[0];
+        const ids = [modules?.price?.symbol, modules?.quoteType?.symbol, modules?.symbol].filter(x => x != null);
+        if (data?.quoteSummary?.error || !ids.length || ids.some(id => typeof id !== "string" || id.toUpperCase() !== symbol.toUpperCase()))
+          return fail("wrong or missing summary identity");
+        const meaningful = String(q.modules).split(",").filter(key => YAHOO_SUMMARY_ALL_MODULES.includes(key) && hasData(modules[key]));
+        if (!meaningful.length) return fail("empty summary modules");
+        for (const key of meaningful) s.observedModules.add(key);
         break;
+      }
       case "statements": {
         const keys = String(q.type).split(",");
+        if (!metadata && !t.variant.startsWith("history:")) {
+          for (const r of readObservations(symbol, data?.timeseries?.result ?? [], keys)) {
+            const time = Date.parse(r.date) / 1000;
+            if (time >= Number(q.period1) && time < Number(q.period2)) s.values.add(r.key);
+          }
+        }
         for (const row of data?.timeseries?.result ?? []) {
-          if (!row.meta?.symbol?.includes(symbol)) { fail("wrong financial symbol"); continue; }
+          if (!Array.isArray(row?.meta?.type)) { fail("wrong financial identity"); continue; }
           for (const key of row.meta.type ?? []) {
+            if (!seriesIdentity(row, symbol, key)) { fail("wrong financial symbol"); continue; }
             if (!keys.includes(key)) { fail("unexpected financial key " + key); continue; }
+            if (t.variant.startsWith("history:")) continue;
             s.returned.add(key);
             if (metadata) continue;
-            if (Array.isArray(row[key]) && row[key].some((v: any) =>
-              [v?.restatedValue?.raw, v?.reportedValue?.raw].some(Number.isFinite))) s.values.add(key);
-            const period = revenuePeriod(key, row[key]);
-            if (period) s.periods.add(period);
+            const period = revenuePeriod(key, row[key], Number(q.period1), Number(q.period2));
+            if (period && !ambiguous.has(key)) s.periods.add(period);
           }
         }
         break;
       }
       case "chart": {
         const r = data?.chart?.result?.[0];
-        if (r?.meta?.symbol !== symbol && !empty) fail("wrong chart symbol");
+        if (data?.chart?.error || r?.meta?.symbol?.toUpperCase() !== symbol.toUpperCase()) return fail("wrong chart symbol or error");
+        const granularity = r?.meta?.dataGranularity;
+        if (granularity !== q.interval && !(q.interval === "60m" && granularity === "1h")) fail("wrong chart granularity");
         const prices = r?.indicators?.quote?.[0]?.close;
         if (r?.timestamp?.some((ts: number, i: number) => ts >= Number(q.period1) && ts < Number(q.period2) &&
             Number.isFinite(prices?.[i]))) s.chart.add(q.interval);
@@ -189,11 +211,13 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
     const symbols: Record<string, any> = {};
     for (const [scope, s] of states) {
       const missing = core.filter(k => !s.returned.has(k));
-      const unprobed = extras.filter(k => !s.returned.has(k) && !s.single.has(k));
+      const unprobed = manifest.strategy==="incremental" ? [] : extras.filter(k => !s.returned.has(k) && !s.single.has(k));
       const equity = s.kind === "EQUITY";
       const fail = (reason: string) => blockers.push(scope + " " + reason);
       if (!s.kind) fail("missing quote type");
-      if (YAHOO_ALL_FINANCIAL_KEYS.some(k => !s.requested.has(k))) fail("missing financial catalog requests");
+      if ((manifest.strategy==="incremental"?core:YAHOO_ALL_FINANCIAL_KEYS).some(k => !s.requested.has(k))) fail("missing financial catalog requests");
+      const missingValues = missingCoreValues(scope.slice(7), s.values);
+      if (missingValues.length) fail("missing valued core fields " + missingValues.length + " including " + missingValues[0]);
       if (equity && missing.length) fail("missing core financial keys " + missing.length);
       if (equity && unprobed.length) fail("unresolved financial probes " + unprobed.length);
       if (equity) for (const p of ["12M", "3M"]) if (!s.periods.has(p)) fail("missing revenue " + p);

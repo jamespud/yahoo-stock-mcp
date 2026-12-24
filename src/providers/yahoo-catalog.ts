@@ -1,3 +1,4 @@
+import { seedCatalog } from "./yahoo-series.js";
 import {
   makeTask,
   type CatalogEntry,
@@ -12,7 +13,7 @@ import {
   YAHOO_SUMMARY_ALL_MODULES,
 } from "./yahoo-financial-catalog.js";
 
-export const CATALOG_VERSION = "2026-12-24.v3.2";
+export const CATALOG_VERSION = "2026-12-24.v5";
 
 export const YAHOO_CHART_INTERVALS = [
   "1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d", "5d", "1wk", "1mo", "3mo",
@@ -24,6 +25,8 @@ export const YAHOO_LOOKUP_TYPES = [
 
 export const YAHOO_PREDEFINED_SCREENS = [
   "day_gainers", "day_losers", "most_actives", "small_cap_gainers", "aggressive_small_caps",
+  "most_shorted_stocks", "all_cryptocurrencies_us", "top_mutual_funds", "top_etfs_us",
+  "most_actives_etfs", "most_actives_options", "conservative_foreign_funds", "high_yield_bond", "solid_large_growth_funds",
   "growth_technology_stocks", "undervalued_growth_stocks", "undervalued_large_caps",
 ] as const;
 
@@ -43,12 +46,17 @@ export const YAHOO_DISCOVERY_SEEDS = [
   "https://finance.yahoo.com/quote/{symbol}/holders/",
   "https://finance.yahoo.com/quote/{symbol}/options/",
   "https://finance.yahoo.com/quote/{symbol}/chart/",
+  "https://finance.yahoo.com/quote/{symbol}/balance-sheet/",
+  "https://finance.yahoo.com/quote/{symbol}/cash-flow/",
+  "https://finance.yahoo.com/quote/{symbol}/history/",
+  "https://finance.yahoo.com/quote/{symbol}/insider-transactions/",
 ] as const;
 
 export const YAHOO_CATALOG: readonly CatalogEntry[] = [
   { id: "quote", family: "quote", description: "Batch Yahoo quote endpoint", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbols"], readOnly: true },
   { id: "summary", family: "summary", description: "quoteSummary full module batches", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
   { id: "statements", family: "statements", description: "fundamentals-timeseries exhaustive series batches", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "series", family: "statements", description: "Versioned template, valuation and shares series", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
   { id: "chart", family: "chart", description: "chart OHLCV, adjusted prices, events and sessions", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
   { id: "options", family: "options", description: "options root and every returned expiration", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
   { id: "search", family: "search", description: "search quotes, news, lists and navigation", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["q"], readOnly: true },
@@ -63,7 +71,7 @@ export const YAHOO_CATALOG: readonly CatalogEntry[] = [
 ];
 
 export const CATALOG_FLOOR_COUNTS = {
-  coreFinancialSeries: 994,
+  coreFinancialSeries: YAHOO_SERIES_SPECS.length,
   extraProbeKeys: YAHOO_EXTRA_PROBE_KEYS.length,
   allFinancialKeys: YAHOO_ALL_FINANCIAL_KEYS.length,
   summaryModules: YAHOO_SUMMARY_ALL_MODULES.length,
@@ -145,13 +153,28 @@ function summaryTasks(symbol: string, lang: string, region: string): YahooTask[]
   }));
 }
 
-function financialTasks(symbol: string, nowMs: number): YahooTask[] {
+function financialTasks(symbol: string, nowMs: number, strategy: Manifest["strategy"]): YahooTask[] {
   const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
-  return batchFinancialKeys(symbol, YAHOO_ALL_FINANCIAL_KEYS, nowMs).map((keys, i) => makeTask({
+  const selected = strategy === "incremental" ? YAHOO_SERIES_SPECS.map(s=>s.key) : YAHOO_ALL_FINANCIAL_KEYS;
+  return batchFinancialKeys(symbol, selected, nowMs).map((keys, i) => makeTask({
     dataset: "statements",
     scopeKey: `symbol:${symbol}`,
     variant: `series:${i + 1}`,
     request: queryHost(path, { type: keys.join(","), period1: 0, period2: Math.floor(nowMs / 1000) }),
+  }));
+}
+
+export function seriesTasks(symbol: string, keys: string[], endMs: number, variant = "template", parentKey?: string) {
+  const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
+  const regular = keys.filter(k => k !== "shares_out");
+  const batches = batchFinancialKeys(symbol,regular,endMs);
+  if (keys.includes("shares_out")) batches.push(["shares_out"]);
+  return batches.map((batch,i) => makeTask({
+    dataset: "series", scopeKey: "symbol:" + symbol, variant: variant + ":" + i, parentKey,
+    // Even for history and retries the URL is constructed from this fixed route.
+    request: queryHost(path, {
+      type:batch.join(","), period1:0, period2:Math.floor(endMs/1000), merge:false,
+    }),
   }));
 }
 
@@ -165,7 +188,7 @@ function symbolTasks(symbol: string, manifest: Manifest, nowMs: number): YahooTa
     request: queryHost("/v7/finance/quote", { symbols: symbol, formatted: "false", lang, region }),
   }));
   out.push(...summaryTasks(symbol, lang, region));
-  out.push(...financialTasks(symbol, nowMs));
+  out.push(...financialTasks(symbol, nowMs, manifest.strategy));
 
   for (const interval of YAHOO_CHART_INTERVALS) {
     const intraday = interval !== "1d" && interval !== "5d" && interval !== "1wk" && interval !== "1mo" && interval !== "3mo";
@@ -311,11 +334,16 @@ function discoveryTasks(symbol: string): YahooTask[] {
   });
 }
 
-export function buildCatalogTasks(input: Manifest, nowMs = Date.now()): YahooTask[] {
+export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[]): YahooTask[] {
   const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   const tasks: YahooTask[] = [];
-  for (const symbol of symbols) tasks.push(...symbolTasks(symbol, input, nowMs));
+  const staticKeys = new Set(YAHOO_ALL_FINANCIAL_KEYS);
+  const fallback = !seriesFor && symbols.length ? [...seedCatalog(input.strategy).keys()] : [];
+  for (const symbol of symbols) {
+    tasks.push(...symbolTasks(symbol, input, nowMs));
+    tasks.push(...seriesTasks(symbol, (seriesFor?.(symbol) ?? fallback).filter(k=>!staticKeys.has(k)), nowMs));
+  }
   for (const region of regions) tasks.push(...regionTasks(region, input, nowMs));
   const universe = [...new Set((input.universe ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   for (const region of universe) tasks.push(...regionTasks(region, input, nowMs, `universe:${region}`));
@@ -355,6 +383,8 @@ export function buildCatalogTasks(input: Manifest, nowMs = Date.now()): YahooTas
 export function describeCatalog(includeSeries = true) {
   return {
     version: CATALOG_VERSION,
+    templateKeys: [...seedCatalog().keys()].filter(k => k.startsWith("EQ")).length,
+    strategies: ["incremental","full","exhaustive"],
     floor: CATALOG_FLOOR_COUNTS,
     ...(includeSeries ? { series: YAHOO_SERIES_SPECS } : { seriesCount: YAHOO_SERIES_SPECS.length }),
     summaryModules: YAHOO_SUMMARY_ALL_MODULES,

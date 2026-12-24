@@ -1,3 +1,4 @@
+import { matchesDataId } from "./yahoo-observations.js";
 import { httpFetch, httpJson, httpText, HttpError } from "./http.js";
 import { config } from "../config.js";
 import { canonicalizeRatio } from "./ratios.js";
@@ -289,35 +290,34 @@ const YAHOO_FINANCIAL_STATEMENT_BY_FIELD: Record<
 };
 
 interface YahooRevenueSeries {
-  periodType: "ANNUAL" | "QUARTERLY";
-  periodCode: "12M" | "3M";
+  periodType: FinancialField["periodType"];
+  periodCode: "12M" | "3M" | "TTM";
   valueBasis: "reported" | "restated";
+  supplemental?: boolean;
 }
 
 const YAHOO_REVENUE_SERIES: Record<string, YahooRevenueSeries> = {
   annualTotalRevenue: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "reported" },
   quarterlyTotalRevenue: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "reported" },
-  EQ2CG_12M: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "restated" },
-  EQ2CG_3M: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "restated" },
+  trailingTotalRevenue: { periodType: "LTM", periodCode: "TTM", valueBasis: "reported" },
+  EQT07_12M: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "restated" },
+  EQT07_3M: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "restated" },
+  EQT07_TTM: { periodType: "LTM", periodCode: "TTM", valueBasis: "restated" },
+  // Yahoo's supplemental disclosure can differ from TotalRevenue even on the same basis.
+  EQ2CG_12M: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "restated", supplemental: true },
+  EQ2CG_3M: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "restated", supplemental: true },
+  EQ2CG_TTM: { periodType: "LTM", periodCode: "TTM", valueBasis: "restated", supplemental: true },
 };
 
 function expandYahooFundamentalTypes(types: string[]): string[] {
-  const expanded: string[] = [];
-  const seen = new Set<string>();
-  for (const typeName of types) {
-    if (!seen.has(typeName)) {
-      seen.add(typeName);
-      expanded.push(typeName);
-    }
-  }
-  const additions: string[] = [];
-  if (seen.has("annualTotalRevenue") && !seen.has("EQ2CG_12M")) additions.push("EQ2CG_12M");
-  if (seen.has("quarterlyTotalRevenue") && !seen.has("EQ2CG_3M")) additions.push("EQ2CG_3M");
-  return [...expanded, ...additions];
+  const expanded = new Set(types);
+  if (expanded.has("annualTotalRevenue")) expanded.add("EQT07_12M");
+  if (expanded.has("quarterlyTotalRevenue")) expanded.add("EQT07_3M");
+  if (expanded.has("trailingTotalRevenue")) expanded.add("EQT07_TTM");
+  return [...expanded];
 }
 
 const YAHOO_INCOME_FIELDS: Record<string, string> = {
-  EQ2CG: "Total Revenue",
   EQ4P8: "Diluted EPS",
   EQBQ4: "Basic EPS",
   EQAFC: "Diluted Average Shares",
@@ -347,7 +347,8 @@ function finiteRaw(value: unknown): number | null {
 
 export function parseYahooFundamentalsResponse(
   resp: any,
-  types: string[]
+  types: string[],
+  period2 = Math.floor(Date.now() / 1000)
 ): FinancialField[] {
   const requestedTypes = expandYahooFundamentalTypes(types);
   if (!requestedTypes.length) return [];
@@ -365,6 +366,7 @@ export function parseYahooFundamentalsResponse(
       if (!Object.prototype.hasOwnProperty.call(result, typeName)) continue;
       requestedSeriesFound++;
 
+      if (Array.isArray(result.meta?.type) && !result.meta.type.includes(typeName)) continue;
       const statementType = classifyYahooFinancialStatement(typeName);
       if (!statementType) continue;
       const items = Array.isArray(result[typeName]) ? result[typeName] : [];
@@ -373,6 +375,8 @@ export function parseYahooFundamentalsResponse(
       if (revenue) {
         for (const item of items) {
           if (!item || typeof item !== "object" || !isValidIsoDate(item.asOfDate)) continue;
+          const timestamp = Date.parse(item.asOfDate) / 1000;
+          if (timestamp < 0 || timestamp >= period2 || !matchesDataId(typeName, item)) continue;
           const raw = revenue.valueBasis === "restated"
             ? finiteRaw(item.restatedValue?.raw)
             : finiteRaw(item.reportedValue?.raw);
@@ -388,7 +392,7 @@ export function parseYahooFundamentalsResponse(
             statementType: "INCOME",
             periodType: revenue.periodType,
             periodEnd: item.asOfDate,
-            fieldName: "Total Revenue",
+            fieldName: revenue.supplemental ? "Total Revenue As Reported Supplemental" : "Total Revenue",
             value: raw,
             currency,
             source: "yahoo",
@@ -402,7 +406,7 @@ export function parseYahooFundamentalsResponse(
           }
           seenRevenueSeries.set(seriesKey, field);
 
-          const groupKey = `${field.periodType}|${field.periodEnd}`;
+          const groupKey = `${field.fieldName}|${field.periodType}|${field.periodEnd}`;
           const group = revenueGroups.get(groupKey) ?? {};
           group[revenue.valueBasis] = field;
           revenueGroups.set(groupKey, group);
@@ -513,7 +517,13 @@ export async function fetchYahooFundamentals(
 ): Promise<FinancialField[]> {
   const url = buildYahooFundamentalsUrl(symbol, types);
   const resp = await httpJson<any>(url);
-  return parseYahooFundamentalsResponse(resp, types);
+  const results = resp?.timeseries?.result;
+  if (Array.isArray(results)) {
+    resp.timeseries.result = results.filter((row:any) => row?.meta?.symbol == null ||
+      (Array.isArray(row.meta.symbol) && row.meta.symbol.length === 1 &&
+        String(row.meta.symbol[0]).toUpperCase() === symbol.toUpperCase()));
+  }
+  return parseYahooFundamentalsResponse(resp, types, Number(new URL(url).searchParams.get("period2")));
 }
 
 function humanizeField(typeName: string): string {

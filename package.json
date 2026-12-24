@@ -46,6 +46,7 @@
     "build": "tsc -p tsconfig.json",
     "build:plugin": "node scripts/build-plugin.mjs",
     "canary:providers": "tsx scripts/provider-canary.ts",
+    "canary:yahoo-templates": "tsx scripts/yahoo-template-canary.ts",
     "check:skill-references": "node scripts/sync-skill-references.mjs --check",
     "db:init": "tsx src/cli.ts db:init",
     "db:migrate": "tsx src/cli.ts db:migrate",
@@ -87,7 +88,7 @@
     "test:quant-alpha-research": "node scripts/quant-eval/run-alpha-research-reliability.mjs",
     "test:quant-data-validity": "node --test tests/quant-eval/alpha-data-validity.test.mjs && node scripts/quant-eval/run-alpha-data-validity.mjs",
     "test:quant-alpha-capacity": "PYTHONPATH=$PWD/quant/src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --project quant --all-extras python scripts/quant-eval/run-alpha-capacity-profile.py",
-    "test:yahoo-full": "tsx scripts/test-yahoo-full.ts && node --import tsx --test scripts/test-yahoo-repair.ts scripts/test-yahoo-safety.ts scripts/test-yahoo-storage-guards.ts && npm run verify:yahoo-full -- --replay",
+    "test:yahoo-full": "tsx scripts/test-yahoo-full.ts && node --import tsx --test scripts/test-yahoo-repair.ts scripts/test-yahoo-safety.ts scripts/test-yahoo-storage-guards.ts scripts/test-yahoo-templates.ts scripts/test-yahoo-registry.ts scripts/test-yahoo-research.ts scripts/test-yahoo-coverage.ts && npm run verify:yahoo-full -- --replay",
     "verify:yahoo-full": "tsx scripts/verify-yahoo-full.ts",
     "verify:yahoo-matrix": "tsx scripts/verify-yahoo-matrix.ts"
   },

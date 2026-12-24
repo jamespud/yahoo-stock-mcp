@@ -53,7 +53,7 @@
 
 ## 4. 已知路径修复和领域语义
 
-- **营收与财报。** TotalRevenue/DilutedEPS/BasicEPS/DilutedAverageShares/BasicAverageShares/DividendPerShare 对应 EQ2CG/EQ4P8/EQBQ4/EQAFC/EQEZO/EQNN0 的 `_12M`、`_3M`、`_TTM`。归档保留 restated 与 reported。兼容表沿用 #147，同期间营收优先原报值，缺失时使用通过校验的重述值并记录 value_basis。未知键和未知单位原样保留。公司股票缺可对齐的年或季营收时全量状态不得成功；canary 对 AAPL 年收、季收、资产和现金流逐项硬断言。
+- **营收与财报。** TotalRevenue/DilutedEPS/BasicEPS/DilutedAverageShares/BasicAverageShares/DividendPerShare 对应 EQT07/EQ4P8/EQBQ4/EQAFC/EQEZO/EQNN0 的 `_12M`、`_3M`、`_TTM`。EQ2CG 是补充披露，不计入总营收覆盖。归档保留 restated 与 reported。兼容表沿用 #147，同期间营收优先原报值，缺失时使用通过校验的重述值并记录 value_basis。未知键和未知单位原样保留。公司股票缺可对齐的年或季营收时全量状态不得成功；canary 对 AAPL 年收、季收、资产和现金流逐项硬断言。
 - **图表。** 分页按请求右边界推进，不按附送的最新越界点推进；越界点保留在原文并从业务行过滤。分钟按单次跨度向过去分段，探到可证最早点；日/周/月使用长窗、分段和尾窗并集。常规与盘前后分开。检查重复时间、空交易日、DST、真实粒度和尾窗修订。
 - **新闻和搜索。** 请求使用 `newsCount`；`compact` 只做本地截断。`all` 按 20 递增到无新增并尝试可用 offset/start。搜索命中的 quotes/lists/navigation、多标的关系、报告条目、公司快照和可访问正文全部保留，链接与正文分开。
 - **期权。** 默认链中已带的到期日不重复请求；其余到期逐个请求并验证证券、日期、合约方向与稳定 ID。缺失 bidSize/askSize 保持 null。多期完整后再切换当前链。

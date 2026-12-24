@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { planYahooFull, resumeYahooFull, runYahooFull, validateManifest } from "./services/yahoo-full.service.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
-import type { RunReport } from "./providers/yahoo-contracts.js";
+import type { Manifest, RunReport } from "./providers/yahoo-contracts.js";
 import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
@@ -47,8 +47,8 @@ const SYNC_HELP = `Sync stock data from Yahoo Finance / Investing.com into the l
 
 Usage:
   ${NAME} sync --symbol <SYMBOL> [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
-  ${NAME} sync --all [--full] [--yahoo compact|all] [--intraday <interval>]
-  ${NAME} sync --yahoo all --manifest <path> [--dry-run]
+  ${NAME} sync --all [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --yahoo all --manifest <path> [--strategy <strategy>] [--dry-run]
   ${NAME} sync --yahoo all --resume <runId> [--max-requests N] [--max-bytes B]
   ${NAME} sync --sectors [--no-members]
 
@@ -58,9 +58,11 @@ Options:
   --sectors             Sync the 11 GICS sector ETFs + their top holdings (rotation data)
   --no-members          With --sectors, skip the top-holdings members sync
   --full                Full sync; defaults to Yahoo all unless --yahoo compact is explicit
-  --incremental         Default; inherits the last Yahoo mode per symbol until --yahoo compact
-  --yahoo compact|all   compact = legacy lightweight path; all = exhaustive Yahoo capture
-  --manifest <path>     JSON manifest for exhaustive Yahoo capture
+  --incremental         Inherit the last Yahoo mode per symbol and request incremental sync
+  --yahoo compact|all   compact = legacy lightweight path; all = persistent Yahoo capture
+  --strategy incremental|full|exhaustive
+                        Override the capture strategy for a new Yahoo all run (default full)
+  --manifest <path>     JSON manifest for Yahoo all capture
   --universe US,HK      Enumerate Yahoo screener universes and expand every discovered symbol
   --resume <runId>      Continue a paused Yahoo all run
   --discover            Enable public page/script discovery (default in all mode)
@@ -74,7 +76,7 @@ Options:
 
 Examples:
   ${NAME} sync --symbol NVDA --full
-  ${NAME} sync --yahoo all --symbol AAPL
+  ${NAME} sync --yahoo all --symbol AAPL --strategy exhaustive --dry-run
   ${NAME} sync --yahoo all --manifest ./manifest.json --dry-run
   ${NAME} sync --yahoo all --resume <runId>
   ${NAME} sync --sectors`;
@@ -130,6 +132,8 @@ interface SyncArgs {
   symbol?: string;
   all: boolean;
   full: boolean;
+  incremental: boolean;
+  strategy?: Manifest["strategy"];
   yahoo?: "compact" | "all";
   manifest?: string;
   universe?: string[];
@@ -158,7 +162,7 @@ function positiveIntegerFlag(flag: string, raw: string | undefined): number {
 function parseArgs(args: string[]): SyncArgs {
   const cmd = args[0] ?? "server";
   const opts: SyncArgs = {
-    cmd, all: false, full: false, dryRun: false,
+    cmd, all: false, full: false, incremental: false, dryRun: false,
     sectors: false, sectorMembers: true, help: false,
   };
   const seen = new Set<string>();
@@ -176,8 +180,15 @@ function parseArgs(args: string[]): SyncArgs {
     if (a === "--symbol" && args[i + 1]) opts.symbol = args[++i].trim();
     else if (a === "--all") opts.all = true;
     else if (a === "--full") opts.full = true;
-    else if (a === "--incremental") opts.full = false;
-    else if (a === "--yahoo") {
+    else if (a === "--incremental") opts.incremental = true;
+    else if (a === "--strategy") {
+      if (cmd !== "sync") throw new Error("--strategy requires sync");
+      const strategy = args[++i];
+      if (strategy !== "incremental" && strategy !== "full" && strategy !== "exhaustive") {
+        throw new Error("--strategy requires incremental, full or exhaustive");
+      }
+      opts.strategy = strategy;
+    } else if (a === "--yahoo") {
       const mode = args[++i];
       if (mode !== "compact" && mode !== "all") {
         console.error("--yahoo requires compact or all");
@@ -208,8 +219,12 @@ function parseArgs(args: string[]): SyncArgs {
     } else if (cmd === "sync") throw new Error("unknown sync option: " + a);
   }
   if (cmd === "sync" && !opts.help) {
-    if (seen.has("--full") && seen.has("--incremental")) {
+    if (opts.full && opts.incremental) {
       throw new Error("--full and --incremental are mutually exclusive");
+    }
+    if (opts.strategy && ((opts.full && opts.strategy === "incremental") ||
+        (opts.incremental && opts.strategy !== "incremental"))) {
+      throw new Error("--strategy conflicts with --full or --incremental");
     }
     if (seen.has("--discover") && seen.has("--no-discover")) throw new Error("conflicting discovery options");
     if (opts.universe && !opts.universe.length) throw new Error("--universe requires a region");
@@ -269,7 +284,7 @@ async function main() {
   }
 
   const {
-    cmd, symbol, all, full, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
+    cmd, symbol, all, full, incremental, strategy, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
     streamSeconds, sectors, sectorMembers, intraday, sqlite, help,
   } = parseArgs(args);
 
@@ -364,13 +379,14 @@ async function main() {
         break;
       }
 
-      const input = manifest ? validateManifest(JSON.parse(readFileSync(manifest, "utf8"))) : {
+      const input: Manifest = manifest ? validateManifest(JSON.parse(readFileSync(manifest, "utf8"))) : {
         symbols: symbol ? [symbol] : undefined, universe,
       };
       const mode = yahoo ?? (full || manifest || universe ? "all" : undefined);
       const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, all ? undefined : input.symbols ?? [], mode);
       const exhaustive = targets.filter(target => target.mode === "all");
       if (mode === "all" || exhaustive.length) {
+        input.strategy = strategy ?? (incremental ? "incremental" : input.strategy ?? "full");
         if (exhaustive.length) input.symbols = [...new Set(exhaustive.map(target => target.yahooSymbol))];
         if (discover !== undefined) input.includeDiscovery = discover;
         if (maxRequests !== undefined) input.maxRequests = maxRequests;
@@ -387,6 +403,7 @@ async function main() {
         await printReport(report);
         break;
       }
+      if (strategy) throw new Error("--strategy requires Yahoo all mode");
       if (dryRun || budgeted || streamSeconds !== undefined || discover !== undefined) {
         throw new Error("--dry-run, budgets, streaming and discovery require Yahoo all mode");
       }

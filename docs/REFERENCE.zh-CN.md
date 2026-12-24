@@ -24,9 +24,9 @@ npm run verify:yahoo-matrix -- --output matrix.json
 npm test                # 全部测试组
 ```
 
-`verify:yahoo-full -- --db` 在临时副本中从脱敏原文重新构建叶子，逐页比对 SQLite 和 stdio MCP 的原文、叶子和覆盖记录，并校验业务字段和任务计数。退出码 0 表示通过，1 表示存在阻断项，2 表示仍有明确限制。源库正在变化时会拒绝验收。运行前把 `RUN_ID` 设为目标 run 的 ID，省略 `--runId` 可检查最新一次运行。
+`verify:yahoo-full -- --db` 在临时副本中从脱敏原文重新构建叶子，逐页比对 SQLite 和 stdio MCP 的原文、叶子和覆盖记录，并校验业务字段和任务计数。针对 v5 目录，还会核对独立保存的字段计划，从原文重建序列及回填请求，逐页比对 `get_yahoo_series` 的四种视图。退出码 0 表示通过，1 表示存在阻断项，2 表示仍有明确限制。源库正在变化时会拒绝验收。运行前把 `RUN_ID` 设为目标 run 的 ID，省略 `--runId` 可检查最新一次运行。
 
-`verify:yahoo-matrix` 会访问真实上游。默认比较最近七个完整 UTC 日，也可以使用 `--from YYYY-MM-DD --to YYYY-MM-DD`。空数据或时间戳集合不同都会导致失败。
+`verify:yahoo-matrix` 会访问真实上游。默认比较最近七个完整 UTC 日，也可以使用 `--from YYYY-MM-DD --to YYYY-MM-DD`。空数据、时间戳集合或 OHLCV 不一致、核心字段元数据缺失、已知有值的财报字段丢失都会导致失败。
 
 测试使用独立的 `ZZTEST` 标的，跑完自动清理。`test:db` 进一步由 `scripts/test-db-isolated.ts`
 创建并删除一次性临时库，在其中运行 `scripts/test-db.ts`，因此迁移重放不会改写配置的数据库。
@@ -48,6 +48,7 @@ npm test                # 全部测试组
 | `get_yahoo_coverage` | 按 run/数据集查看任务、捕获、叶子、字节和缺口 |
 | `get_yahoo_history` | 无损 JSON Pointer 叶子游标分页查询 |
 | `get_yahoo_payload` | 分块读取脱敏原文，或读取单个精确 JSON Pointer 值 |
+| `get_yahoo_series` | 按 runId 查询字段、模板、标的可用性和带口径的观测值，支持 offset 分页 |
 | `get_yahoo_catalog` | 内置全量目录和固定覆盖下限 |
 | `search_symbol` | 搜索已入库标的 |
 | `get_quote` | 最新行情 + 关键指标 |
