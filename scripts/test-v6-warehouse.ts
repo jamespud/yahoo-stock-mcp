@@ -37,7 +37,11 @@ function makeCapture(id: string, dataset: string, scopeKey: string, variant: str
   };
 }
 
-test("required_analytics_is_preflighted", async () => {
+test("required_analytics_is_preflighted", async (t) => {
+  if (process.env.REQUIRE_WAREHOUSE_TESTS !== "1" && !(await checkWarehouse())) {
+    t.skip("optional warehouse runtime unavailable");
+    return;
+  }
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-warehouse-"));
   const previousDb = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
   const previousRoot = process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT;
