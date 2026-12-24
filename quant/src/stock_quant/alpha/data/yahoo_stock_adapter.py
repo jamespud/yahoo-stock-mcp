@@ -18,6 +18,21 @@ from .stock_dataset import StockHistoryBatch
 SOURCE_VERSION = "yahoo-local-sqlite-v2-null-volume"
 
 
+def eligible_at(row: dict, as_of_ms: int) -> int | None:
+    """Return the verified availability time, or None when evidence is insufficient."""
+    evidence = row.get("evidence")
+    if evidence in (None, "", "none", "unverified"):
+        return None
+    available = row.get("availableAt", row.get("available_at_ms"))
+    if available is None:
+        return None
+    if row.get("verified") is False:
+        return None
+    if bool(row.get("backfill")) and as_of_ms < int(available):
+        return None
+    return int(available) if int(available) <= int(as_of_ms) else None
+
+
 class YahooStockAdapter:
     def __init__(self, database_path: str | Path, *, calendar_name: str = "XNYS", exchange: str = "XNYS", publication_delay_seconds: int = 300):
         self.database_path = Path(database_path)
