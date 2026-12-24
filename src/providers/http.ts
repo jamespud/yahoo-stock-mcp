@@ -2,7 +2,7 @@ import { config } from "../config.js";
 // Keep fetch and its dispatcher on the same Undici API across Node versions.
 import { fetch, ProxyAgent, type RequestInit, type Response } from "undici";
 
-const dispatcher = config.proxyUrl ? new ProxyAgent(config.proxyUrl) : undefined;
+const dispatcher = config.proxyUrl ? new ProxyAgent({ uri: config.proxyUrl, maxHeaderSize: 64 * 1024 }) : undefined;
 
 const SENSITIVE_QUERY_PARAMS = new Set(["crumb"]);
 

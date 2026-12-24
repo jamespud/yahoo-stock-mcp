@@ -1,0 +1,367 @@
+import {
+  makeTask,
+  type CatalogEntry,
+  type Manifest,
+  type YahooRequestSpec,
+  type YahooTask,
+} from "./yahoo-contracts.js";
+import {
+  YAHOO_ALL_FINANCIAL_KEYS,
+  YAHOO_EXTRA_PROBE_KEYS,
+  YAHOO_SERIES_SPECS,
+  YAHOO_SUMMARY_ALL_MODULES,
+} from "./yahoo-financial-catalog.js";
+
+export const CATALOG_VERSION = "2026-12-24.v3.2";
+
+export const YAHOO_CHART_INTERVALS = [
+  "1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d", "5d", "1wk", "1mo", "3mo",
+] as const;
+
+export const YAHOO_LOOKUP_TYPES = [
+  "equity", "mutualfund", "etf", "index", "currency", "future", "cryptocurrency",
+] as const;
+
+export const YAHOO_PREDEFINED_SCREENS = [
+  "day_gainers", "day_losers", "most_actives", "small_cap_gainers", "aggressive_small_caps",
+  "growth_technology_stocks", "undervalued_growth_stocks", "undervalued_large_caps",
+] as const;
+
+export const YAHOO_SECTORS = [
+  "technology", "financial-services", "healthcare", "consumer-cyclical", "consumer-defensive",
+  "industrials", "basic-materials", "energy", "utilities", "real-estate", "communication-services",
+] as const;
+
+export const YAHOO_DISCOVERY_SEEDS = [
+  "https://finance.yahoo.com/",
+  "https://finance.yahoo.com/markets/",
+  "https://finance.yahoo.com/screener/",
+  "https://finance.yahoo.com/quote/{symbol}/",
+  "https://finance.yahoo.com/quote/{symbol}/financials/",
+  "https://finance.yahoo.com/quote/{symbol}/key-statistics/",
+  "https://finance.yahoo.com/quote/{symbol}/analysis/",
+  "https://finance.yahoo.com/quote/{symbol}/holders/",
+  "https://finance.yahoo.com/quote/{symbol}/options/",
+  "https://finance.yahoo.com/quote/{symbol}/chart/",
+] as const;
+
+export const YAHOO_CATALOG: readonly CatalogEntry[] = [
+  { id: "quote", family: "quote", description: "Batch Yahoo quote endpoint", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbols"], readOnly: true },
+  { id: "summary", family: "summary", description: "quoteSummary full module batches", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "statements", family: "statements", description: "fundamentals-timeseries exhaustive series batches", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "chart", family: "chart", description: "chart OHLCV, adjusted prices, events and sessions", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "options", family: "options", description: "options root and every returned expiration", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "search", family: "search", description: "search quotes, news, lists and navigation", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["q"], readOnly: true },
+  { id: "lookup", family: "lookup", description: "lookup across all seven symbol types", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["query", "type"], readOnly: true },
+  { id: "research", family: "research", description: "related symbols and research insights", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "market", family: "market", description: "market summary, time, trending", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["region"], readOnly: true },
+  { id: "taxonomy", family: "taxonomy", description: "sector and industry tree", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["id"], readOnly: true },
+  { id: "screener", family: "screener", description: "predefined and custom screened universes", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["region"], readOnly: true },
+  { id: "calendar", family: "calendar", description: "visualization earnings calendar", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol|region"], readOnly: true },
+  { id: "extensions", family: "extensions", description: "public extension probes such as download and legacy endpoints", hosts: ["query1.finance.yahoo.com", "finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
+  { id: "discovery", family: "discovery", description: "official pages/scripts plus same-origin read-only response links", hosts: ["finance.yahoo.com", "s.yimg.com", "query1.finance.yahoo.com", "query2.finance.yahoo.com"], requiredVariables: ["manifest"], readOnly: true },
+];
+
+export const CATALOG_FLOOR_COUNTS = {
+  coreFinancialSeries: 994,
+  extraProbeKeys: YAHOO_EXTRA_PROBE_KEYS.length,
+  allFinancialKeys: YAHOO_ALL_FINANCIAL_KEYS.length,
+  summaryModules: YAHOO_SUMMARY_ALL_MODULES.length,
+  chartIntervals: YAHOO_CHART_INTERVALS.length,
+} as const;
+
+
+const INTRADAY_LOOKBACK_DAYS: Record<string, number> = {
+  "1m": 30, "2m": 60, "5m": 60, "15m": 60, "30m": 60, "90m": 60, "60m": 730, "1h": 730,
+};
+
+export function chartWindows(interval: string, nowMs: number): Array<{ start: number; end: number }> {
+  const nowSec = Math.floor(nowMs / 1000);
+  const days = INTRADAY_LOOKBACK_DAYS[interval];
+  if (!days) return [{ start: 0, end: nowSec }];
+  if (interval === "60m" || interval === "1h") return [{ start: nowSec - days * 86400, end: nowSec }];
+  const out: Array<{ start: number; end: number }> = [];
+  let end = nowSec;
+  const floor = nowSec - days * 86400;
+  while (end > floor) {
+    const start = Math.max(floor, end - 7 * 86400);
+    out.push({ start, end });
+    end = start;
+  }
+  return out;
+}
+
+function queryHost(path: string, query: YahooRequestSpec["query"], method: "GET" | "POST" = "GET", body?: unknown): YahooRequestSpec {
+  return { host: "query1.finance.yahoo.com", method, path, query, body };
+}
+
+function encodedLength(path: string, query: Record<string, string | number | boolean | undefined>): number {
+  const u = new URL(`https://query1.finance.yahoo.com${path}`);
+  for (const [k, v] of Object.entries(query)) if (v !== undefined) u.searchParams.set(k, String(v));
+  return Buffer.byteLength(u.toString());
+}
+
+export function batchFinancialKeys(symbol: string, keys: readonly string[] = YAHOO_ALL_FINANCIAL_KEYS, nowMs = Date.now()) {
+  const batches: string[][] = [];
+  const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
+  let current: string[] = [];
+  for (const key of keys) {
+    const candidate = [...current, key];
+    const len = encodedLength(path, { type: candidate.join(","), period1: 0, period2: Math.floor(nowMs / 1000) });
+    if (current.length >= 55 || len > 6000) {
+      if (current.length) batches.push(current);
+      current = [key];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
+function splitByEncodedLength(query: Record<string, string>, path: string, max = 6000): Record<string, string>[] {
+  const out: Record<string, string>[] = [];
+  let current = "";
+  for (const part of query.modules.split(",")) {
+    const next = current ? `${current},${part}` : part;
+    if (encodedLength(path, { ...query, modules: next }) > max && current) {
+      out.push({ ...query, modules: current });
+      current = part;
+    } else current = next;
+  }
+  if (current) out.push({ ...query, modules: current });
+  return out;
+}
+
+function summaryTasks(symbol: string, lang: string, region: string): YahooTask[] {
+  const path = `/v10/finance/quoteSummary/${encodeURIComponent(symbol)}`;
+  const base = { formatted: "false", lang, region };
+  const batches = splitByEncodedLength({ ...base, modules: YAHOO_SUMMARY_ALL_MODULES.join(",") }, path);
+  return batches.map((q, i) => makeTask({
+    dataset: "summary",
+    scopeKey: `symbol:${symbol}`,
+    variant: `modules:${i + 1}`,
+    request: queryHost(path, q),
+  }));
+}
+
+function financialTasks(symbol: string, nowMs: number): YahooTask[] {
+  const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
+  return batchFinancialKeys(symbol, YAHOO_ALL_FINANCIAL_KEYS, nowMs).map((keys, i) => makeTask({
+    dataset: "statements",
+    scopeKey: `symbol:${symbol}`,
+    variant: `series:${i + 1}`,
+    request: queryHost(path, { type: keys.join(","), period1: 0, period2: Math.floor(nowMs / 1000) }),
+  }));
+}
+
+function symbolTasks(symbol: string, manifest: Manifest, nowMs: number): YahooTask[] {
+  const out: YahooTask[] = [];
+  const scope = `symbol:${symbol}`;
+  const lang = manifest.lang ?? "en-US";
+  const region = manifest.regions?.[0]?.toUpperCase() ?? "US";
+  out.push(makeTask({
+    dataset: "quote", scopeKey: scope, variant: "quote",
+    request: queryHost("/v7/finance/quote", { symbols: symbol, formatted: "false", lang, region }),
+  }));
+  out.push(...summaryTasks(symbol, lang, region));
+  out.push(...financialTasks(symbol, nowMs));
+
+  for (const interval of YAHOO_CHART_INTERVALS) {
+    const intraday = interval !== "1d" && interval !== "5d" && interval !== "1wk" && interval !== "1mo" && interval !== "3mo";
+    const sessions = intraday ? [false, true] : [false];
+    for (const prePost of sessions) {
+      const windows = chartWindows(interval, nowMs);
+      for (let i = 0; i < windows.length; i++) {
+        out.push(makeTask({
+          dataset: "chart",
+          scopeKey: scope,
+          variant: `${interval}:${prePost ? "extended" : "regular"}:w${i + 1}`,
+          request: queryHost(`/v8/finance/chart/${encodeURIComponent(symbol)}`, {
+            interval,
+            period1: windows[i].start,
+            period2: windows[i].end,
+            includePrePost: prePost ? "true" : "false",
+            events: "div,splits,capitalGains",
+            includeAdjustedClose: "true",
+          }),
+        }));
+      }
+    }
+  }
+
+  out.push(makeTask({
+    dataset: "options", scopeKey: scope, variant: "root",
+    request: queryHost(`/v7/finance/options/${encodeURIComponent(symbol)}`, { formatted: "false", lang, region }),
+  }));
+  out.push(makeTask({
+    dataset: "search", scopeKey: scope, variant: "start:0",
+    request: queryHost("/v1/finance/search", { q: symbol, quotesCount: 20, newsCount: 50, start: 0, lang, region }),
+  }));
+  for (const type of YAHOO_LOOKUP_TYPES) {
+    out.push(makeTask({
+      dataset: "lookup", scopeKey: scope, variant: `type:${type}`,
+      request: queryHost("/v1/finance/lookup", { query: symbol, type, count: 100, lang, region }),
+    }));
+  }
+  out.push(makeTask({
+    dataset: "peers", scopeKey: scope, variant: "recommended",
+    request: queryHost(`/v6/finance/recommendationsbysymbol/${encodeURIComponent(symbol)}`, { lang, region }),
+  }));
+  out.push(makeTask({
+    dataset: "insights", scopeKey: scope, variant: "company",
+    request: queryHost("/ws/insights/v1/finance/insights", { symbol, lang, region }),
+  }));
+  out.push(makeTask({
+    dataset: "calendar", scopeKey: scope, variant: "earnings:0",
+    request: queryHost("/v1/finance/visualization", { lang, region }, "POST", {
+      size: 50,
+      offset: 0,
+      sortField: "startdatetime",
+      sortType: "DESC",
+      entityIdType: "earnings",
+      includeFields: ["ticker", "companyshortname", "startdatetime", "epsestimate", "epsactual", "epssurprisepct"],
+      query: { operator: "eq", operands: ["ticker", symbol] },
+    }),
+  }));
+  if (manifest.streamSeconds && manifest.streamSeconds > 0) {
+    out.push(makeTask({
+      dataset: "stream",
+      scopeKey: scope,
+      variant: `window:${manifest.streamSeconds}s`,
+      request: {
+        host: "streamer.finance.yahoo.com",
+        method: "GET",
+        path: "/",
+        query: { version: "2" },
+        purpose: "stream",
+      },
+    }));
+  }
+  out.push(makeTask({
+    dataset: "extensions", scopeKey: scope, variant: "download",
+    request: queryHost(`/v7/finance/download/${encodeURIComponent(symbol)}`, {
+      period1: 0, period2: Math.floor(nowMs / 1000), interval: "1d", events: "history", includeAdjustedClose: "true",
+    }),
+  }));
+  return out;
+}
+
+function regionTasks(regionRaw: string, manifest: Manifest, nowMs: number, scopeOverride?: string): YahooTask[] {
+  const region = regionRaw.toUpperCase();
+  const lang = manifest.lang ?? "en-US";
+  const scope = scopeOverride ?? `market:${region}:${lang}`;
+  const out: YahooTask[] = [];
+  out.push(makeTask({ dataset: "market", scopeKey: scope, variant: "summary", request: queryHost("/v6/finance/quote/marketSummary", { lang, region }) }));
+  out.push(makeTask({ dataset: "market", scopeKey: scope, variant: "time", request: queryHost("/v6/finance/markettime", { market: region, lang, region }) }));
+  out.push(makeTask({ dataset: "market", scopeKey: scope, variant: "trending", request: queryHost(`/v1/finance/trending/${encodeURIComponent(region)}`, { count: 50, lang, region }) }));
+  for (const scrId of YAHOO_PREDEFINED_SCREENS) {
+    out.push(makeTask({
+      dataset: "screener", scopeKey: scope, variant: `predefined:${scrId}:0`,
+      request: queryHost("/v1/finance/screener/predefined/saved", { scrIds: scrId, count: 250, start: 0, lang, region }),
+    }));
+  }
+  out.push(makeTask({
+    dataset: "screener", scopeKey: scope, variant: "custom:region:0",
+    request: queryHost("/v1/finance/screener", { lang, region, formatted: "false" }, "POST", {
+      size: 250,
+      offset: 0,
+      sortField: "ticker",
+      sortType: "DESC",
+      quoteType: "EQUITY",
+      query: { operator: "and", operands: [{ operator: "eq", operands: ["region", region.toLowerCase()] }] },
+      userId: "",
+      userIdType: "guid",
+    }),
+  }));
+  return out;
+}
+
+function taxonomyTasks(sectors: readonly string[], manifest: Manifest): YahooTask[] {
+  const lang = manifest.lang ?? "en-US";
+  const region = manifest.regions?.[0]?.toUpperCase() ?? "US";
+  const scope = `market:${region}:${lang}`;
+  return sectors.map((sector) => makeTask({
+    dataset: "taxonomy",
+    scopeKey: scope,
+    variant: `sector:${sector}`,
+    request: queryHost(`/v1/finance/sectors/${encodeURIComponent(sector)}`, { formatted: "false", lang, region }),
+  }));
+}
+
+function discoveryTasks(symbol: string): YahooTask[] {
+  const scope = `symbol:${symbol}`;
+  const seeds = YAHOO_DISCOVERY_SEEDS.map((tpl) => tpl.replaceAll("{symbol}", encodeURIComponent(symbol)));
+  return seeds.map((url, i) => {
+    const u = new URL(url);
+    return makeTask({
+      dataset: "discovery-page",
+      scopeKey: scope,
+      variant: `seed:${i + 1}`,
+      dynamic: false,
+      request: {
+        host: u.hostname,
+        method: "GET",
+        path: u.pathname,
+        query: Object.fromEntries(u.searchParams.entries()),
+        purpose: "discovery-page",
+        persistBody: false,
+      },
+    });
+  });
+}
+
+export function buildCatalogTasks(input: Manifest, nowMs = Date.now()): YahooTask[] {
+  const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
+  const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
+  const tasks: YahooTask[] = [];
+  for (const symbol of symbols) tasks.push(...symbolTasks(symbol, input, nowMs));
+  for (const region of regions) tasks.push(...regionTasks(region, input, nowMs));
+  const universe = [...new Set((input.universe ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
+  for (const region of universe) tasks.push(...regionTasks(region, input, nowMs, `universe:${region}`));
+  const sectors = input.sectors?.length ? input.sectors : regions.length ? [...YAHOO_SECTORS] : [];
+  const lang = input.lang ?? "en-US";
+  for (const region of regions.length ? regions : ["US"]) {
+    tasks.push(...taxonomyTasks(sectors, { ...input, regions: [region] }));
+    const scopeKey = `market:${region}:${lang}`;
+    for (const key of input.industries ?? []) {
+      tasks.push(makeTask({
+        dataset: "taxonomy", scopeKey, variant: `industry:${key}`,
+        request: queryHost(`/v1/finance/industries/${encodeURIComponent(key)}`, { formatted: "false", lang, region }),
+      }));
+    }
+    for (const scrId of input.screens ?? []) {
+      tasks.push(makeTask({
+        dataset: "screener", scopeKey, variant: `predefined:${scrId}:0`,
+        request: queryHost("/v1/finance/screener/predefined/saved", { scrIds: scrId, count: 250, start: 0, lang, region }),
+      }));
+    }
+    for (const q of input.queries ?? []) {
+      tasks.push(makeTask({
+        dataset: "search", scopeKey: `query:${region}:${lang}:${q}`, variant: "start:0",
+        request: queryHost("/v1/finance/search", { q, quotesCount: 20, newsCount: 50, start: 0, lang, region }),
+      }));
+    }
+  }
+  if (input.includeDiscovery !== false) for (const symbol of symbols) tasks.push(...discoveryTasks(symbol));
+  const seen = new Set<string>();
+  return tasks.filter((task) => {
+    if (seen.has(task.taskKey)) return false;
+    seen.add(task.taskKey);
+    return true;
+  });
+}
+
+export function describeCatalog(includeSeries = true) {
+  return {
+    version: CATALOG_VERSION,
+    floor: CATALOG_FLOOR_COUNTS,
+    ...(includeSeries ? { series: YAHOO_SERIES_SPECS } : { seriesCount: YAHOO_SERIES_SPECS.length }),
+    summaryModules: YAHOO_SUMMARY_ALL_MODULES,
+    chartIntervals: YAHOO_CHART_INTERVALS,
+    lookupTypes: YAHOO_LOOKUP_TYPES,
+    predefinedScreens: YAHOO_PREDEFINED_SCREENS,
+    sectors: YAHOO_SECTORS,
+    entries: YAHOO_CATALOG,
+  };
+}

@@ -51,6 +51,13 @@ const EXPECTED_TABLES = [
   "sectors",
   "short_interest",
   "sync_state",
+  "yahoo_captures",
+  "yahoo_compat_sync",
+  "yahoo_coverage",
+  "yahoo_leaves",
+  "yahoo_runs",
+  "yahoo_sync_modes",
+  "yahoo_tasks",
 ];
 
 const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-stock-mcp-sqlite-"));
@@ -100,13 +107,13 @@ try {
   const applied = applySqliteMigrations(conn);
 
   await check("baseline applies all migrations", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis"]);
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode"]);
   });
 
-  await check("terminal schema exposes 31 canonical market and Alpha tables", () => {
+  await check("terminal schema exposes 38 canonical market, Yahoo and Alpha tables", () => {
     const names = tableNames(conn).filter((n) => n !== "schema_migrations");
     assert.deepEqual(names, EXPECTED_TABLES, `table set mismatch: ${names.join(",")}`);
-    assert.equal(names.length, 31);
+    assert.equal(names.length, 38);
   });
 
   await check("schema_migrations records version, name, checksum", () => {
@@ -122,7 +129,7 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 3);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 5);
   });
 
   await check("financial basis survives upgrade from the two released migrations", () => {
@@ -139,7 +146,7 @@ try {
         "(instrument_id, statement_type, period_type, period_end, field_name, value, currency, source) " +
         "VALUES (1, 'INCOME', 'ANNUAL', '2025-12-31', 'Total Revenue', 123.4500, 'USD', 'yahoo')"
       ).run();
-      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis"]);
+      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode"]);
       assert.deepEqual(applySqliteMigrations(legacy), []);
       const legacyRow: any = legacy.db.prepare(
         "SELECT value, currency, value_basis FROM financial_statements WHERE field_name = 'Total Revenue'"
@@ -299,6 +306,42 @@ try {
   });
 
   conn.close();
+
+  await check("0005 upgrades an existing Yahoo archive without changing registered symbols or runs", () => {
+    const old = openDatabase(resolve(tmp, "upgrade.db"));
+    try {
+      assert.equal(loadSqliteMigrations()[3].checksum, "42cd6370c13e06baf783b042128228051da6a4b4621f6b3df5550aa177dcba23");
+      applySqliteMigrations(old, loadSqliteMigrations().slice(0, 4));
+      old.db.exec(`
+        INSERT INTO instruments(symbol, name) VALUES ('OLD', 'Old Corp');
+        INSERT INTO yahoo_runs(id, manifest_json, catalog_version, status, started_at, updated_at)
+          VALUES ('old', '{}', 'test', 'paused', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+      `);
+      const backup = resolve(tmp, "before-0005.db");
+      old.db.prepare("VACUUM INTO ?").run(backup);
+      const migration = loadSqliteMigrations()[4];
+      const invalid = { ...migration, sql: migration.sql + "\nSELECT * FROM nonexistent_table;" };
+      assert.throws(() => applySqliteMigrations(old, [invalid]), /0005_yahoo_mode failed/);
+      assert.equal(tableNames(old).includes("yahoo_sync_modes"), false);
+      assert.throws(() => old.db.prepare("SELECT retry_at_ms FROM yahoo_runs"), /no such column/);
+      assert.deepEqual(applySqliteMigrations(old), ["0005_yahoo_mode"]);
+      const restored = openDatabase(backup);
+      try {
+        assert.deepEqual(applySqliteMigrations(restored, loadSqliteMigrations().slice(0, 4)), []);
+        assert.equal(restored.db.prepare("SELECT symbol FROM instruments").get()?.symbol, "OLD");
+        assert.equal(restored.db.prepare("SELECT status FROM yahoo_runs").get()?.status, "paused");
+        assert.equal(tableNames(restored).includes("yahoo_sync_modes"), false);
+        assert.equal(restored.db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+      } finally {
+        restored.close();
+      }
+      assert.equal(old.db.prepare("SELECT symbol FROM instruments").get()?.symbol, "OLD");
+      assert.equal(old.db.prepare("SELECT status FROM yahoo_runs").get()?.status, "paused");
+      assert.equal(old.db.prepare("SELECT retry_at_ms FROM yahoo_runs").get()?.retry_at_ms, 0);
+    } finally {
+      old.close();
+    }
+  });
 
   // ---------------------------------------------------------------- CLI integration
   const cliDb = resolve(tmp, "cli.db");
