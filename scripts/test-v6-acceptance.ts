@@ -79,3 +79,37 @@ test("no_false_green", async () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("verify_v6_imports_v5_source_before_archive_checks", async () => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-acceptance-import-"));
+  try {
+    const source = resolve(tmp, "v5.db");
+    const target = resolve(tmp, "v6");
+    const legacy = openDatabase(source);
+    applySqliteMigrations(legacy, loadSqliteMigrations().slice(0, 7));
+    legacy.db.prepare(
+      `INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+       VALUES ('run','{}','test','success','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`
+    ).run();
+    const body = '{"quoteResponse":{"result":[{"symbol":"AAPL"}]}}';
+    legacy.db.prepare(
+      `INSERT INTO yahoo_captures
+       (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,request_body,
+        fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run("run", "c1", "task", "quote", "symbol:AAPL", "quote", "GET",
+      "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null, "2026-01-01T00:00:00Z",
+      200, "application/json", Buffer.byteLength(body), "d1", body, "[]", 0, null);
+    legacy.db.prepare(
+      `INSERT INTO yahoo_leaves(run_id,capture_id,task_key,dataset,scope_key,variant,pointer,value_type,value_text)
+       VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','"AAPL"')`
+    ).run();
+    legacy.close();
+    const result = await verifyV6(["--source", source, "--target", target]);
+    assert.equal(result.exitCode, 0);
+    assert.equal((result.results.imported as any).sealed, true);
+    assert.equal(result.results.archive, "complete");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
