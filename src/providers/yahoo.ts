@@ -774,7 +774,8 @@ export async function fetchYahooIntradayBars(
       const ts = timestamps[i];
       if (!Number.isSafeInteger(ts) || ts < lo || ts >= hi) continue;
       const close = q.close[i];
-      if (typeof close !== "number" || !Number.isFinite(close)) continue;
+      if (close === null) continue;
+      if (!Number.isFinite(close)) throw new Error("yahoo chart: invalid close value");
       const key = new Date(ts * 1000).toISOString().slice(0, 19) + "Z";
       out.set(key, {
         ts: key,

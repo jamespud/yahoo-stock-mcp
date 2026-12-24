@@ -170,14 +170,14 @@ if (process.argv.includes("--intraday-failure-child")) {
   const p2 = childAgent.get("https://query2.finance.yahoo.com");
   p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
   const p1 = childAgent.get("https://query1.finance.yahoo.com");
-  let malformed = false;
+  let malformed: unknown[] | null = null;
   p1.intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/") })
     .reply(({ path }) => {
       const url = new URL(path, "https://query1.finance.yahoo.com");
       if (url.searchParams.get("interval") !== "1m") return httpJsonReply(FIXTURE.chart);
       const lo = Number(url.searchParams.get("period1"));
       if (malformed) return httpJsonReply({ chart: { result: [{
-        timestamp: [lo, lo + 60], indicators: { quote: [{ close: [1] }] },
+        timestamp: [lo, lo + 60], indicators: { quote: [{ close: malformed }] },
       }] } });
       return httpJsonReply({ chart: { result: null, error: { description: "intraday upstream failure" } } });
     }).persist();
@@ -188,13 +188,13 @@ if (process.argv.includes("--intraday-failure-child")) {
   const svc = await import("../src/services/sync.service.js");
   const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
   const db = await sqliteDatabase();
-  for (const expected of [/intraday upstream failure/, /close/]) {
+  for (malformed of [null, [1], [1, "2"]]) {
+    const expected = malformed ? /close/ : /intraday upstream failure/;
     const result = await runWithInvestingRequestHandler(investingHandler, () =>
       svc.syncOne("FIX", { full: true, intraday: "1m" }));
     assert.equal(result.components.intraday.status, "failed");
     assert.match(result.components.intraday.error ?? "", expected);
     assert.equal(count(db, "intraday_bars"), 0);
-    malformed = true;
   }
   closeStorageBackend();
   await childAgent.close();

@@ -83,7 +83,8 @@ async function checkSessionVolume() {
 
 async function checkMalformedPage() {
   const ts = Date.UTC(2026, 11, 1) / 1000;
-  for (const invalid of [chart([ts], {}), chart([ts], { close: "1" }), chart([ts, ts + 60], { close: [10] }),
+  for (const invalid of [chart([ts], {}), chart([ts], { close: "1" }),
+    chart([ts + 8 * DAY, ts + 8 * DAY + 60], { close: [10, "11"] }), chart([ts, ts + 60], { close: [10] }),
     { chart: { result: [true] } }, { chart: { result: null } }]) {
     await withYahooMock(async (agent) => {
       const pool = agent.get("https://query1.finance.yahoo.com");
