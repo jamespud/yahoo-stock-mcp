@@ -1,0 +1,286 @@
+{
+  "dateUtc": "2026-12-24",
+  "node": "22.22.0",
+  "catalog": "2026-12-24.v5",
+  "scope": "Local checks with isolated SQLite databases. The live resume test uses a targeted series queue, not an eight-symbol full archive. No production writes, GitHub Actions rerun or separate Quant suite.",
+  "localChecks": {
+    "passed": [
+      "typecheck",
+      "build",
+      "verify:pack",
+      "strict Yahoo script typecheck",
+      "npm test",
+      "SQLite and stdio MCP archive replay with negative fixtures"
+    ],
+    "yahooNodeTestPassed": 149
+  },
+  "liveProviderCanary": "PASS",
+  "liveTemplateCanary": {
+    "daily": {
+      "layouts": 13,
+      "keys": 3559,
+      "added": [],
+      "missing": 0,
+      "missingMappings": 0,
+      "changed": [],
+      "symbols": {
+        "AAPL": {
+          "valued": 6,
+          "observations": 504,
+          "backfill": 0
+        }
+      },
+      "errors": []
+    },
+    "manualMonthlyPlan": {
+      "fullCatalogSymbol": "MSFT",
+      "otherSymbols": "Control fields only",
+      "result": {
+        "layouts": 13,
+        "keys": 3559,
+        "added": [],
+        "missing": 0,
+        "missingMappings": 0,
+        "changed": [],
+        "symbols": {
+          "AAPL": {
+            "valued": 6,
+            "observations": 504,
+            "backfill": 0
+          },
+          "JPM": {
+            "valued": 5,
+            "observations": 766,
+            "backfill": 0
+          },
+          "BRK-B": {
+            "valued": 6,
+            "observations": 1887,
+            "backfill": 0
+          },
+          "MSFT": {
+            "valued": 671,
+            "observations": 4020,
+            "backfill": 702
+          },
+          "PLD": {
+            "valued": 6,
+            "observations": 517,
+            "backfill": 0
+          },
+          "0700.HK": {
+            "valued": 6,
+            "observations": 994,
+            "backfill": 0
+          },
+          "7203.T": {
+            "valued": 6,
+            "observations": 566,
+            "backfill": 0
+          },
+          "BABA": {
+            "valued": 6,
+            "observations": 1542,
+            "backfill": 0
+          }
+        },
+        "errors": []
+      }
+    }
+  },
+  "liveMatrix": {
+    "date": "2026-12-24T02:58:03.866Z",
+    "blockers": [],
+    "exitCode": 0,
+    "financialMatrix": {
+      "coreKeys": 997,
+      "batches": 19,
+      "symbols": {
+        "AAPL": {
+          "revenue": [
+            "12M",
+            "3M",
+            "TTM"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 997,
+          "returnedMetaKeys": 997,
+          "withFiniteValues": 388,
+          "missingValues": [],
+          "missingReturnedMeta": 0
+        },
+        "MSFT": {
+          "revenue": [
+            "12M",
+            "3M",
+            "TTM"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 997,
+          "returnedMetaKeys": 997,
+          "withFiniteValues": 477,
+          "missingValues": [],
+          "missingReturnedMeta": 0
+        },
+        "JPM": {
+          "revenue": [
+            "12M",
+            "3M",
+            "TTM"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 997,
+          "returnedMetaKeys": 997,
+          "withFiniteValues": 369,
+          "missingValues": [],
+          "missingReturnedMeta": 0
+        },
+        "BRK-B": {
+          "revenue": [
+            "12M",
+            "3M",
+            "TTM"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 997,
+          "returnedMetaKeys": 997,
+          "withFiniteValues": 357,
+          "missingValues": [],
+          "missingReturnedMeta": 0
+        },
+        "0700.HK": {
+          "revenue": [
+            "12M",
+            "3M",
+            "TTM"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 997,
+          "returnedMetaKeys": 997,
+          "withFiniteValues": 409,
+          "missingValues": [],
+          "missingReturnedMeta": 0
+        }
+      },
+      "allSymbolsReturnedAllCore": true
+    },
+    "intradayPagination": {
+      "1m": {
+        "from": "2026-12-17",
+        "to": "2026-12-23",
+        "app": 1951,
+        "directFiltered": 1951,
+        "missing": 0,
+        "extra": 0,
+        "sameTimestampSet": true
+      },
+      "5m": {
+        "from": "2026-12-17",
+        "to": "2026-12-23",
+        "app": 391,
+        "directFiltered": 391,
+        "missing": 0,
+        "extra": 0,
+        "sameTimestampSet": true
+      }
+    }
+  },
+  "liveSeriesResume": {
+    "initialMaxRequests": 8,
+    "pausedAtRequests": 8,
+    "resumedMaxRequests": 150,
+    "status": "success",
+    "requests_used": 55,
+    "keys": [
+      "EQ2CG_12M",
+      "EQHEI_12M",
+      "EQIBT_1M",
+      "EQT07_12M",
+      "EQT07_3M",
+      "shares_out"
+    ],
+    "capabilities": {
+      "metadata_only": 1,
+      "verified": 47
+    },
+    "unverified": [
+      {
+        "symbol": "JPM",
+        "series_key": "EQHEI_12M",
+        "status": "metadata_only"
+      }
+    ],
+    "observations": 7613,
+    "backfilled": 37,
+    "annualRevenue": [
+      {
+        "symbol": "0700.HK",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2021-12-31",
+        "newest": "2025-12-31"
+      },
+      {
+        "symbol": "7203.T",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2022-03-31",
+        "newest": "2026-03-31"
+      },
+      {
+        "symbol": "AAPL",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2022-09-30",
+        "newest": "2026-09-30"
+      },
+      {
+        "symbol": "BABA",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2022-03-31",
+        "newest": "2026-03-31"
+      },
+      {
+        "symbol": "BRK-B",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2021-12-31",
+        "newest": "2025-12-31"
+      },
+      {
+        "symbol": "JPM",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2021-12-31",
+        "newest": "2025-12-31"
+      },
+      {
+        "symbol": "MSFT",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2022-06-30",
+        "newest": "2026-06-30"
+      },
+      {
+        "symbol": "PLD",
+        "observations": 5,
+        "backfilled": 1,
+        "oldest": "2021-12-31",
+        "newest": "2025-12-31"
+      }
+    ],
+    "stdioMcp": {
+      "tool": "get_yahoo_series",
+      "view": "observations",
+      "pages": 16,
+      "rowsComparedToSQLite": 7613,
+      "mismatches": 0
+    }
+  }
+}

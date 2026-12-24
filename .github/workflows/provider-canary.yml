@@ -32,3 +32,16 @@ jobs:
       # because hosted-runner egress may be blocked; once Investing returns a snapshot, its
       # schema/unit contract assertions hard-fail on regression.
       - run: npm run canary:providers
+
+  yahoo-templates:
+    name: Yahoo template coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run canary:yahoo-templates

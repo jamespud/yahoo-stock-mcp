@@ -4,6 +4,7 @@ export type HttpMethod = "GET" | "POST";
 export type TaskStatus = "pending" | "running" | "complete" | "restricted" | "limited" | "failed" | "paused" | "unprobed";
 
 export interface Manifest {
+  strategy?: "incremental" | "full" | "exhaustive";
   symbols?: string[];
   regions?: string[];
   universe?: string[];
@@ -113,6 +114,10 @@ export interface RunReport {
   issues: string[];
   resumeId: string;
   retryAt?: string;
+  series?: {
+    fields:number; ambiguous:number; observations:number; backfilled:number; valuedKeys:number; conflicts:number;
+    templates:Record<string,number>; capabilities:Record<string,number>;
+  };
 }
 
 export const YAHOO_DATA_HOSTS = [

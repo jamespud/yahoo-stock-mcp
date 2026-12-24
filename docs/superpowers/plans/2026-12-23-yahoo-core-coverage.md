@@ -95,7 +95,7 @@
 
 **Interfaces:** `fetchYahooNews`、`fetchYahooIntradayBars`、`fetchYahooFundamentals`、`parseYahooFundamentalsResponse`；`requireRevenue`。
 
-- [x] 写失败测试：newsCount=0/1/3/20；相邻分钟窗口无附送尾点跳跃；原报营收优先及 EQ2CG_12M/3M 重述值回退；AAPL 缺年/季营收失败；ETF 不误判公司。
+- [x] 写失败测试：newsCount=0/1/3/20；相邻分钟窗口无附送尾点跳跃；原报营收优先及 EQT07_12M/3M 重述值回退；AAPL 缺年/季营收失败；ETF 不误判公司。
 - [x] 跑红：`npm run test:providers && npm run test:sync-writes`。
 - [x] 改用 `newsCount`；分钟按请求右端推进并过滤越界；财报解析新键和 `restatedValue.raw`，映射 Total Revenue/净利润等核心行；canary 逐项断言 AAPL 年收、季收、总资产、经营现金流。
 - [x] 跑绿：provider/sync 测试通过；`node --import tsx scripts/provider-canary.ts` 用配置出口实测并保存输出摘要。

@@ -523,20 +523,25 @@ const revenueUrl = new URL(
 assert.equal(revenueUrl.searchParams.get("period1"), "0");
 assert.equal(
   revenueUrl.searchParams.get("type"),
-  "annualTotalRevenue,quarterlyTotalRevenue,EQ2CG_12M,EQ2CG_3M",
+  "annualTotalRevenue,quarterlyTotalRevenue,EQT07_12M,EQT07_3M",
   "revenue requests should deduplicate old keys and append only the matching modern period keys"
 );
 const alreadyExpandedRevenueUrl = new URL(
   buildYahooFundamentalsUrl(
     "AAPL",
-    ["EQ2CG_12M", "annualTotalRevenue", "EQ2CG_12M"],
+    ["EQT07_12M", "annualTotalRevenue", "EQT07_12M"],
     Date.UTC(2026, 8, 21, 12, 0, 0)
   )
 );
 assert.equal(
   alreadyExpandedRevenueUrl.searchParams.get("type"),
-  "EQ2CG_12M,annualTotalRevenue",
+  "EQT07_12M,annualTotalRevenue",
   "existing modern keys should keep their order and only matches for requested periods should be appended"
+);
+assert.equal(
+  new URL(buildYahooFundamentalsUrl("JPM", ["EQ2CG_TTM", "trailingTotalRevenue"])).searchParams.get("type"),
+  "EQ2CG_TTM,trailingTotalRevenue,EQT07_TTM",
+  "an explicit supplemental series cannot replace trailing total revenue"
 );
 
 const currentOperatingCashFlow = extractRatiosFromSummary(
@@ -726,14 +731,14 @@ assert.deepEqual(
       timeseries: {
         result: [
           {
-            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue"] },
+            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue", "EQT07_12M", "EQT07_3M"] },
             annualTotalRevenue: [
               { asOfDate: "2026-09-30", reportedValue: { raw: 478834000000 }, currencyCode: "USD" },
             ],
-            EQ2CG_12M: [
+            EQT07_12M: [
               { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 478834000000 }, currencyCode: "USD" },
             ],
-            EQ2CG_3M: [
+            EQT07_3M: [
               { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 114477000000 }, currencyCode: "USD" },
             ],
           },
@@ -773,11 +778,11 @@ assert.deepEqual(
       timeseries: {
         result: [
           {
-            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue"] },
-            EQ2CG_12M: [
+            meta: { symbol: ["AAPL"], type: ["annualTotalRevenue", "quarterlyTotalRevenue", "EQT07_12M", "EQT07_3M"] },
+            EQT07_12M: [
               { asOfDate: "2026-09-30", periodType: "12M", restatedValue: { raw: 478834000000 }, currencyCode: "USD" },
             ],
-            EQ2CG_3M: [
+            EQT07_3M: [
               { asOfDate: "2026-09-30", periodType: "3M", restatedValue: { raw: 114477000000 }, currencyCode: "USD" },
             ],
           },

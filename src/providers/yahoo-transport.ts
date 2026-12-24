@@ -1,8 +1,10 @@
 import type { RequestInit, Response } from "undici";
 import { createHash } from "node:crypto";
+import { unescape as decodeQueryComponent } from "node:querystring";
 import { setTimeout as delay } from "node:timers/promises";
 import { config } from "../config.js";
 import { httpFetch } from "./http.js";
+import { YAHOO_DISCOVERY_SEEDS } from "./yahoo-catalog.js";
 import {
   canonicalQuery,
   isAllowedYahooHost,
@@ -38,6 +40,23 @@ export function hasSensitiveText(value: string): boolean {
 
 function safeText(value: string): string {
   return hasSensitiveText(value) ? REDACTED : value;
+}
+
+// Reserve real sibling names first so generated names never overwrite a field,
+// even when an upstream object already uses the redaction marker.
+function keySanitizer(keys: string[]) {
+  const reserved = new Set(keys);
+  let index = 0;
+  return (key: string) => {
+    const decoded = key.includes("%") ? decodeQueryComponent(key) : "";
+    const hideKey = hasSensitiveText(key) || (decoded && hasSensitiveText(decoded));
+    if (!hideKey) {
+      return { key, sensitive: SENSITIVE_KEY_RE.test(key) || SENSITIVE_KEY_RE.test(decoded) };
+    }
+    let replacement: string;
+    do { replacement = `${REDACTED}#${++index}`; } while (reserved.has(replacement));
+    return { key: replacement, sensitive: true };
+  };
 }
 
 const READ_ONLY_POST_PATHS = new Set(["/v1/finance/screener", "/v1/finance/visualization"]);
@@ -172,11 +191,13 @@ export function serializeJsonExact(node: JsonNode): string {
 
 export function redactJsonNode(node: JsonNode, pointer = "", paths: string[] = []): JsonNode {
   if (node.kind === "object") {
+    const sanitizeKey = keySanitizer(node.entries.map(entry => entry.key));
     return {
       kind: "object",
-      entries: node.entries.map(({ key, value }) => {
+      entries: node.entries.map(({ key: original, value }) => {
+        const { key, sensitive } = sanitizeKey(original);
         const next = `${pointer}/${jsonPointerEscape(key)}`;
-        if (SENSITIVE_KEY_RE.test(key)) {
+        if (sensitive) {
           paths.push(next);
           return { key, value: { kind: "string", value: REDACTED } };
         }
@@ -265,9 +286,12 @@ export function flattenResponseText(text: string, contentType: string): Flattene
 }
 
 export function sanitizeYahooQuery(query: YahooRequestSpec["query"]): Record<string, string> {
-  return Object.fromEntries(Object.entries(canonicalQuery(query)).map(([key, value]) => [
-    key, SENSITIVE_KEY_RE.test(key) ? REDACTED : safeText(value),
-  ]));
+  const params = canonicalQuery(query);
+  const sanitizeKey = keySanitizer(Object.keys(params));
+  return Object.fromEntries(Object.entries(params).map(([original, value]) => {
+    const { key, sensitive } = sanitizeKey(original);
+    return [key, sensitive ? REDACTED : safeText(value)];
+  }));
 }
 
 export function sanitizeYahooBody(body: unknown): string | null {
@@ -308,7 +332,33 @@ export function isReadableAsset(pathname: string): boolean {
   } catch { return false; }
 }
 
-function validateTarget(spec: YahooRequestSpec, url: URL, redirect = false): void {
+const SYMBOL_PATHS = new Map([
+  ["chart", "/v8/finance/chart/"],
+  ["options", "/v7/finance/options/"],
+  ["summary", "/v10/finance/quoteSummary/"],
+  ["extensions", "/v7/finance/download/"],
+  ["peers", "/v6/finance/recommendationsbysymbol/"],
+  ["statements", "/ws/fundamentals-timeseries/v1/finance/timeseries/"],
+  ["series", "/ws/fundamentals-timeseries/v1/finance/timeseries/"],
+]);
+
+// A ticker can itself be a blocked word. Only trust its exact position in
+// a catalog request. Discovered URLs and redirects get no such exemption.
+function isCatalogSymbolPath(task: YahooTask): boolean {
+  const symbol = /^symbol:([A-Za-z0-9][A-Za-z0-9._=-]*)$/.exec(task.scopeKey)?.[1];
+  if (!symbol) return false;
+  const { host, path, purpose } = task.request;
+  if (purpose === "discovery-page" && task.dataset === "discovery-page") {
+    return YAHOO_DISCOVERY_SEEDS.some(seed => seed.replace("{symbol}", symbol) === `https://${host}${path}`);
+  }
+  const prefix = SYMBOL_PATHS.get(task.dataset);
+  return host === "query1.finance.yahoo.com" && (!purpose || purpose === "business") &&
+    prefix !== undefined && path === prefix + encodeURIComponent(symbol);
+}
+
+function validateTarget(task: YahooTask, url: URL, source: "catalog" | "dynamic" | "redirect"): void {
+  const spec = task.request;
+  const redirect = source === "redirect";
   const page = spec.purpose === "discovery-page";
   const asset = spec.purpose === "discovery-asset";
   if (!isAllowedYahooHost(spec.host, page || asset) || url.origin !== "https://" + spec.host ||
@@ -332,7 +382,8 @@ function validateTarget(spec: YahooRequestSpec, url: URL, redirect = false): voi
   const allowed = page ? path === "/research-hub/screener/" || /^\/(?:$|(?:quote|markets|screener)(?:\/|$))/.test(path)
     : asset ? isReadableAsset(url.pathname)
     : /^\/(?:v\d+\/finance|ws|xhr)\//.test(path);
-  if (!allowed || /%2f/i.test(url.pathname) || BLOCKED_ROUTE.test(path) || /[%\\?#\x00-\x1f]|\/{2}/.test(path)) {
+  const blocked = BLOCKED_ROUTE.test(path) && (source !== "catalog" || !isCatalogSymbolPath(task));
+  if (!allowed || /%2f/i.test(url.pathname) || blocked || /[%\\?#\x00-\x1f]|\/{2}/.test(path)) {
     throw new Error(redirect ? "disallowed redirect path" : "GET path is not allowlisted as read-only");
   }
 }
@@ -437,20 +488,33 @@ export class YahooCaptureTransport {
     }
   }
 
+  private async authRequest(stage: "cookie" | "crumb", url: string, init: RequestInit) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await this.rawFetch(url, init);
+        if (response.status < 500) return { response, text: await this.readText(response) };
+        void response.body?.cancel().catch(() => {});
+        if (attempt >= this.maxRetries) throw new Error(`yahoo ${stage} HTTP ${response.status}`);
+      } catch (error) {
+        if (!(error instanceof NetworkFailure) || attempt >= this.maxRetries) throw error;
+      }
+      await this.backoff(250 * (attempt + 1));
+    }
+  }
+
   private async refreshAnonymousSession(): Promise<void> {
-    const cookieRes = await this.rawFetch("https://fc.yahoo.com/", {
+    const { response: cookieRes } = await this.authRequest("cookie", "https://fc.yahoo.com/", {
       method: "GET",
       headers: { "user-agent": config.userAgent, accept: "text/plain,*/*" },
     });
-    await this.readText(cookieRes);
-    if ((cookieRes.status >= 300 && cookieRes.status < 400) || cookieRes.status >= 500) throw new Error(`yahoo cookie HTTP ${cookieRes.status}`);
+    if (cookieRes.status >= 300 && cookieRes.status < 400) throw new Error(`yahoo cookie HTTP ${cookieRes.status}`);
     const cookie = cookieRes.headers.getSetCookie().map((v) => v.split(";")[0]).join("; ");
     if (!cookie) throw new Error("yahoo: no cookie from fc.yahoo.com");
-    const crumbRes = await this.rawFetch("https://query2.finance.yahoo.com/v1/test/getcrumb", {
+    const { response: crumbRes, text } = await this.authRequest("crumb", "https://query2.finance.yahoo.com/v1/test/getcrumb", {
       method: "GET",
       headers: { "user-agent": config.userAgent, cookie },
     });
-    const crumb = (await this.readText(crumbRes)).trim();
+    const crumb = text.trim();
     if (!crumbRes.ok || !crumb) throw new Error(`yahoo: crumb HTTP ${crumbRes.status}`);
     this.cookie = cookie;
     this.crumb = crumb;
@@ -469,7 +533,7 @@ export class YahooCaptureTransport {
     }
     const initial = new URL(buildUrl(spec));
     if (initial.pathname !== spec.path) throw new Error("invalid Yahoo request path");
-    validateTarget(spec, initial);
+    validateTarget(task, initial, wiring.dynamic || task.dynamic ? "dynamic" : "catalog");
     const wantsCrumb = requiresCrumb(spec.host, spec.path);
     let refreshedAfter401 = false;
     let lastError: Error | null = null;
@@ -495,7 +559,7 @@ export class YahooCaptureTransport {
           if (!location || !URL.canParse(location, currentUrl)) throw new Error("invalid redirect location");
           if (redirects >= 4) throw new Error("too many redirects");
           const next = new URL(location, currentUrl);
-          validateTarget(spec, next, true);
+          validateTarget(task, next, "redirect");
           currentUrl = next.toString();
         }
         if (response.status === 401 && wantsCrumb && !refreshedAfter401) {

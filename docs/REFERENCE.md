@@ -24,9 +24,9 @@ npm run verify:yahoo-matrix -- --output matrix.json
 npm test                # every group
 ```
 
-`verify:yahoo-full -- --db` uses a private copy to rebuild leaves from redacted bodies and compare the SQLite archive with paginated stdio MCP payloads, leaves and coverage. It also checks business fields and task counts. Exit codes are 0 for complete, 1 for blocked and 2 for limited. Verification rejects a changing source. Set `RUN_ID` to the target run or omit `--runId` for the latest run.
+`verify:yahoo-full -- --db` uses a private copy to rebuild leaves from redacted bodies and compare the SQLite archive with paginated stdio MCP payloads, leaves and coverage. For catalog v5 it checks the saved field plan, rebuilds series and history requests from captures, and compares all four `get_yahoo_series` views. It also checks business fields and task counts. Exit codes are 0 for complete, 1 for blocked and 2 for limited. Verification rejects a changing source. Set `RUN_ID` to the target run or omit `--runId` for the latest run.
 
-`verify:yahoo-matrix` calls live providers. It compares the last seven complete UTC days by default and accepts `--from YYYY-MM-DD --to YYYY-MM-DD`. Empty or mismatched timestamp sets fail verification.
+`verify:yahoo-matrix` calls live providers. It compares the last seven complete UTC days by default and accepts `--from YYYY-MM-DD --to YYYY-MM-DD`. Empty or mismatched timestamp sets, OHLCV differences, missing core metadata and regressions in known valued financial fields fail verification.
 
 Tests use a dedicated `ZZTEST` symbol and clean up automatically. `test:db` goes further and runs
 `scripts/test-db.ts` inside a throwaway database created and dropped by
@@ -49,6 +49,7 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_yahoo_coverage` | Per-run/dataset task, capture, leaf, byte and issue coverage |
 | `get_yahoo_history` | Cursor-paginated lossless JSON Pointer leaf query |
 | `get_yahoo_payload` | Redacted raw capture chunks or one exact JSON Pointer value |
+| `get_yahoo_series` | Page through fields, templates, symbol capabilities and observations with value basis by runId |
 | `get_yahoo_catalog` | Built-in exhaustive catalog and fixed coverage floor |
 | `search_symbol` | Search stored instruments by symbol/name |
 | `get_quote` | Latest quote + key metrics |

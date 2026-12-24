@@ -1,8 +1,10 @@
 // Generated from docs/evidence/2026-12-23-yahoo-core-coverage.csv and surface audit.
+// Revenue corrected against Yahoo income statement templates: EQT07 is total, EQ2CG is supplemental.
 // Runtime code must not read docs; update this catalog when the audited upstream list changes.
 export interface YahooSeriesSpec { key: string; statement: string; field: string; period: string; }
 export const YAHOO_SERIES_SPECS: readonly YahooSeriesSpec[] = [
-  { key: "EQ2CG_12M", statement: "financials", field: "TotalRevenue", period: "12M" },
+  { key: "EQT07_12M", statement: "financials", field: "TotalRevenue", period: "12M" },
+  { key: "EQ2CG_12M", statement: "financials", field: "TotalRevenueAsReportedSupplemental", period: "12M" },
   { key: "EQ4P8_12M", statement: "financials", field: "DilutedEPS", period: "12M" },
   { key: "EQBQ4_12M", statement: "financials", field: "BasicEPS", period: "12M" },
   { key: "EQAFC_12M", statement: "financials", field: "DilutedAverageShares", period: "12M" },
@@ -383,7 +385,8 @@ export const YAHOO_SERIES_SPECS: readonly YahooSeriesSpec[] = [
   { key: "annualOtherCashReceiptsfromOperatingActivities", statement: "cash-flow", field: "OtherCashReceiptsfromOperatingActivities", period: "annual" },
   { key: "annualReceiptsfromGovernmentGrants", statement: "cash-flow", field: "ReceiptsfromGovernmentGrants", period: "annual" },
   { key: "annualReceiptsfromCustomers", statement: "cash-flow", field: "ReceiptsfromCustomers", period: "annual" },
-  { key: "EQ2CG_3M", statement: "financials", field: "TotalRevenue", period: "3M" },
+  { key: "EQT07_3M", statement: "financials", field: "TotalRevenue", period: "3M" },
+  { key: "EQ2CG_3M", statement: "financials", field: "TotalRevenueAsReportedSupplemental", period: "3M" },
   { key: "EQ4P8_3M", statement: "financials", field: "DilutedEPS", period: "3M" },
   { key: "EQBQ4_3M", statement: "financials", field: "BasicEPS", period: "3M" },
   { key: "EQAFC_3M", statement: "financials", field: "DilutedAverageShares", period: "3M" },
@@ -764,7 +767,8 @@ export const YAHOO_SERIES_SPECS: readonly YahooSeriesSpec[] = [
   { key: "quarterlyOtherCashReceiptsfromOperatingActivities", statement: "cash-flow", field: "OtherCashReceiptsfromOperatingActivities", period: "quarterly" },
   { key: "quarterlyReceiptsfromGovernmentGrants", statement: "cash-flow", field: "ReceiptsfromGovernmentGrants", period: "quarterly" },
   { key: "quarterlyReceiptsfromCustomers", statement: "cash-flow", field: "ReceiptsfromCustomers", period: "quarterly" },
-  { key: "EQ2CG_TTM", statement: "financials", field: "TotalRevenue", period: "TTM" },
+  { key: "EQT07_TTM", statement: "financials", field: "TotalRevenue", period: "TTM" },
+  { key: "EQ2CG_TTM", statement: "financials", field: "TotalRevenueAsReportedSupplemental", period: "TTM" },
   { key: "EQ4P8_TTM", statement: "financials", field: "DilutedEPS", period: "TTM" },
   { key: "EQBQ4_TTM", statement: "financials", field: "BasicEPS", period: "TTM" },
   { key: "EQAFC_TTM", statement: "financials", field: "DilutedAverageShares", period: "TTM" },
@@ -1199,6 +1203,7 @@ export const YAHOO_SUMMARY_ALL_MODULES: readonly string[] = [
 ];
 
 export const YAHOO_ALL_FINANCIAL_KEYS: readonly string[] = [
+  "EQT07_12M",
   "EQ2CG_12M",
   "EQ4P8_12M",
   "EQBQ4_12M",
@@ -1580,6 +1585,7 @@ export const YAHOO_ALL_FINANCIAL_KEYS: readonly string[] = [
   "annualOtherCashReceiptsfromOperatingActivities",
   "annualReceiptsfromGovernmentGrants",
   "annualReceiptsfromCustomers",
+  "EQT07_3M",
   "EQ2CG_3M",
   "EQ4P8_3M",
   "EQBQ4_3M",
@@ -1961,6 +1967,7 @@ export const YAHOO_ALL_FINANCIAL_KEYS: readonly string[] = [
   "quarterlyOtherCashReceiptsfromOperatingActivities",
   "quarterlyReceiptsfromGovernmentGrants",
   "quarterlyReceiptsfromCustomers",
+  "EQT07_TTM",
   "EQ2CG_TTM",
   "EQ4P8_TTM",
   "EQBQ4_TTM",

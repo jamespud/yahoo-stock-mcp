@@ -1,42 +1,14 @@
-import { parseYahooFundamentalsResponse, requireYahooRevenue } from "../providers/yahoo.js";
+import type { SeriesPage } from "./yahoo-backfill.js";
+import type { YahooObservation } from "../providers/yahoo-observations.js";
 import { makeTask, type YahooTask, type Capture } from "../providers/yahoo-contracts.js";
 import { YAHOO_EXTRA_PROBE_KEYS } from "../providers/yahoo-financial-catalog.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 
 const extra = new Set<string>(YAHOO_EXTRA_PROBE_KEYS);
-const revenueKeys = ["EQ2CG_12M", "annualTotalRevenue", "EQ2CG_3M", "quarterlyTotalRevenue"];
+const revenueKeys = ["EQT07_12M", "annualTotalRevenue", "EQT07_3M", "quarterlyTotalRevenue"];
 
-function observations(results: any[], key: string): boolean {
-  return results.some(
-    (r) =>
-      Array.isArray(r?.meta?.type) &&
-      r.meta.type.includes(key) &&
-      Array.isArray(r?.[key]) &&
-      r[key].some(
-        (item: any) =>
-          /^\d{4}-\d\d-\d\d$/.test(item?.asOfDate) &&
-          [item.restatedValue?.raw, item.reportedValue?.raw].some(Number.isFinite),
-      ),
-  );
-}
-
-function validIdentity(row: any, task: YahooTask) {
-  const ids = row?.meta?.symbol;
-  return (
-    Array.isArray(ids) &&
-    ids.some((id: unknown) => typeof id === "string" && id.toUpperCase() === task.scopeKey.slice(7).toUpperCase())
-  );
-}
-
-export function financialPage(task: YahooTask, capture: Capture) {
-  const requested = String(task.request.query?.type ?? "")
-    .split(",")
-    .filter(Boolean);
-  const parsed = capture.status === 200 ? parse(capture)?.timeseries?.result : [];
-  const results: any[] = Array.isArray(parsed) ? parsed.filter((r) => validIdentity(r, task)) : [];
-  const returned = new Set(results.flatMap((r) => (Array.isArray(r?.meta?.type) ? r.meta.type : [])));
-  const missing = requested.filter((key) => !returned.has(key));
-  const valued = requested.filter((key) => observations(results, key));
+export function financialPage(task: YahooTask, page: SeriesPage) {
+  const { keys: requested, missing } = page;
   // Mixed valid/unsupported batches may silently omit individual keys with HTTP 200.
   const children =
     requested.length > 1
@@ -44,23 +16,25 @@ export function financialPage(task: YahooTask, capture: Capture) {
           makeTask({
             dataset: "statements",
             scopeKey: task.scopeKey,
-            variant: `single:${key}`,
+            variant: task.variant.startsWith("history:") ? `${task.variant}:single:${key}` : `single:${key}`,
             parentKey: task.taskKey,
             request: { ...task.request, query: { ...task.request.query, type: key } },
           }),
         )
       : [];
   const missingCore = requested.length === 1 && missing.some((k) => !extra.has(k));
-  return { children, missingCore, empty: !valued.length, missing };
+  return { children, missingCore, empty: !page.observations.length, missing };
 }
 
-export async function revenueGap(runId: string, task: YahooTask, capture: Capture, hasChildren: boolean) {
-  if (hasChildren) return null;
+export async function revenueGap(runId: string, task: YahooTask, page: SeriesPage, hasChildren: boolean) {
+  // Backfills can run before or after the current batches, including split retries.
+  if (task.variant.startsWith("history:") || task.variant.startsWith("single:trailing")) return null;
+  if (hasChildren && page.missing.some((k) => !k.startsWith("trailing"))) return null;
   const db = await sqliteDatabase();
   const pending = db
     .prepare(
       `SELECT 1 FROM yahoo_tasks WHERE run_id=? AND dataset='statements'
-    AND scope_key=? AND status='pending' AND task_key<>? LIMIT 1`,
+    AND scope_key=? AND status='pending' AND task_key<>? AND variant NOT LIKE 'history:%' AND variant NOT LIKE 'single:trailing%' LIMIT 1`,
     )
     .get(runId, task.scopeKey, task.taskKey);
   if (pending) return null;
@@ -72,26 +46,52 @@ export async function revenueGap(runId: string, task: YahooTask, capture: Captur
   const symbol = task.scopeKey.slice(7).toUpperCase();
   const quoteType = quote && readJson(String(quote.body_text))?.quoteResponse?.result?.[0]?.quoteType;
   if (quoteType && quoteType !== "EQUITY") return null;
-  // Restricted quotes do not establish the asset class. Only require the
-  // fallback check if the run actually returned a financial response.
-  const current = parse(capture)?.timeseries?.result;
-  const results = Array.isArray(current) ? [...current] : [];
-  const rows = db.prepare(`SELECT body_text FROM yahoo_captures WHERE run_id=? AND dataset='statements' AND scope_key=?
-    AND http_status=200 AND (instr(body_text,'EQ2CG') OR instr(body_text,'TotalRevenue'))`);
-  for (const row of rows.iterate(runId, task.scopeKey)) {
-    const saved = readJson(String(row.body_text))?.timeseries?.result;
-    if (Array.isArray(saved)) results.push(...saved);
-  }
-  if (!quoteType && !results.length) return null;
-  try {
-    const result = results
-      .filter((r) => validIdentity(r, task) && Array.isArray(r?.meta?.type))
-      .map((r) => Object.fromEntries(revenueKeys.filter((k) => r.meta.type.includes(k)).map((k) => [k, r[k]])));
-    requireYahooRevenue(parseYahooFundamentalsResponse({ timeseries: { result } }, revenueKeys));
+  // Only validated, current observations can establish revenue. The last
+  // batch is still in memory until its capture and status commit together.
+  if (
+    !quoteType &&
+    page.hasError &&
+    !db
+      .prepare(
+        `SELECT 1 FROM yahoo_captures
+    WHERE run_id=? AND scope_key=? AND dataset='statements' AND http_status=200
+    AND variant NOT LIKE 'history:%' LIMIT 1`,
+      )
+      .get(runId, task.scopeKey)
+  )
     return null;
-  } catch (e) {
-    return symbol + " missing revenue: " + (e instanceof Error ? e.message : "invalid observations");
+  const blocked = new Set(
+    db
+      .prepare("SELECT series_key FROM yahoo_field_mappings WHERE run_id=? AND ambiguous=1")
+      .all(runId)
+      .map((r: any) => r.series_key),
+  );
+  const saved: YahooObservation[] = db
+    .prepare(
+      `SELECT series_key AS key,period,as_of_date AS date,currency,basis,value
+    FROM yahoo_observations WHERE run_id=? AND symbol=? AND is_backfill=0
+    AND series_key IN (?,?,?,?)`,
+    )
+    .all(runId, symbol, ...revenueKeys);
+  const periods = new Set<string>();
+  const seen = new Map<string, YahooObservation>();
+  for (const row of [...saved, ...page.observations]) {
+    if (
+      !revenueKeys.includes(row.key) ||
+      blocked.has(row.key) ||
+      !row.currency ||
+      row.basis !== (row.key.startsWith("EQ") ? "restated" : "reported")
+    )
+      continue;
+    const id = row.key + "/" + row.date;
+    const prior = seen.get(id);
+    if (prior && (prior.value !== row.value || prior.currency !== row.currency))
+      return symbol + " missing revenue: conflicting observations for " + id;
+    seen.set(id, row);
+    periods.add(row.period);
   }
+  const missing = ["12M", "3M"].filter((p) => !periods.has(p));
+  return missing.length ? symbol + " missing revenue: " + missing.join(", ") : null;
 }
 
 function parse(capture: Capture) {
@@ -145,8 +145,9 @@ function hasBusinessValue(value: unknown): boolean {
   if (typeof value !== "object") return typeof value === "boolean" || Number.isFinite(value);
   return Object.entries(value).some(
     ([key, v]) =>
-      !/^(meta|metadata|symbol|error|lang|status|ok|count|start|total|offset|timestamp|version|maxAge)$/i.test(key) &&
-      hasBusinessValue(v),
+      !/^(meta|metadata|symbol|error|lang|status|ok|count|start|total|offset|timestamp|version|maxAge)$/i.test(
+        key,
+      ) && hasBusinessValue(v),
   );
 }
 
@@ -159,7 +160,8 @@ export function businessError(task: YahooTask, capture: Capture): string | null 
   switch (task.dataset) {
     case "quote": {
       const result = data?.quoteResponse?.result?.[0];
-      return matches(result) && [result.regularMarketPrice, result.price, result.bid, result.ask].some(Number.isFinite)
+      return matches(result) &&
+        [result.regularMarketPrice, result.price, result.bid, result.ask].some(Number.isFinite)
         ? null
         : invalid;
     }
@@ -186,7 +188,9 @@ export function businessError(task: YahooTask, capture: Capture): string | null 
       const prices = result.indicators?.quote?.[0]?.close;
       if (
         !Array.isArray(times) ||
-        !times.some((t, i) => Number.isFinite(prices?.[i]) && t >= Number(query.period1) && t < Number(query.period2))
+        !times.some(
+          (t, i) => Number.isFinite(prices?.[i]) && t >= Number(query.period1) && t < Number(query.period2),
+        )
       ) {
         return "no in-window bars";
       }
@@ -208,7 +212,8 @@ export function businessError(task: YahooTask, capture: Capture): string | null 
       return data?.data?.key === task.variant.slice(task.variant.indexOf(":") + 1) ? null : invalid;
     case "dynamic":
     case "extensions":
-      if (!data) return capture.contentType.includes("csv") && capture.bodyText.trim().includes("\n") ? null : invalid;
+      if (!data)
+        return capture.contentType.includes("csv") && capture.bodyText.trim().includes("\n") ? null : invalid;
       return hasBusinessValue(data) ? null : invalid;
     default:
       return null;

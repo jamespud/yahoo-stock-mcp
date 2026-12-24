@@ -20,17 +20,20 @@ const cookie = () => new Response("", { status: 404, headers: { "set-cookie": "A
 const crumb = () => new Response("crumbValue");
 const redirect = (location: string) => new Response(null, { status: 307, headers: { location } });
 
-function playback(...responses: Response[]) {
+function playback(...responses: (Response | Error)[]) {
   const sent: string[] = [];
+  const waits: number[] = [];
   const transport = new YahooCaptureTransport({
     now: () => now,
-    sleep: async () => {},
+    sleep: async ms => { waits.push(ms); },
     fetcher: async (url) => {
       sent.push(url);
-      return responses.shift() ?? new Response("{}");
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      return response ?? new Response("{}");
     },
   });
-  return { transport, sent };
+  return { transport, sent, waits };
 }
 
 test("a registered POST cannot redirect even within the same origin", async () => {
@@ -63,6 +66,93 @@ test("initial unsafe requests fail before acquiring credentials", async () => {
     await assert.rejects(transport.capture(task(request)));
     assert.equal(sent.length, 0);
   }
+});
+
+for (const [dataset, path] of [
+  ["chart", "/v8/finance/chart/EDIT"],
+  ["options", "/v7/finance/options/ADS.DE"],
+  ["summary", "/v10/finance/quoteSummary/EDIT"],
+  ["extensions", "/v7/finance/download/ADS.DE"],
+  ["peers", "/v6/finance/recommendationsbysymbol/EDIT"],
+  ["statements", "/ws/fundamentals-timeseries/v1/finance/timeseries/ADS.DE"],
+  ["series", "/ws/fundamentals-timeseries/v1/finance/timeseries/EDIT"],
+  ["discovery-page", "/quote/EDIT/"],
+  ["discovery-page", "/quote/ADS.DE/financials/"],
+]) {
+  test(`symbol scope permits ${path} on the typed ${dataset} route`, async () => {
+    const page = dataset === "discovery-page";
+    const request: YahooRequestSpec = page
+      ? { host: "finance.yahoo.com", method: "GET", path, purpose: "discovery-page" }
+      : { host, method: "GET", path };
+    const { transport, sent } = playback(...(["summary", "extensions", "peers", "options"].includes(dataset)
+      ? [cookie(), crumb()] : []));
+    const capture = await transport.capture(makeTask({
+      dataset, scopeKey: path.includes("EDIT") ? "symbol:EDIT" : "symbol:ADS.DE", variant: "test", request,
+    }));
+    assert.equal(capture.status, 200);
+    assert.equal(new URL(sent.at(-1)!).pathname, path);
+  });
+}
+
+test("a ticker cannot exempt arbitrary routes, mismatched scopes, dynamic requests or redirects", async () => {
+  const path = "/v8/finance/chart/EDIT";
+  const chart = makeTask({ dataset: "chart", scopeKey: "symbol:EDIT", variant: "test", request: { host, method: "GET", path } });
+  for (const unsafe of [
+    { ...chart, scopeKey: "symbol:AAPL" },
+    { ...chart, dataset: "dynamic" },
+    { ...chart, dynamic: true },
+    ...["/v1/finance/EDIT", path + "/delete", path + "%2Fsafe", path + ";save", "/v8/finance/chart/%45DIT"]
+      .map(path => ({ ...chart, request: { ...chart.request, path } })),
+  ]) {
+    const { transport, sent } = playback();
+    await assert.rejects(transport.capture(unsafe, { dynamic: false }), /read-only/);
+    assert.equal(sent.length, 0);
+  }
+  const { transport, sent } = playback(redirect(path));
+  await assert.rejects(transport.capture(chart, { dynamic: true }), /read-only/);
+  await assert.rejects(transport.capture({ ...chart, request: { ...chart.request, path: search } }), /redirect/);
+  assert.equal(sent.length, 1);
+});
+
+const secretKeys = {
+  "https://example.com/?crumb=MARKER_A": "MARKER_VALUE",
+  "https://example.com/?%63rumb=MARKER_B": "MARKER_VALUE",
+  "Bearer MARKER_C": "MARKER_VALUE",
+  "[REDACTED]": "ordinary",
+  "[REDACTED]#1": "preserved",
+};
+
+test("credential-bearing JSON keys cannot leak into bodies, redacted paths or leaf pointers or collide", async () => {
+  const body = { "a/b": [secretKeys] };
+  const { transport } = playback(cookie(), crumb(), new Response(JSON.stringify(body)));
+  const capture = await transport.capture(task({ ...post.request, body }));
+  assert.doesNotMatch(JSON.stringify(capture), /MARKER/);
+  assert.equal(capture.body, capture.bodyText);
+  const row = JSON.parse(capture.bodyText)["a/b"][0];
+  assert.equal(row["[REDACTED]"], "ordinary");
+  assert.equal(row["[REDACTED]#1"], "preserved");
+  assert.equal(Object.keys(row).length, 5);
+  assert.equal(new Set(capture.leaves.map(l => l.pointer)).size, 5);
+  assert.equal(capture.redactedPaths.length, 3);
+  for (const pointer of capture.redactedPaths) {
+    assert.match(pointer, /^\/a~1b\/0\//);
+    assert.equal(capture.leaves.find(l => l.pointer === pointer)?.text, "[REDACTED]");
+  }
+});
+
+test("query keys with credentials are masked without overwriting other parameters", async () => {
+  const { transport } = playback();
+  const { query } = await transport.capture(task({ query: secretKeys }));
+  assert.doesNotMatch(JSON.stringify(query), /MARKER/);
+  assert.equal(query["[REDACTED]"], "ordinary");
+  assert.equal(query["[REDACTED]#1"], "preserved");
+  assert.equal(Object.values(query).filter(value => value === "[REDACTED]").length, 3);
+});
+
+test("an encoded credential field name still protects its value", () => {
+  const capture = flattenResponseText('{"%63rumb":"MARKER","change%":0.01}', "application/json");
+  assert.doesNotMatch(JSON.stringify(capture), /MARKER/);
+  assert.equal(JSON.parse(capture.bodyText)["change%"], 0.01);
 });
 
 test("capture metadata, nested JSON, URLs and leaves share redaction", async () => {
@@ -127,6 +217,66 @@ test("budget exhaustion is rethrown at quote, redirect and retry boundaries", as
     assert.equal(transport.requestsUsed, limit);
   }
 });
+
+for (const stage of ["cookie", "crumb"]) {
+  const prefix = () => stage === "cookie" ? [] : [cookie()];
+  const preceding = stage === "cookie" ? 0 : 1;
+  const unavailable = () => new Response("MARKER", { status: 503 });
+  test(`${stage} retries network failures and 5xx in place, charging each send`, async () => {
+    const { transport, sent, waits } = playback(...prefix(), new Error("MARKER"), unavailable(),
+      ...(stage === "cookie" ? [cookie()] : []), crumb(), new Response('{"price":42}'));
+    let checks = 0;
+    transport.beforeRequest = () => { checks++; };
+    const result = await transport.capture(quote);
+    assert.equal(result.bodyText, '{"price":42}');
+    assert.equal(checks, 5);
+    assert.equal(transport.requestsUsed, 5);
+    assert.deepEqual(waits, [250, 500]);
+    assert.deepEqual(sent.map(url => new URL(url).hostname), [
+      "fc.yahoo.com", ...Array(2).fill(stage === "cookie" ? "fc.yahoo.com" : "query2.finance.yahoo.com"),
+      "query2.finance.yahoo.com", host,
+    ]);
+    assert.equal(new URL(sent[4]).searchParams.get("crumb"), "crumbValue");
+  });
+
+  test(`${stage} stops at the retry limit and does not expose upstream errors`, async () => {
+    const { transport, waits, sent } = playback(...prefix(), unavailable(), unavailable(), new Error("MARKER"));
+    await assert.rejects(transport.capture(quote), /Yahoo network request failed$/);
+    assert.equal(sent.length, preceding + 3);
+    assert.deepEqual(waits, [250, 500]);
+  });
+
+  test(`${stage} stops on a final 5xx, redirect or 429 after a transient error`, async () => {
+    for (const [last, expected] of [
+      [unavailable(), /HTTP 503/],
+      [redirect(search), /HTTP 307/],
+      [new Response(null, { status: 429, headers: { "retry-after": "3" } }), { retryAfterMs: 3000 }],
+    ] as const) {
+      const { transport, sent } = playback(...prefix(), unavailable(), unavailable(), last);
+      await assert.rejects(transport.capture(quote), expected);
+      assert.equal(sent.length, preceding + 3);
+    }
+  });
+
+  test(`${stage} retry respects budget exhaustion and cancellation during backoff`, async () => {
+    const { transport, sent } = playback(...prefix(), unavailable());
+    const exhausted = new Error("YAHOO_REQUEST_BUDGET_EXHAUSTED");
+    transport.beforeRequest = () => { if (transport.requestsUsed > preceding) throw exhausted; };
+    await assert.rejects(transport.capture(quote), e => e === exhausted);
+    assert.equal(sent.length, preceding + 1);
+    assert.equal(transport.requestsUsed, sent.length);
+
+    const controller = new AbortController();
+    const pending = prefix();
+    const cancelled = new YahooCaptureTransport({
+      fetcher: async () => pending.shift() ?? unavailable(),
+      sleep: async () => controller.abort(),
+    });
+    cancelled.signal = controller.signal;
+    await assert.rejects(cancelled.capture(quote), e => e === controller.signal.reason);
+    assert.equal(cancelled.requestsUsed, preceding + 1);
+  });
+}
 
 for (const [stage, preceding] of [["cookie", 0], ["crumb", 1], ["business", 2]] as const) {
   test(`429 during ${stage} preserves full delay and never resends`, async () => {
@@ -278,4 +428,15 @@ test("encoded traversal cannot escape the finance prefix on redirect", async () 
   const { transport, sent } = playback(redirect("/v1/finance/search%2F..%2F..%2Fother"));
   await assert.rejects(transport.capture(task()), /redirect/);
   assert.equal(sent.length, 1);
+});
+
+test("typed series children keep a validated ticker through retries and backfill", async () => {
+  const { seriesTasks } = await import("../src/providers/yahoo-catalog.js");
+  for (const symbol of ["EDIT", "ADS.DE"]) {
+    const { transport } = playback();
+    for (const variant of ["history:1", "new:abc", "probe:EQT07_12M"]) {
+      const [child] = seriesTasks(symbol, ["EQT07_12M"], now, variant, "parent");
+      assert.equal((await transport.capture(child)).status, 200);
+    }
+  }
 });

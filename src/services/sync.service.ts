@@ -1111,7 +1111,11 @@ export async function syncOne(
 
   // 4. financial statements from yahoo fundamentals (unauthenticated, structured)
   try {
-    const yahooFinancials = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol);
+    const fetched = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol);
+    const blocked = await query<{series_key:string}[]>(
+      "SELECT DISTINCT series_key FROM yahoo_field_mappings WHERE ambiguous=1 AND series_key IN ('EQT07_12M','EQT07_3M')", []);
+    const yahooFinancials = fetched.filter(f => f.fieldName!=="Total Revenue" || f.valueBasis!=="restated" ||
+      !blocked.some(b=>b.series_key===(f.periodType==="ANNUAL"?"EQT07_12M":"EQT07_3M")));
     await saveFinancials(instrument.id, yahooFinancials);
     const missingRevenue = missingEquityRevenueSeries(
       summary?.modules.quoteType?.quoteType,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { copyFileSync, constants, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -94,7 +95,7 @@ export async function connectArchive(path: string, runId: string) {
     cwd: resolve(import.meta.dirname, ".."),
     env: { YAHOO_STOCK_MCP_SQLITE_PATH: path, QUANT_ENABLED: "0" },
   });
-  const stats = { captures: 0, historyPages: 0, payloadPages: 0, coveragePages: 0, leaves: 0 };
+  const stats = { captures: 0, historyPages: 0, payloadPages: 0, coveragePages: 0, seriesPages: 0, seriesPagesByView: {} as Record<string, number>, leaves: 0 };
   try {
     await client.connect(transport);
   } catch (e) {
@@ -154,5 +155,19 @@ export async function connectArchive(path: string, runId: string) {
     } while (cursor);
     stats.captures++;
   }
-  return { stats, coverage, capture, close: () => client.close() };
+  async function series(view: string, expected: any[]) {
+    const limit = 500;
+    let offset = 0;
+    do {
+      const page = await call("get_yahoo_series", { view, limit, offset });
+      stats.seriesPages++;
+      stats.seriesPagesByView[view] = (stats.seriesPagesByView[view] ?? 0) + 1;
+      const end = Math.min(expected.length, offset + limit);
+      if (page.runId !== runId || page.view !== view || page.nextOffset !== (end < expected.length ? end : null) ||
+          !isDeepStrictEqual(page.rows, expected.slice(offset, end).map(row => ({ ...row }))))
+        throw new Error(`MCP series ${view} mismatch at offset ${offset}`);
+      offset = end;
+    } while (offset < expected.length);
+  }
+  return { stats, coverage, capture, series, close: () => client.close() };
 }

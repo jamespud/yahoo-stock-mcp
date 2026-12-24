@@ -15,6 +15,7 @@ import {
   readYahooCoverage,
   readYahooPayload,
 } from "../storage/yahoo-full.js";
+import { queryYahooSeries } from "../storage/yahoo-registry.js";
 import { fetchYahooOptionChain } from "../providers/yahoo.js";
 import * as q from "../services/query.service.js";
 import { listIndicatorMeta } from "../indicators/registry.js";
@@ -474,7 +475,9 @@ server.tool(
     })
 );
 
+const yahooStrategy = z.enum(["incremental", "full", "exhaustive"]);
 const yahooManifestSchema = z.object({
+  strategy: yahooStrategy.optional().describe("Yahoo capture strategy (default full)"),
   symbols: z.array(z.string().min(1)).optional(),
   regions: z.array(z.string().min(1)).optional(),
   universe: z.array(z.string().min(1)).optional(),
@@ -492,24 +495,27 @@ const yahooManifestSchema = z.object({
 
 server.tool(
   "sync_yahoo",
-  "Run or resume a persistent exhaustive Yahoo capture. Captures all built-in datasets and read-only same-origin endpoints discovered during the run; returns a resume id when the 20-second MCP work slice or a budget pauses it.",
+  "Run or resume a persistent Yahoo capture. Returns a resume id when the 20-second MCP work slice or a budget pauses it.",
   {
     manifest: yahooManifestSchema.optional().describe("Symbols/regions/queries/sectors plus optional discovery and budgets"),
+    strategy: yahooStrategy.optional().describe("Override manifest.strategy for a new run only (default full)"),
     resume: z.string().trim().min(1).optional().describe("runId returned by a paused sync_yahoo call"),
     dryRun: z.boolean().optional().default(false).describe("Return the catalog plan without network or database writes"),
     maxRequests: z.number().int().positive().optional().describe("Increase/limit HTTP request budget for this slice or resume"),
     maxBytes: z.number().int().positive().optional().describe("Increase/limit archived byte budget for this slice or resume"),
   },
-  async ({ manifest, resume, dryRun, maxRequests, maxBytes }) => guard(async () => {
+  async ({ manifest, strategy, resume, dryRun, maxRequests, maxBytes }) => guard(async () => {
     if (manifest && resume) throw new Error("manifest and resume are mutually exclusive");
     const options = { maxRequests, maxBytes, timeBudgetMs: 20_000 };
     if (resume) {
+      if (strategy !== undefined) throw new Error("strategy cannot be changed on resume");
       if (dryRun) throw new Error("dryRun requires manifest and cannot resume a run");
       return resumeYahooFull(resume, options);
     }
     if (!manifest) throw new Error("one of manifest or resume is required");
     const validated = validateManifest({
       ...manifest,
+      strategy: strategy ?? manifest.strategy ?? "full",
       ...(maxRequests === undefined ? {} : { maxRequests }),
       ...(maxBytes === undefined ? {} : { maxBytes }),
     });
@@ -534,6 +540,20 @@ server.tool(
     offset: z.number().int().min(0).optional().default(0),
   },
   async (filters) => guard(() => readYahooCoverage(filters))
+);
+
+server.tool(
+  "get_yahoo_series",
+  "Read stored Yahoo series observations, fields, templates or capabilities. Pass nextOffset as offset for the next page.",
+  {
+    runId: z.string().trim().min(1).optional().describe("Defaults to the latest run"),
+    symbol: z.string().trim().min(1).optional().describe("Yahoo symbol for observations or capabilities"),
+    key: z.string().trim().min(1).optional().describe("Series key, e.g. EQT07_12M (except templates)"),
+    view: z.enum(["fields", "observations", "templates", "capabilities"]).default("observations"),
+    offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).max(500).default(100),
+  },
+  async (filters) => guard(() => queryYahooSeries(filters))
 );
 
 server.tool(
@@ -574,7 +594,7 @@ server.tool(
 
 server.tool(
   "get_yahoo_catalog",
-  "List the built-in exhaustive Yahoo catalog, fixed 1,143-series/45-module/13-interval floor, endpoints and dynamic discovery rules.",
+  "List built-in Yahoo datasets, endpoints and dynamic discovery rules. Use get_yahoo_series to inspect stored series.",
   {},
   async () => guard(async () => catalogForQuery())
 );

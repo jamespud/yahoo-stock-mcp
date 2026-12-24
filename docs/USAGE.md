@@ -74,7 +74,7 @@ The `all` mode is a persistent, resumable capture engine. It stores redacted raw
 # Plan only: no network and no database writes
 yahoo-stock-mcp sync --yahoo all --symbol AAPL --dry-run
 
-# Full capture: 1,143 financial series probes, 45 summary modules, 13 chart intervals,
+# Full capture: 3,559 template candidates plus legacy fields, 45 summary modules, 13 chart intervals,
 # every option expiration, search/research, market/taxonomy/screener, and same-origin discovery
 yahoo-stock-mcp sync --yahoo all --symbol AAPL --stream-seconds 60
 
@@ -96,6 +96,32 @@ A manifest can target searches, industries and saved screens independently. For 
 Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening and several GB of indexed data. Only `--universe` expands the resulting symbols individually. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
 
 Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
+
+### Template catalog and backfill
+
+Run `yahoo-stock-mcp db:migrate` on existing databases. Migration 0006 adds registry and observation tables. Earlier compact syncs labelled supplemental disclosure as total revenue. For existing Yahoo restated Total Revenue only, migration copies the original text to unverified_yahoo_revenue on the same row and clears value. Standard queries omit quarantined values until a verified sync repopulates the period. Reported, unknown, other providers and old raw captures remain unchanged.
+
+Migration 0007 saves the initial list of eligible extension keys for each symbol independently of request batches. Catalog `2026-12-24.v5` requires a new capture. Older archives remain readable, but their runs cannot be resumed or verified with the v5 verifier.
+
+```bash
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy full --max-requests 300
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy incremental --dry-run
+yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
+```
+
+| Strategy | Collection |
+|---|---|
+| `full` (default) | Bundled and previously discovered fields, new templates and history |
+| `incremental` | Keeps core checks and skips 149 trailing balance-sheet probes. Defers metadata-only and restricted extension keys for 7 days and unsupported ones for 30 days. No history by default |
+| `exhaustive` | Adds applicable 6M and 9M probes to full. Empty responses do not count as observations |
+
+Manifest `fullHistory` overrides the history default. Each non-TTM financial series moves its cutoff to one second before the oldest observation saved on the page. Keys with matching cutoffs share requests. An empty history page ends backfill for that key. Invalid observations flag a limitation and cannot establish a history boundary. Shares use timestamps directly. TTM is kept separately. History consumes the same request budget. The offline dry run shows the bundled plan. Actual requests depend on prior probes, discovery, retries and backfill. Setting `"includeDiscovery":false` retains the catalog snapshot.
+
+Call MCP `sync_yahoo` with `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`. Pass its runId to `get_yahoo_series`, e.g. `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`. Views include `fields` (catalog and mapping), `templates` (source and drift), `capabilities` (per-symbol key status) and `observations` (values and provenance). Supply nextOffset as offset to page through up to 500 rows at a time. Page after completion for stable results.
+
+`EQT07` represents total revenue. `EQ2CG` represents supplemental disclosure. Observations retain reported/restated basis and currency. Conflicting observations remain separate and are marked conflict. Conflicting template names or units leave canonical unset. Neither period end nor capture time establishes when information became public. Extended data stays in the MCP archive without automatic Alpha ingestion.
+
+Run `npm run canary:yahoo-templates` from a source checkout. The provider workflow checks templates and AAPL daily, expands to eight symbols on Sundays, and rotates a full catalog and history probe across these symbols on the first of each month. The checks compare mappings within each layout. Monthly checks also require previously valued fields where a baseline exists and observations older than the current window. Diagnostics never change the local database. New syncs pin their own catalog and resumptions use the saved task queue.
 
 ## Command reference
 

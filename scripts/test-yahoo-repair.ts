@@ -12,6 +12,7 @@ import { createYahooRun, listYahooTasks } from "../src/storage/yahoo-full.js";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 import { closeStorageBackend } from "../src/storage/sqlite.js";
+import { businessAudit, revenuePeriod } from "./yahoo-verifier-business.js";
 
 const dir = mkdtempSync(join(tmpdir(), "yahoo-repair-test-"));
 process.env.YAHOO_STOCK_MCP_SQLITE_PATH = join(dir, "test.db");
@@ -84,7 +85,7 @@ test("cookie and crumb consume the last two slots without losing quote", async (
   assert.equal(after.status, "success");
 });
 test("reject empty, wrong expiry and missing revenue", async () => {
-  const r = await run([task("quote"), task("options"), task("summary"), series("EQ2CG_12M,EQ2CG_3M")], (u) => {
+  const r = await run([task("quote"), task("options"), task("summary"), series("EQT07_12M,EQT07_3M")], (u) => {
     if (u.pathname.includes("options"))
       return {
         optionChain: {
@@ -102,14 +103,14 @@ test("reject empty, wrong expiry and missing revenue", async () => {
     if (u.pathname.endsWith("quote"))
       return { quoteResponse: { result: [{ symbol: "AAPL", regularMarketPrice: 1, quoteType: "EQUITY" }] } };
     if (u.pathname.includes("timeseries"))
-      return { timeseries: { result: [{ meta: { type: ["EQ2CG_12M"], symbol: ["AAPL"] } }] } };
+      return { timeseries: { result: [{ meta: { type: ["EQT07_12M"], symbol: ["AAPL"] } }] } };
     return { ok: true };
   });
   const rows = await listYahooTasks(r.runId);
   assert.equal(rows.find((t) => t.variant === "expiry:20")?.status, "failed");
   assert.equal(rows.find((t) => t.dataset === "summary")?.status, "failed");
   assert.ok(rows.some((t) => t.dataset === "statements" && t.status === "failed"));
-  assert.ok(rows.some((t) => t.request.query?.type === "EQ2CG_3M"));
+  assert.ok(rows.some((t) => t.request.query?.type === "EQT07_3M"));
 });
 test("short pages use actual rows not requested count, clamped repeats fail closed", async () => {
   for (const repeat of [false, true]) {
@@ -220,7 +221,8 @@ test("deadline interrupts an in-flight operation and resume preserves the task",
   assert.equal(r.status, "paused");
   assert.equal(r.tasks.pending, 1);
   const after = await resumeYahooFull(r.runId, { transport: transport(() => ({ news: [], quotes: [] })) });
-  assert.equal(after.status, "success");
+  assert.equal(after.status, "limited");
+  assert.equal(after.tasks.limited, 1);
 });
 test("an interrupted stream preserves the remaining window in the queue", async () => {
   const stream = buildCatalogTasks({ symbols: ["AAPL"], streamSeconds: 60 }).find((t) => t.dataset === "stream")!;
@@ -253,14 +255,75 @@ test("an interrupted stream preserves the remaining window in the queue", async 
   assert.equal(r.tasks.pending, 1);
   assert.equal(r.captures, 1);
 });
+function revenueRow(key: string) {
+  return {
+    meta: { type: [key], symbol: ["AAPL"] },
+    [key]: [{ asOfDate: "2025-12-31", currencyCode: "USD", periodType: key.split("_")[1], restatedValue: { raw: 1 } }],
+  };
+}
+test("supplemental disclosures alone cannot satisfy revenue coverage", async () => {
+  const keys = ["EQ2CG_12M", "EQ2CG_3M"];
+  const r = await run([series(keys.join(","))], () => ({ timeseries: { result: keys.map(revenueRow) } }));
+  assert.equal((await listYahooTasks(r.runId))[0].terminal, "missing-revenue");
+});
+test("current revenue can span two statement captures", async () => {
+  const r = await run([series("EQT07_12M"), series("EQT07_3M")], u => ({
+    timeseries: { result: [revenueRow(u.searchParams.get("type")!)] },
+  }));
+  assert.equal(r.status, "success");
+});
+test("a history backfill neither defers nor fills a missing current quarter", async () => {
+  for (const latest of ["current:1", "series:1"]) {
+    const r = await run([
+      makeTask({ ...series("annualTotalRevenue"), variant: latest }),
+      makeTask({ ...series("quarterlyTotalRevenue"), variant: "history:1" }),
+    ], u => {
+      const key = u.searchParams.get("type")!;
+      const row = { meta: { symbol: ["AAPL"], type: [key] },
+        [key]: [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 1 } }] };
+      return { timeseries: { result: [row] } };
+    });
+    const tasks = await listYahooTasks(r.runId);
+    assert.equal(tasks.find(t => t.variant === latest)?.terminal, "missing-revenue");
+    assert.equal(tasks.find(t => t.variant === "history:1")?.status, "complete");
+  }
+});
+test("a split historical quarter stays outside current revenue coverage", async () => {
+  const r = await run([
+    series("EQT07_12M"),
+    makeTask({ ...series("EQT07_12M,EQT07_3M"), variant: "history:1" }),
+  ], u => ({ timeseries: { result: [revenueRow(u.searchParams.get("type")!.split(",")[0])] } }));
+  const tasks = await listYahooTasks(r.runId);
+  assert.equal(tasks.find(t => t.variant.startsWith("series:"))?.terminal, "missing-revenue");
+  assert.equal(tasks.find(t => t.request.query?.type === "EQT07_3M")?.status, "complete");
+});
+test("verifier checks total revenue identity, period and value basis", () => {
+  const entries = [{ asOfDate: "2025-12-31", currencyCode: "USD", periodType: "3M", restatedValue: { raw: 42 } }];
+  assert.equal(revenuePeriod("EQ2CG_3M", entries), null);
+  assert.equal(revenuePeriod("EQT07_3M", entries), "3M");
+  assert.equal(revenuePeriod("EQT07_TTM", [{ ...entries[0], periodType: "TTM" }]), "TTM");
+  assert.equal(revenuePeriod("EQ2CG_TTM", [{ ...entries[0], periodType: "TTM" }]), null);
+  assert.equal(revenuePeriod("quarterlyTotalRevenue", entries), null);
+  assert.equal(revenuePeriod("EQT07_3M", [{ ...entries[0], periodType: undefined }]), null);
+  assert.equal(revenuePeriod("quarterlyTotalRevenue", [{ ...entries[0], reportedValue: { raw: 0 } }]), "3M");
+});
+test("verifier excludes history from annual and quarterly coverage", () => {
+  const audit = businessAudit({ symbols: ["AAPL"], includeDiscovery: false }, now, [], []);
+  for (const [variant, key] of [["series:1", "EQT07_12M"], ["history:1", "EQT07_3M"]]) {
+    audit.observe({ scope_key: "symbol:AAPL", dataset: "statements", variant, status: "complete", terminal: "complete" },
+      { http_status: 200, query_json: JSON.stringify({ type: key, period1: 0, period2: now / 1000 }),
+        body_text: JSON.stringify({ timeseries: { result: [revenueRow(key)] } }) }, assert.fail);
+  }
+  assert.deepEqual(audit.finish().symbols.AAPL.revenue, ["12M"]);
+});
 test("wrong company and wrong period are not evidence of annual revenue", async () => {
   for (const [symbol, periodType] of [
     ["MSFT", "12M"],
     ["AAPL", "3M"],
   ]) {
-    const r = await run([series("EQ2CG_12M,EQ2CG_3M")], () => ({
+    const r = await run([series("EQT07_12M,EQT07_3M")], () => ({
       timeseries: {
-        result: ["EQ2CG_12M", "EQ2CG_3M"].map((key) => ({
+        result: ["EQT07_12M", "EQT07_3M"].map((key) => ({
           meta: { type: [key], symbol: [symbol] },
           [key]: [
             { asOfDate: "2026-09-30", currencyCode: "USD", periodType: key.endsWith("_3M") ? "3M" : periodType, restatedValue: { raw: 1 } },
@@ -429,17 +492,17 @@ test("a discovered shares_out response with nested metadata only remains limited
   assert.ok(r.leaves > 0);
 });
 test("statement-only verification also requires quarterly revenue for other companies", async () => {
-  const t = makeTask({ ...series("EQ2CG_12M,EQ2CG_3M"), scopeKey: "symbol:MSFT" });
+  const t = makeTask({ ...series("EQT07_12M,EQT07_3M"), scopeKey: "symbol:MSFT" });
   const r = await run(
     [t],
     () => ({
       timeseries: {
         result: [
           {
-            meta: { symbol: ["MSFT"], type: ["EQ2CG_12M"] },
-            EQ2CG_12M: [{ asOfDate: "2026-09-30", currencyCode: "USD", periodType: "12M", restatedValue: { raw: 2 } }],
+            meta: { symbol: ["MSFT"], type: ["EQT07_12M"] },
+            EQT07_12M: [{ asOfDate: "2026-09-30", currencyCode: "USD", periodType: "12M", restatedValue: { raw: 2 } }],
           },
-          { meta: { symbol: ["MSFT"], type: ["EQ2CG_3M"] } },
+          { meta: { symbol: ["MSFT"], type: ["EQT07_3M"] } },
         ],
       },
     }),
@@ -464,4 +527,34 @@ test("universe expansion uses the complete membership after a page boundary rest
   const expanded = await listYahooTasks(first.runId);
   assert.equal(expanded.filter((t) => t.dataset === "quote" && t.scopeKey === "symbol:AAA").length, 1);
   assert.ok(!expanded.some((t) => t.dataset === "discovery-page"));
+});
+
+test("double interruption never strands a reopened task behind a terminal report", async () => {
+  const {sqliteDatabase} = await import("../src/storage/sqlite.js");
+  const {markYahooTask,finishYahooRun,getYahooRun} = await import("../src/storage/yahoo-full.js");
+  const t=task("search");
+  const {id}=await createYahooRun({manifest:{queries:["JPM"]},catalogVersion:CATALOG_VERSION,tasks:[t]});
+  await markYahooTask(id,t,"failed","transport-rejected","rejected");
+  await finishYahooRun(id,"partial");
+  const db=await sqliteDatabase();
+  db.exec("CREATE TEMP TRIGGER interrupt BEFORE INSERT ON yahoo_captures BEGIN SELECT RAISE(ABORT,'mock interruption'); END");
+  const http=transport(()=>({quotes:[{symbol:"JPM"}]}));
+  try {
+    await assert.rejects(resumeYahooFull(id,{transport:http}), /mock interruption/);
+  } finally {
+    db.exec("DROP TRIGGER interrupt");
+  }
+  const interrupted=await getYahooRun(id);
+  const report=await resumeYahooFull(id,{transport:http});
+  assert.equal(report.status,"success");
+  assert.equal(interrupted.status,"running");
+  assert.ok(report.captures>0);
+  assert.equal(report.tasks.pending,undefined);
+});
+
+test("empty root search is limited but a continuation may finish empty", async () => {
+  const empty=await run([task("search")],()=>({quotes:[],news:[]}));
+  assert.equal(empty.status,"limited");
+  const ok=await run([task("search")],u=>Number(u.searchParams.get("start"))===0?{quotes:[{symbol:"JPM"}]}:{quotes:[]});
+  assert.equal(ok.status,"success");
 });

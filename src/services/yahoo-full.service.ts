@@ -1,9 +1,14 @@
+import { sqliteDatabase } from "../storage/sqlite.js";
+import { currentCatalog, keysDue, pinnedKeys, registrySummary, type TemplateEvidence } from "../storage/yahoo-registry.js";
+import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-template-parser.js";
+import { readSeriesPage, retryOmissions } from "./yahoo-backfill.js";
 import { businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
 import { screenPage, searchPage } from "./yahoo-pages.js";
 import { createHash } from "node:crypto";
 import {
   CATALOG_VERSION,
   buildCatalogTasks,
+  batchFinancialKeys,
   describeCatalog,
 } from "../providers/yahoo-catalog.js";
 import {
@@ -29,7 +34,7 @@ import {
   listYahooDatasets,
   markYahooTask,
   readYahooIssues,
-  resetRunningYahooTasks, retryRejectedYahooTasks,
+  recoverYahooQueue,
   saveYahooCapture,
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
@@ -74,6 +79,8 @@ export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
     knownRequests,
     byDataset,
     dynamicRequests: manifest.includeDiscovery === false ? 0 : "unknown until discovery",
+    templateKeys: describeCatalog(false).templateKeys,
+    history: manifest.fullHistory ?? manifest.strategy !== "incremental",
     floor: describeCatalog().floor,
     note: "No network and no database writes are performed by dry-run.",
   };
@@ -81,6 +88,7 @@ export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
 
 function decodeJsText(text: string): string {
   return text
+    .replace(/&(?:amp|#38|#x26);/gi, "&")
     .replaceAll("\\/", "/")
     .replaceAll("\\u002F", "/")
     .replaceAll("\\u002f", "/")
@@ -132,6 +140,11 @@ export function discoverCandidatesFromText(
         unresolved = true;
         break;
       }
+      if (key === "type" && filled.length > 300 && path.startsWith("/ws/fundamentals-timeseries/") &&
+          filled.length <= 100000 && /^(?:[a-zA-Z0-9_]{1,160},)*[a-zA-Z0-9_]{1,160}$/.test(filled)) {
+        query[key] = filled;
+        continue;
+      }
       if (filled.length > 300) {
         unresolved = true;
         break;
@@ -150,6 +163,19 @@ export function discoverCandidatesFromText(
     if (path === "/xhr/cds" && !query.schemaId) return;
     if (path === "/xhr/earnings-event" && !(query.Tickers || query.tickers || query.quartrId)) return;
 
+    if (query.type?.length > 300) {
+      for (const batch of batchFinancialKeys(symbol ?? "",query.type.split(","))) {
+        const part = new URL(url);
+        part.searchParams.set("type",batch.join(","));
+        const id = part.toString();
+        if (!seen.has(id)) {
+          seen.add(id);
+          found.push({source:context.source ?? "text",host:url.hostname,method:"GET",path,
+            query:{...query,type:batch.join(",")}});
+        }
+      }
+      return;
+    }
     const normalizedPath = safePath.replace(/\/[0-9a-f]{16,}(?=\/|$)/gi, "/{id}");
     const sortedQuery = Object.fromEntries(Object.entries(query).sort(([a], [b]) => a.localeCompare(b)));
     const key = `${url.hostname}|${normalizedPath}|${new URLSearchParams(sortedQuery).toString()}`;
@@ -371,10 +397,19 @@ export async function runYahooFull(
     runId = input.runId;
   } else {
     const manifest = validateManifest(input);
-    const tasks = buildCatalogTasks(manifest, now());
+    const db = await sqliteDatabase();
+    const fields = currentCatalog(db,manifest.strategy);
+    const start = now();
+    const keys = [...fields.keys()];
+    const plannedSeries = new Map<string, string[]>();
+    for (const symbol of manifest.symbols ?? []) {
+      plannedSeries.set(symbol, manifest.strategy === "incremental"
+        ? keysDue(db, symbol.toUpperCase(), keys, start) : keys);
+    }
+    const tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
     if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
     runId = (await createYahooRun({
-      manifest, catalogVersion: CATALOG_VERSION, tasks, now: new Date(now()).toISOString(),
+      manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries, now: new Date(start).toISOString(),
     })).id;
   }
   const owner = await acquireYahooRun(runId);
@@ -389,9 +424,8 @@ export async function runYahooFull(
 async function executeRun(runId: string, owner: string, options: RunYahooOptions, now: () => number): Promise<RunReport> {
   let run = await getYahooRun(runId);
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
-  const reopened = await retryRejectedYahooTasks(runId);
-  if (!reopened && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
-  await resetRunningYahooTasks(runId);
+  const pendingWork = await recoverYahooQueue(runId);
+  if (!pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
   if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
     await updateYahooRunLimits(runId, { maxRequests: options.maxRequests, maxBytes: options.maxBytes });
     run = await getYahooRun(runId);
@@ -436,9 +470,15 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
     if (task.dataset === "symbol-seed") {
       const symbol = task.variant.replace(/^symbol:/, "");
-      const expanded = buildCatalogTasks({ symbols: [symbol], lang: manifest.lang, streamSeconds: manifest.streamSeconds,
-        includeDiscovery: discover }, Date.parse(run.startedAt));
-      await addYahooTasks(runId, expanded);
+      const db = await sqliteDatabase();
+      const pinned = pinnedKeys(db, runId);
+      const start = Date.parse(run.startedAt);
+      const keys = manifest.strategy === "incremental" ? keysDue(db, symbol.toUpperCase(), pinned, start) : pinned;
+      const expanded = buildCatalogTasks({
+        symbols: [symbol], lang: manifest.lang, streamSeconds: manifest.streamSeconds,
+        strategy: manifest.strategy, includeDiscovery: discover,
+      }, start, () => keys);
+      await addYahooTasks(runId, expanded, { symbol, keys });
       await markYahooTask(runId, task, "complete", "expanded", null);
       continue;
     }
@@ -486,10 +526,24 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     if (discovery) {
       const discoveryStatus = transportStatus(capture);
       const newTasks: YahooTask[] = [];
+      let template: TemplateEvidence | undefined;
       if (discoveryStatus === "complete") {
         const assets = task.request.purpose === "discovery-page"
           ? extractDiscoveryAssetUrls(capture.bodyText, `https://${capture.host}${capture.path}`)
           : [];
+        if (discover) {
+          const source = `https://${capture.host}${capture.path}`;
+          for (const asset of templateLinks(source,capture.bodyText).slice(0,64)) {
+            const u=new URL(asset);
+            newTasks.push(makeTask({dataset:"discovery-asset",scopeKey:"templates:shared",
+              variant:"layout:"+u.pathname.split("/").pop(),parentKey:task.taskKey,dynamic:true,
+              request:{host:u.hostname,path:u.pathname,method:"GET",purpose:"discovery-asset",persistBody:false}}));
+          }
+          const fields = parseTemplate(source,capture.bodyText);
+          const keys = task.dataset==="discovery-page" ? embeddedTypes(capture.bodyText) : [];
+          const failed = !fields.length && /\/(lazy-v2-(balanceSheet|incomeStatement|cashFlow)_|ValuationMeasuresToolbar\.)/.test(source);
+          if (fields.length || keys.length || failed) template={source,fields,keys,failed};
+        }
         const candidates = discoverCandidatesFromText(capture.bodyText, {
           symbol: discoverySymbol,
           region: inferredRegion,
@@ -515,6 +569,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         }
         if (discover) {
           for (const candidate of candidates) {
+            // Long embedded type lists are already handled by the registry. Never replay page cookies or padding.
+            if (candidate.path.startsWith("/ws/fundamentals-timeseries/") && candidate.query.type &&
+                candidate.query.type.split(",").every(k=>template?.keys.includes(k))) continue;
+            if (task.scopeKey==="templates:shared") continue;
             const candidateTask = taskFromCandidate(candidate, task.scopeKey, task.taskKey);
             if (candidateTask) newTasks.push(candidateTask);
           }
@@ -532,7 +590,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         terminal: discoveryStatus === "complete" ? "discovery-source" : "discovery-source-failed",
         issue: discoveryStatus === "complete" ? null : (capture.error ?? `HTTP ${capture.status}`),
         attemptCount: 0,
-        children: newTasks,
+        children: newTasks, template,
       });
       continue;
     }
@@ -564,9 +622,21 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     const children: YahooTask[] = [];
-    if (task.dataset === "statements") {
+    const seriesPage=(task.dataset==="series" || task.dataset==="statements") ? readSeriesPage(task,capture) : undefined;
+    if (task.dataset==="series" && seriesPage) {
+      children.push(...retryOmissions(task,capture,seriesPage));
+      if (children.length) {
+        status="complete"; terminal="split-into-children"; issue=null;
+      } else if (status==="complete" && seriesPage.history && !seriesPage.hasError && !seriesPage.missing.length && !seriesPage.observations.length) {
+        terminal="history-empty";
+      } else if (status==="complete" && !seriesPage.observations.length && (!seriesPage.history || seriesPage.hasError || seriesPage.missing.length)) {
+        status="limited";
+        terminal=seriesPage.hasError ? "invalid-series" : seriesPage.missing.length ? "omitted" : "metadata-only";
+        issue="no finite in-window series observations";
+      }
+    } else if (task.dataset === "statements" && seriesPage) {
       if (status === "complete" || [404,422].includes(capture.status)) {
-        const check = financialPage(task,capture);
+        const check = financialPage(task, seriesPage);
         children.push(...check.children);
         if (check.missingCore) {
           status = "failed";
@@ -582,7 +652,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           issue = "no finite observations";
         }
       }
-      const gap = await revenueGap(runId, task, capture, children.length > 0);
+      const gap = await revenueGap(runId, task, seriesPage, children.length > 0);
       if (gap) {
         status = "failed";
         terminal = "missing-revenue";
@@ -606,6 +676,12 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         status = "failed";
         terminal = "missing-expiry";
       }
+    }
+
+    if (status === "complete" && seriesPage?.invalid.size) {
+      status = "limited";
+      terminal = "invalid-series";
+      issue = "invalid series observations: " + [...seriesPage.invalid].join(",");
     }
 
     if (status === "complete" && task.dataset === "calendar") {
@@ -640,6 +716,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         } else {
           children.push(...page.children);
           terminal = page.terminal ?? terminal;
+          if (task.dataset === "search" && task.variant === "start:0" && terminal === "empty") {
+            status = "limited";
+            issue = "empty initial search result";
+          }
           if (page.members) children.push(...universeSeedChildren(task, page.members));
         }
       }
@@ -660,7 +740,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     await saveYahooCapture({
-      runId, task, capture, status, terminal, issue, attemptCount: 0, children,
+      runId, task, capture, status, terminal, issue, attemptCount: 0, children, seriesPage,
     });
 
   }
@@ -688,6 +768,11 @@ async function reportFor(
   const run = await getYahooRun(runId);
   const counts = await getYahooRunCounts(runId);
   const issues = await readYahooIssues(runId);
+  const series = registrySummary(await sqliteDatabase(),runId);
+  if (series.templates.drift) issues.push("template mapping drift: "+series.templates.drift);
+  if (series.templates.unparsed) issues.push("unparsed templates: "+series.templates.unparsed);
+  if (series.conflicts) issues.push("conflicting observations: "+series.conflicts);
+  if (series.capabilities.degraded) issues.push("degraded series: "+series.capabilities.degraded);
   const datasets = await listYahooDatasets(runId);
   let status: RunReport["status"] =
     run.status === "success" || run.status === "partial" || run.status === "paused" || run.status === "failed"
@@ -696,6 +781,8 @@ async function reportFor(
   if (status === "partial" && (counts.tasks.failed ?? 0) === 0 && (counts.tasks.pending ?? 0) === 0) {
     status = "limited";
   }
+  if (status==="success" && (series.templates.drift || series.templates.unparsed ||
+      series.conflicts || series.capabilities.degraded)) status="limited";
   return {
     runId,
     status,
@@ -709,6 +796,7 @@ async function reportFor(
     tasks: counts.tasks,
     datasets,
     issues,
+    series,
     resumeId: runId,
     ...(retryAt ? { retryAt: new Date(retryAt).toISOString() } : {}),
   };
@@ -730,10 +818,15 @@ export function validateManifest(value: unknown): Manifest {
   const out: Manifest = {};
   const allowed = new Set([
     "symbols", "regions", "universe", "queries", "screens", "sectors", "industries", "lang", "includeDiscovery",
-    "maxRequests", "maxBytes", "streamSeconds", "fullHistory",
+    "maxRequests", "maxBytes", "streamSeconds", "fullHistory", "strategy",
   ]);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) throw new Error(`unknown manifest field: ${key}`);
+  }
+  if (input.strategy !== undefined) {
+    if (input.strategy !== "incremental" && input.strategy !== "full" && input.strategy !== "exhaustive")
+      throw new Error("invalid manifest.strategy");
+    out.strategy = input.strategy;
   }
   const stringArray = (key: string): string[] | undefined => {
     const raw = input[key];

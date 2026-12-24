@@ -1,3 +1,8 @@
+import { seriesTasks } from "../providers/yahoo-catalog.js";
+import type { FieldCatalog } from "../providers/yahoo-series.js";
+import { YAHOO_ALL_FINANCIAL_KEYS } from "../providers/yahoo-financial-catalog.js";
+import { currentCatalog, keysDue, writeSnapshot, recordTemplate, type TemplateEvidence } from "./yahoo-registry.js";
+import { recordSeries, type SeriesPage } from "../services/yahoo-backfill.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { sqliteDatabase, withSqliteTransaction } from "./sqlite.js";
@@ -77,11 +82,22 @@ function mapTask(row: any): YahooTask {
   };
 }
 
+const statementKeys = new Set(YAHOO_ALL_FINANCIAL_KEYS);
+
+function pinSeriesPlan(db: any, runId: string, symbol: string, keys: string[]) {
+  const save = db.prepare("INSERT OR IGNORE INTO yahoo_series_plan(run_id,symbol,series_key) VALUES (?,?,?)");
+  for (const key of keys) {
+    if (!statementKeys.has(key)) save.run(runId, symbol.toUpperCase(), key);
+  }
+}
+
 export async function createYahooRun(input: {
   manifest: Manifest;
   catalogVersion: string;
   tasks: YahooTask[];
   now?: string;
+  fields?: FieldCatalog;
+  plannedSeries?: ReadonlyMap<string, string[]>;
 }): Promise<YahooRunRow> {
   const db = await sqliteDatabase();
   const id = randomUUID();
@@ -100,6 +116,17 @@ export async function createYahooRun(input: {
       input.manifest.maxRequests ?? null,
       input.manifest.maxBytes ?? null
     );
+    if (input.fields || input.tasks.some(t=>["series","statements","discovery-page","discovery-asset","symbol-seed"].includes(t.dataset)))
+    {
+      const fields = input.fields ?? currentCatalog(db, input.manifest.strategy);
+      writeSnapshot(db, id, fields);
+      const keys = [...fields.keys()];
+      for (const symbol of input.manifest.symbols ?? []) {
+        const due = input.plannedSeries?.get(symbol) ?? (input.manifest.strategy === "incremental"
+          ? keysDue(db, symbol.toUpperCase(), keys, Date.parse(now)) : keys);
+        pinSeriesPlan(db, id, symbol, due);
+      }
+    }
     insertTasks(db, id, input.tasks);
   });
   return getYahooRun(id);
@@ -134,12 +161,13 @@ function insertTasks(db: any, runId: string, tasks: YahooTask[]): void {
   }
 }
 
-export async function addYahooTasks(runId: string, tasks: YahooTask[]): Promise<number> {
+export async function addYahooTasks(runId: string, tasks: YahooTask[], plan?: { symbol: string; keys: string[] }): Promise<number> {
   if (tasks.length === 0) return 0;
   const db = await sqliteDatabase();
   let inserted = 0;
   withSqliteTransaction(db, () => {
     const before = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_tasks WHERE run_id = ?").get(runId).c);
+    if (plan) pinSeriesPlan(db, runId, plan.symbol, plan.keys);
     insertTasks(db, runId, tasks);
     const after = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_tasks WHERE run_id = ?").get(runId).c);
     inserted = after - before;
@@ -242,8 +270,9 @@ export async function listYahooTasks(
        CASE dataset
          WHEN 'quote' THEN 0
          WHEN 'summary' THEN 1
-         WHEN 'statements' THEN 2
-         WHEN 'chart' THEN 3
+         WHEN 'statements' THEN CASE WHEN variant LIKE 'single:trailing%' THEN 17 ELSE 2 END
+         WHEN 'series' THEN CASE WHEN variant LIKE 'history:%' THEN 4 ELSE 3 END
+         WHEN 'chart' THEN 4
          WHEN 'options' THEN 4
          WHEN 'stream' THEN 5
          WHEN 'search' THEN 6
@@ -308,6 +337,8 @@ export async function saveYahooCapture(input: {
   issue?: string | null;
   attemptCount?: number;
   children?: YahooTask[];
+  seriesPage?: SeriesPage;
+  template?: TemplateEvidence;
 }): Promise<void> {
   const db = await sqliteDatabase();
   const { runId, task, capture } = input;
@@ -376,6 +407,23 @@ export async function saveYahooCapture(input: {
         updated_at = CURRENT_TIMESTAMP WHERE id = ?`
     ).run(input.attemptCount ?? 1, capture.byteLength, runId);
     if (input.children?.length) insertTasks(db, runId, input.children);
+    if (input.template || input.seriesPage) {
+      const run=mapRun(db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId));
+      if (input.template) {
+        const keys=recordTemplate(db,runId,capture,input.template);
+        if (keys.length) {
+          const scopes=db.prepare("SELECT DISTINCT scope_key FROM yahoo_tasks WHERE run_id=? AND scope_key LIKE 'symbol:%'").all(runId);
+          for (const row of scopes) {
+            const probes=seriesTasks(row.scope_key.slice(7),keys,Date.parse(run.startedAt),"new:"+task.taskKey.slice(0,12),task.taskKey);
+            insertTasks(db,runId,probes);
+          }
+        }
+      }
+      if (input.seriesPage) {
+        const history=recordSeries(db,runId,task,capture,input.seriesPage,run.manifest);
+        if (history.length) insertTasks(db,runId,history);
+      }
+    }
     refreshCoverage(db, runId, task.scopeKey, task.dataset, task.variant);
   });
 }
@@ -751,21 +799,23 @@ export function selectTaskRequestSpec(task: YahooTask): YahooRequestSpec {
   return task.request;
 }
 
-// A request rejected before capture is safe to retry under the new owner's
-// validation policy. Never reopen successful observations or business failures.
-export async function retryRejectedYahooTasks(runId: string): Promise<number> {
+// The exclusive owner recovers the run, tasks and their coverage together.
+// A second crash before the next capture must leave a runnable queue.
+export async function recoverYahooQueue(runId: string): Promise<boolean> {
   const db = await sqliteDatabase();
-  return Number(db.prepare(`UPDATE yahoo_tasks SET status='pending', issue=NULL, terminal=NULL
-    WHERE run_id=? AND status='failed' AND terminal='transport-rejected' AND NOT EXISTS (
-      SELECT 1 FROM yahoo_captures c WHERE c.run_id=yahoo_tasks.run_id AND c.task_key=yahoo_tasks.task_key
-    )`).run(runId).changes);
-}
-
-export async function resetRunningYahooTasks(runId: string): Promise<void> {
-  const db = await sqliteDatabase();
-  db.prepare(
-    "UPDATE yahoo_tasks SET status = 'pending', issue = 'recovered after interrupted run', updated_at = CURRENT_TIMESTAMP WHERE run_id = ? AND status = 'running'"
-  ).run(runId);
+  return withSqliteTransaction(db, () => {
+    const changed = db.prepare(`UPDATE yahoo_tasks SET status='pending', issue=NULL, terminal=NULL
+      WHERE run_id=? AND (status='running' OR (
+        status='failed' AND terminal='transport-rejected' AND NOT EXISTS (
+          SELECT 1 FROM yahoo_captures c WHERE c.run_id=yahoo_tasks.run_id AND c.task_key=yahoo_tasks.task_key
+        ))) RETURNING scope_key,dataset,variant`).all(runId);
+    if (!db.prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND status='pending' LIMIT 1").get(runId))
+      return false;
+    db.prepare(`UPDATE yahoo_runs SET status='running', finished_at=NULL, updated_at=CURRENT_TIMESTAMP
+      WHERE id=? AND status IN ('partial','failed','success')`).run(runId);
+    for (const row of changed) refreshCoverage(db, runId, row.scope_key, row.dataset, row.variant);
+    return true;
+  });
 }
 
 export async function yahooDigestAlreadySeen(

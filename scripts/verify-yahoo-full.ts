@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { CATALOG_VERSION } from "../src/providers/yahoo-catalog.js";
+import { seriesAudit } from "./yahoo-verifier-series.js";
+import { registrySummary } from "../src/storage/yahoo-registry.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -74,16 +77,19 @@ async function verify(copy: ReturnType<typeof snapshot>) {
   const run: any = runId ? db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId)
     : db.prepare("SELECT * FROM yahoo_runs ORDER BY started_at DESC,id DESC LIMIT 1").get();
   if (!run) throw new Error("no Yahoo run found");
+  if (run.catalog_version !== CATALOG_VERSION)
+    throw new Error(`Unsupported Yahoo catalog version ${run.catalog_version}, expected ${CATALOG_VERSION}`);
   const id = String(run.id);
   const tasks: any[] = db.prepare("SELECT * FROM yahoo_tasks WHERE run_id=?").all(id);
   const coverage: any[] = db.prepare("SELECT * FROM yahoo_coverage WHERE run_id=? ORDER BY scope_key,dataset,variant").all(id);
-  const captures = db.prepare("SELECT id FROM yahoo_captures WHERE run_id=? ORDER BY fetched_at,id").all(id);
+  const captures = db.prepare("SELECT id FROM yahoo_captures WHERE run_id=? ORDER BY rowid").all(id);
   const get = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
   const leaves = db.prepare("SELECT * FROM yahoo_leaves WHERE run_id=? AND capture_id=? ORDER BY pointer");
   const blockers: string[] = [];
   const limits: string[] = [];
   const manifest = JSON.parse(run.manifest_json);
-  const audit = businessAudit(manifest, Date.parse(run.started_at), tasks, blockers);
+  const normalized = seriesAudit(db, id, manifest, tasks, blockers);
+  const audit = businessAudit(manifest, Date.parse(run.started_at), tasks, blockers, normalized.ambiguous);
   const byKey = new Map(tasks.map(t => [t.task_key, t]));
   const attempts = tasks.reduce((sum, task) => sum + task.attempts, 0);
   if (attempts !== run.requests_used || (run.max_requests != null && attempts > run.max_requests))
@@ -128,10 +134,10 @@ async function verify(copy: ReturnType<typeof snapshot>) {
       g.count++;
       g.expected += expected;
       g.actual += rows.length;
-      g.earliest ??= c.fetched_at;
-      g.latest = c.fetched_at;
+      if (!g.earliest || g.earliest > c.fetched_at) g.earliest = c.fetched_at;
+      if (!g.latest || g.latest < c.fetched_at) g.latest = c.fetched_at;
       if (c.http_status >= 200 && c.http_status < 300) {
-        g.success = c.fetched_at;
+        if (!g.success || g.success < c.fetched_at) g.success = c.fetched_at;
         if (c.dynamic && c.dataset === "dynamic" && t.status === "complete") dynamic2xx++;
       }
       const q = JSON.parse(c.query_json);
@@ -139,8 +145,10 @@ async function verify(copy: ReturnType<typeof snapshot>) {
       if (!c.dataset.startsWith("discovery-") && (t.method !== c.method || t.path !== c.path ||
           t.body_text !== c.request_body || t.query_json !== JSON.stringify(q))) fail("capture request mismatch");
       audit.observe(t, c, fail);
+      normalized.observe(t, c, fail);
     }
-  } finally { await mcp.close(); }
+    await normalized.finish(mcp);
+  } catch (error) { blockers.push(String(error)); } finally { await mcp.close(); }
   const total = db.prepare("SELECT COUNT(*) n FROM yahoo_leaves WHERE run_id=?").get(id)!.n;
   if (actualLeaves !== total) blockers.push("orphan leaf rows");
   for (const t of tasks) {
@@ -166,11 +174,14 @@ async function verify(copy: ReturnType<typeof snapshot>) {
   }
   const datasets = db.prepare(`SELECT dataset,status,COUNT(*) tasks,SUM(leaf_count) leaves,SUM(bytes) bytes,
     SUM(request_count) requests FROM yahoo_coverage WHERE run_id=? GROUP BY dataset,status ORDER BY dataset,status`).all(id);
+  const series=registrySummary(db,id);
+  if(series.conflicts || series.templates.drift || series.templates.unparsed || series.capabilities.degraded)
+    limits.push("series conflicts, template drift or degraded coverage");
   const exitCode = blockers.length ? 1 : limits.length ? 2 : 0;
   return { status: ["complete", "blocked", "limited"][exitCode], exitCode, runId: id, dbPath,
     catalogVersion: run.catalog_version, requestsUsed: run.requests_used, bytesUsed: run.bytes_used, taskCounts,
     sqlite: { captures: captures.length, attempts, archivedBytes: archived, expectedLeaves, actualLeaves }, mcp: mcp.stats,
-    symbols, screeners, discovery, datasets, blockers, limits, liveReport };
+    symbols, screeners, discovery, series, datasets, blockers, limits, liveReport };
 }
 
 const copy = snapshot(dbPath);

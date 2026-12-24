@@ -258,7 +258,7 @@ export async function getProfile(symbol: string) {
 export async function getFinancials(symbol: string, statementType?: string, periodType?: string, limit = 8) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
-  const cond = ["instrument_id = ?"];
+  const cond = ["instrument_id = ?", "(unverified_yahoo_revenue IS NULL OR value IS NOT NULL)"];
   const params: any[] = [inst.id];
   if (statementType) { cond.push("statement_type = ?"); params.push(statementType.toUpperCase()); }
   if (periodType) { cond.push("period_type = ?"); params.push(periodType.toUpperCase()); }

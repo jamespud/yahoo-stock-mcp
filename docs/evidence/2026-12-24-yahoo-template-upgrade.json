@@ -1,0 +1,187 @@
+{
+  "dateUtc": "2026-12-24",
+  "baseline": "1963b48 with preexisting Yahoo v3.2 worktree edits",
+  "node": "22.22.0",
+  "catalog": "2026-12-24.v4",
+  "scope": "Local isolated databases, anonymous Yahoo requests through configured proxy, live and offline results kept separate. No production writes, remote Actions rerun or Quant suite.",
+  "offlineQueueReplay": {
+    "templates": 13,
+    "uniqueIds": 1370,
+    "requestedKeys": 3559,
+    "valuedKeys": 1519,
+    "symbols": 8,
+    "latest": 18261,
+    "additionalHistory": 3506,
+    "combined": 21767,
+    "shares": 7319
+  },
+  "providerCanary": "PASS",
+  "templateCanary": {
+    "daily": {
+      "layouts": 13,
+      "keys": 3559,
+      "added": [],
+      "missing": 0,
+      "changed": [],
+      "symbols": {
+        "AAPL": {
+          "valued": 6,
+          "observations": 504,
+          "backfill": 0
+        }
+      },
+      "errors": []
+    },
+    "weeklyPlanRunManually": {
+      "layouts": 13,
+      "keys": 3559,
+      "added": [],
+      "missing": 0,
+      "changed": [],
+      "symbols": {
+        "AAPL": {
+          "valued": 6,
+          "observations": 504,
+          "backfill": 0
+        },
+        "JPM": {
+          "valued": 5,
+          "observations": 766,
+          "backfill": 0
+        },
+        "BRK-B": {
+          "valued": 6,
+          "observations": 1887,
+          "backfill": 0
+        },
+        "MSFT": {
+          "valued": 6,
+          "observations": 800,
+          "backfill": 0
+        },
+        "PLD": {
+          "valued": 6,
+          "observations": 517,
+          "backfill": 0
+        },
+        "0700.HK": {
+          "valued": 6,
+          "observations": 994,
+          "backfill": 0
+        },
+        "7203.T": {
+          "valued": 6,
+          "observations": 566,
+          "backfill": 0
+        },
+        "BABA": {
+          "valued": 6,
+          "observations": 1542,
+          "backfill": 0
+        }
+      },
+      "errors": []
+    },
+    "monthlyPlanRunManuallyAsOf2026_12_01": {
+      "layouts": 13,
+      "keys": 3559,
+      "added": [],
+      "missing": 0,
+      "changed": [],
+      "symbols": {
+        "AAPL": {
+          "valued": 6,
+          "observations": 481,
+          "backfill": 0
+        },
+        "JPM": {
+          "valued": 5,
+          "observations": 743,
+          "backfill": 0
+        },
+        "BRK-B": {
+          "valued": 6,
+          "observations": 1864,
+          "backfill": 0
+        },
+        "MSFT": {
+          "valued": 664,
+          "observations": 3988,
+          "backfill": 702
+        },
+        "PLD": {
+          "valued": 6,
+          "observations": 494,
+          "backfill": 0
+        },
+        "0700.HK": {
+          "valued": 6,
+          "observations": 971,
+          "backfill": 0
+        },
+        "7203.T": {
+          "valued": 6,
+          "observations": 542,
+          "backfill": 0
+        },
+        "BABA": {
+          "valued": 6,
+          "observations": 1518,
+          "backfill": 0
+        }
+      },
+      "errors": []
+    }
+  },
+  "liveDiscovery": {
+    "pages": 4,
+    "sharedAssets": 17,
+    "templateDefinitions": 3224,
+    "embeddedKeys": 1517,
+    "persistedSourceBodies": 0,
+    "requests": 56,
+    "complete": 43,
+    "limited": 9,
+    "limitations": "8 ancillary HTTP 404/405 and one earnings-event response without usable business data."
+  },
+  "liveCLI": {
+    "symbol": "JPM",
+    "strategy": "full",
+    "includeDiscovery": false,
+    "requestCaps": [
+      98,
+      185,
+      245
+    ],
+    "finalStatus": "paused",
+    "at98Requests": {
+      "beforeQueueChange": 369,
+      "afterQueueChange": 1049,
+      "unit": "valued keys including legacy and shares"
+    },
+    "seriesTasks": {
+      "complete": 214,
+      "limited": 3
+    },
+    "templateKeysWithValues": 700,
+    "templateObservations": 2875,
+    "templateBackfilled": 440,
+    "differentFromResearchRows": 0,
+    "sqliteQuickCheck": "ok",
+    "foreignKeyErrors": 0,
+    "limits": "Other datasets and optional trailing balances not exhausted."
+  },
+  "liveStdioMcp": {
+    "tool": "get_yahoo_series",
+    "observations": "2025 annual, restated, USD",
+    "JPM": {
+      "EQT07": 181847000000,
+      "EQ2CG": 182447000000
+    },
+    "BRK-B": {
+      "EQT07": 410522000000,
+      "EQ2CG": 371444000000
+    },
+    "AAPL_shares_out": 471
+  }
+}

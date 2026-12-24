@@ -686,8 +686,10 @@ await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable
   });
 
   const fullIncome = {
-    EQ2CG_12M: [restated(478834000000, "12M")],
-    EQ2CG_3M: [restated(114477000000, "3M")],
+    EQT07_12M: [restated(478834000000, "12M")],
+    EQT07_3M: [restated(114477000000, "3M")],
+    EQ2CG_12M: [restated(475000000000, "12M")],
+    EQ2CG_3M: [restated(111000000000, "3M")],
     annualNetIncome: [reported(100000000)],
     quarterlyNetIncome: [reported(250000)],
   };
@@ -770,7 +772,12 @@ await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable
       "SELECT COUNT(*) c FROM financial_statements WHERE instrument_id = ? AND source = 'yahoo'"
     ).get(fullInstrument.id).c;
     assert.equal(yahooRows(), 4);
+    db.prepare("UPDATE financial_statements SET unverified_yahoo_revenue='999', value=NULL WHERE instrument_id=? AND field_name='Total Revenue'").run(fullInstrument.id);
+    const hidden:any=await querySvc.getFinancials("REVFULL","INCOME","ANNUAL",8);
+    assert.equal(hidden.periods[0].fields["Total Revenue"],undefined);
     await runSync("REVFULL");
+    const refreshed:any=await querySvc.getFinancials("REVFULL","INCOME","ANNUAL",8);
+    assert.equal(Number(refreshed.periods[0].fields["Total Revenue"]),478834000000);
     assert.equal(yahooRows(), 4, "repeat sync keeps one annual and one quarterly revenue plus net-income rows");
 
     const annualResult = await runSync("REVANNUAL");
