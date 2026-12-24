@@ -1,0 +1,47 @@
+import { createHash } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { withSqliteTransaction } from "./sqlite.js";
+import type { Capture } from "../providers/yahoo-contracts.js";
+
+export interface ObjectRef {
+  digest: string;
+  bytes: number;
+  kind: "body" | "empty" | "evidence" | "error";
+}
+
+export function objectKind(capture: Capture): ObjectRef["kind"] {
+  if (capture.status === 200 && capture.byteLength === 0) return "empty";
+  if (capture.status === 200) return "body";
+  if (capture.byteLength === 0) return "evidence";
+  return "evidence";
+}
+
+export async function stageObject(root: string, capture: Capture): Promise<ObjectRef> {
+  const digest = createHash("sha256").update(capture.bodyText, "utf8").digest("hex");
+  const bytes = Buffer.byteLength(capture.bodyText, "utf8");
+  const kind = objectKind(capture);
+  const dir = resolve(root, "objects");
+  mkdirSync(dir, { recursive: true });
+  const finalPath = join(dir, `${digest}.gz`);
+  const tempPath = join(dir, `${digest}.gz.tmp-${randomUUID()}`);
+  writeFileSync(tempPath, gzipSync(capture.bodyText, { level: 9 }));
+  renameSync(tempPath, finalPath);
+  return { digest, bytes, kind };
+}
+
+export async function readBody(db: any, runId: string, captureId: string): Promise<Buffer> {
+  const row = db.prepare(
+    `SELECT o.digest, o.root_path FROM yahoo_capture_refs r
+     JOIN yahoo_objects o ON o.digest = r.object_digest
+     WHERE r.run_id = ? AND r.capture_id = ?`
+  ).get(runId, captureId);
+  if (!row) throw new Error(`DIGEST missing object ref for ${runId}/${captureId}`);
+  const path = join(resolve(row.root_path, "objects"), `${row.digest}.gz`);
+  const text = gunzipSync(readFileSync(path)).toString("utf8");
+  const digest = createHash("sha256").update(text, "utf8").digest("hex");
+  if (digest !== String(row.digest)) throw new Error(`DIGEST mismatch for ${runId}/${captureId}`);
+  return Buffer.from(text, "utf8");
+}
