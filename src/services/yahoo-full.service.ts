@@ -818,7 +818,7 @@ export function validateManifest(value: unknown): Manifest {
   const out: Manifest = {};
   const allowed = new Set([
     "symbols", "regions", "universe", "queries", "screens", "sectors", "industries", "lang", "includeDiscovery",
-    "maxRequests", "maxBytes", "streamSeconds", "fullHistory", "strategy",
+    "maxRequests", "maxBytes", "streamSeconds", "fullHistory", "strategy", "probeMarkets", "depth", "priority", "datasets", "outputs", "from", "to",
   ]);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) throw new Error(`unknown manifest field: ${key}`);
@@ -861,6 +861,46 @@ export function validateManifest(value: unknown): Manifest {
     if (typeof input.includeDiscovery !== "boolean") throw new Error("manifest.includeDiscovery must be boolean");
     out.includeDiscovery = input.includeDiscovery;
   }
+  if (input.probeMarkets !== undefined) {
+    const probeMarkets = stringArray("probeMarkets");
+    if (!probeMarkets?.length) throw new Error("manifest.probeMarkets must contain at least one market");
+    out.probeMarkets = probeMarkets.map((market) => market.toUpperCase());
+  }
+  if (input.depth !== undefined) {
+    if (typeof input.depth !== "number" || !Number.isInteger(input.depth) || input.depth < 0 || input.depth > 4)
+      throw new Error("manifest.depth must be an integer between 0 and 4");
+    out.depth = input.depth as Manifest["depth"];
+  }
+  if (input.priority !== undefined) {
+    if (typeof input.priority !== "number" || !Number.isInteger(input.priority))
+      throw new Error("manifest.priority must be an integer");
+    out.priority = input.priority;
+  }
+  if (input.datasets !== undefined) {
+    const datasets = stringArray("datasets");
+    if (!datasets?.length) throw new Error("manifest.datasets must contain at least one dataset");
+    out.datasets = datasets;
+  }
+  if (input.outputs !== undefined) {
+    const outputs = stringArray("outputs");
+    if (!outputs?.length) throw new Error("manifest.outputs must contain at least one output");
+    for (const output of outputs) {
+      if (output !== "archive" && output !== "standard" && output !== "analytics")
+        throw new Error("manifest.outputs may contain only archive, standard or analytics");
+    }
+    out.outputs = outputs as Manifest["outputs"];
+  }
+  for (const key of ["from", "to"] as const) {
+    if (input[key] !== undefined) {
+      const value = input[key];
+      if (typeof value !== "string" || !value.trim()) throw new Error(`manifest.${key} must be a non-empty string`);
+      const parsed = Date.parse(value.trim());
+      if (Number.isNaN(parsed)) throw new Error(`manifest.${key} is not a valid date`);
+      out[key] = value.trim();
+    }
+  }
+  if (out.from && out.to && Date.parse(out.from) > Date.parse(out.to))
+    throw new Error("manifest.from is later than manifest.to");
   for (const key of ["maxRequests", "maxBytes", "streamSeconds"] as const) {
     if (input[key] !== undefined) {
       const n = Number(input[key]);

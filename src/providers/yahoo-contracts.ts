@@ -8,6 +8,13 @@ export interface Manifest {
   symbols?: string[];
   regions?: string[];
   universe?: string[];
+  probeMarkets?: string[];
+  depth?: 0 | 1 | 2 | 3 | 4;
+  priority?: number;
+  datasets?: string[];
+  outputs?: ("archive" | "standard" | "analytics")[];
+  from?: string;
+  to?: string;
   queries?: string[];
   screens?: string[];
   sectors?: string[];
