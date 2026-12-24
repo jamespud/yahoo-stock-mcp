@@ -693,19 +693,6 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       }
     }
     if (status === "complete") {
-      if (task.dataset === "quote") {
-        const quoteData = jsonOf(capture);
-        const quoteRegion = quoteData?.quoteResponse?.result?.[0]?.region;
-        const alreadyHasRegion = (manifest.regions ?? []).some((r) => r.toUpperCase() === String(quoteRegion).toUpperCase());
-        if (typeof quoteRegion === "string" && quoteRegion.trim() && !alreadyHasRegion) {
-          const regionManifest: Manifest = {
-            regions: [quoteRegion],
-            lang: manifest.lang ?? "en-US",
-            includeDiscovery: false,
-          };
-          children.push(...buildCatalogTasks(regionManifest, now()));
-        }
-      }
       if (task.dataset === "options" && task.variant === "root") children.push(...optionExpiryChildren(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = await (task.dataset === "screener" ? screenPage : searchPage)(runId, task, jsonOf(capture));

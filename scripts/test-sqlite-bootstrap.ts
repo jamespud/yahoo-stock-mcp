@@ -66,6 +66,8 @@ const EXPECTED_TABLES = [
   "yahoo_input_objects",
   "yahoo_inputs",
   "yahoo_leaves",
+  "yahoo_member_versions",
+  "yahoo_members",
   "yahoo_objects",
   "yahoo_observations",
   "yahoo_partition_rows",
@@ -77,6 +79,7 @@ const EXPECTED_TABLES = [
   "yahoo_sync_modes",
   "yahoo_tasks",
   "yahoo_template_versions",
+  "yahoo_versions",
   "yahoo_work_captures",
   "yahoo_work_claims",
   "yahoo_work_consumers",
@@ -130,13 +133,13 @@ try {
   const applied = applySqliteMigrations(conn);
 
   await check("baseline applies all migrations", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0013_yahoo_objects", "0015_yahoo_inputs", "0016_yahoo_generations"]);
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0015_yahoo_inputs", "0016_yahoo_generations"]);
   });
 
-  await check("terminal schema exposes 61 canonical market, Yahoo and Alpha tables", () => {
+  await check("terminal schema exposes 64 canonical market, Yahoo and Alpha tables", () => {
     const names = tableNames(conn).filter((n) => n !== "schema_migrations");
     assert.deepEqual(names, EXPECTED_TABLES, `table set mismatch: ${names.join(",")}`);
-    assert.equal(names.length, 61);
+    assert.equal(names.length, 64);
   });
 
   await check("schema_migrations records version, name, checksum", () => {
@@ -152,7 +155,7 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 13);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 15);
   });
 
   await check("upgrade quarantines only prior Yahoo restated Total Revenue", () => {
@@ -186,7 +189,7 @@ try {
         "(instrument_id, statement_type, period_type, period_end, field_name, value, currency, source) " +
         "VALUES (1, 'INCOME', 'ANNUAL', '2025-12-31', 'Total Revenue', 123.4500, 'USD', 'yahoo')"
       ).run();
-      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0013_yahoo_objects", "0015_yahoo_inputs", "0016_yahoo_generations"]);
+      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0015_yahoo_inputs", "0016_yahoo_generations"]);
       assert.deepEqual(applySqliteMigrations(legacy), []);
       const legacyRow: any = legacy.db.prepare(
         "SELECT value, currency, value_basis FROM financial_statements WHERE field_name = 'Total Revenue'"
