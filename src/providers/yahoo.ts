@@ -735,36 +735,38 @@ export async function fetchYahooIntradayBars(
   from?: string,
   to?: string
 ): Promise<IntradayBar[]> {
-  const secPerPoint = SECONDS_PER_POINT[interval];
+  const day = 86400;
   const end = to
-    ? Math.floor(new Date(to + "T00:00:00Z").getTime() / 1000) + 86400
+    ? Date.parse(to + "T00:00:00Z") / 1000 + day
     : Math.floor(Date.now() / 1000);
-  const start = from
-    ? Math.floor(new Date(from + "T00:00:00Z").getTime() / 1000)
-    : end - 7 * 24 * 3600; // default: last 7 days
+  const start = from ? Date.parse(from + "T00:00:00Z") / 1000 : end - 7 * day;
   const out = new Map<string, IntradayBar>();
   let cur = start;
-  const CHUNK = 1500;
   while (cur < end) {
+    // Yahoo accepts eight days at 1m. Keep an entire sync in one request:
+    // starting inside a trading session can zero the first volume. Longer
+    // windows request a day of context but only consume the new slice.
     const lo = cur;
-    const hi = Math.min(lo + CHUNK * secPerPoint, end);
-    const url = `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&period1=${lo}&period2=${hi}&includePrePost=false`;
+    const requestStart = Math.max(start, lo - day);
+    const hi = Math.min(requestStart + 8 * day, end);
+    const url = `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&period1=${requestStart}&period2=${hi}&includePrePost=false`;
     const resp = await httpJson<any>(url);
-    if (resp.chart?.error) throw new Error(`yahoo chart: ${resp.chart.error.description}`);
-    if (!resp.chart || !Array.isArray(resp.chart.result) || !resp.chart.result[0]) {
+    if (resp?.chart?.error) throw new Error(`yahoo chart: ${resp.chart.error.description}`);
+    const res = Array.isArray(resp?.chart?.result) ? resp.chart.result[0] : null;
+    if (!res || typeof res !== "object" || Array.isArray(res)) {
       throw new Error("yahoo chart: missing result");
     }
-    const res = resp.chart.result[0];
     const timestamps = res.timestamp ?? [];
     if (!Array.isArray(timestamps)) throw new Error("yahoo chart: invalid timestamps");
-    const q = res.indicators?.quote?.[0];
-    if (timestamps.length > 0 && (!q || typeof q !== "object")) {
-      throw new Error("yahoo chart: missing quote");
+    const quotes = res.indicators?.quote;
+    const q = Array.isArray(quotes) ? quotes[0] : null;
+    if (timestamps.length && (!Array.isArray(q?.close) || q.close.length !== timestamps.length)) {
+      throw new Error("yahoo chart: missing or misaligned quote close array");
     }
     for (let i = 0; i < timestamps.length; i++) {
       const ts = timestamps[i];
       if (!Number.isSafeInteger(ts) || ts < lo || ts >= hi) continue;
-      const close = q.close?.[i];
+      const close = q.close[i];
       if (typeof close !== "number" || !Number.isFinite(close)) continue;
       const key = new Date(ts * 1000).toISOString().slice(0, 19) + "Z";
       out.set(key, {

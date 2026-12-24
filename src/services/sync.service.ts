@@ -28,7 +28,7 @@ import {
   fetchYahooOptions,
   fetchYahooSummary,
 } from "../providers/yahoo.js";
-import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, IntradayBar, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
+import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
 
 interface InstrumentRow {
   id: number;
@@ -856,9 +856,9 @@ async function syncInvestingCalendar(instrument: InstrumentRow, nextEarningsDate
 
 /** Sync intraday bars into intraday_bars (Yahoo chart API). */
 async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInterval, days = 7): Promise<number> {
-  const today = new Date().toISOString().slice(0, 10);
   const from = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-  const bars: IntradayBar[] = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from, today);
+  // An explicit end date includes its entire UTC day. Stop at now for a live sync.
+  const bars = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from);
   if (!bars.length) return 0;
   const intradayCols = "instrument_id, ts, bar_interval, open, high, low, close, volume, source";
   const intradayUpd = upsertUpdates(["open", "high", "low", "close", "volume"]);

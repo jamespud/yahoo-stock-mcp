@@ -49,7 +49,6 @@ const INTRADAY_END = Math.floor(
 const INTRADAY_START = INTRADAY_END - 7 * 86400;
 const dateFromSeconds = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
 const INTRADAY_FROM = dateFromSeconds(INTRADAY_START);
-const INTRADAY_TO = dateFromSeconds(INTRADAY_END - 86400);
 
 function revenueDetail(fields: Awaited<ReturnType<typeof fetchYahooFundamentals>>): string {
   return (["ANNUAL", "QUARTERLY"] as const).map((periodType) => {
@@ -66,6 +65,7 @@ function revenueDetail(fields: Awaited<ReturnType<typeof fetchYahooFundamentals>
 }
 
 async function independentIntradayReference(
+  symbol: string,
   interval: "1m" | "5m",
   start: number,
   end: number
@@ -77,7 +77,7 @@ async function independentIntradayReference(
     includePrePost: "false",
   });
   const raw = await httpJson<any>(
-    `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(SYMBOL)}?${params.toString()}`
+    `${CHART_HOST}/v8/finance/chart/${encodeURIComponent(symbol)}?${params.toString()}`
   );
   if (raw.chart?.error) throw new Error(`Yahoo reference chart error: ${raw.chart.error.description}`);
   const result = raw.chart?.result?.[0];
@@ -173,14 +173,18 @@ await check("yahoo.fundamentals", async () => {
   return `rows=${fields.length} INCOME=${counts.INCOME} BALANCE=${counts.BALANCE} CASHFLOW=${counts.CASHFLOW} ${revenueDetail(fields)}`;
 });
 
-for (const interval of ["1m", "5m"] as const) {
-  await check(`yahoo.intraday.${interval}`, async () => {
-    const reference = await independentIntradayReference(interval, INTRADAY_START, INTRADAY_END);
-    const actual = await fetchYahooIntradayBars(SYMBOL, interval, INTRADAY_FROM, INTRADAY_TO);
-    assertIntradayParity(reference, actual);
-    return `contract=pass reference=${reference.length} actual=${actual.length} ` +
-      `first=${actual[0].ts} last=${actual.at(-1)!.ts}`;
-  });
+for (const symbol of [SYMBOL, "0700.HK"]) {
+  for (const interval of ["1m", "5m"] as const) {
+    await check(`yahoo.intraday.${interval}.${symbol}`, async () => {
+      const reference = await independentIntradayReference(symbol, interval, INTRADAY_START, INTRADAY_END);
+      // Exercise the live sync window, comparing only the seven completed UTC days.
+      const live = await fetchYahooIntradayBars(symbol, interval, INTRADAY_FROM);
+      const actual = live.filter((bar) => Date.parse(bar.ts) < INTRADAY_END * 1000);
+      assertIntradayParity(reference, actual);
+      return `contract=pass reference=${reference.length} actual=${actual.length} live=${live.length} ` +
+        `first=${actual[0].ts} last=${actual.at(-1)!.ts}`;
+    });
+  }
 }
 
 await check("yahoo.options", async () => {

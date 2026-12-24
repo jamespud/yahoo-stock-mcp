@@ -20,101 +20,81 @@ async function withYahooMock<T>(run: (agent: MockAgent) => Promise<T>): Promise<
 }
 
 const INTERVALS = ["1m", "5m", "15m", "30m", "60m"] as const;
-const SECONDS_PER_POINT = { "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600 } as const;
+const DAY = 86400;
+
+function chart(timestamp: number[], quote: object) {
+  return { chart: { result: [{ timestamp, indicators: { quote: [quote] } }], error: null } };
+}
 
 async function checkIntradayPagination() {
-  const from = "2026-12-16";
-  const to = "2026-12-23";
-  const start = Date.UTC(2026, 11, 16) / 1000;
-  const end = Date.UTC(2026, 11, 24) / 1000;
-  const tail = Date.UTC(2026, 11, 22, 21) / 1000;
-
+  const start = Date.UTC(2026, 11, 1) / 1000;
+  const boundary = start + 8 * DAY;
+  const end = start + 23 * DAY;
   for (const interval of INTERVALS) {
     await withYahooMock(async (agent) => {
-      const pool = agent.get("https://query1.finance.yahoo.com");
       const pages: Array<[number, number]> = [];
-      const expected = new Map<number, number>();
-      const seconds = SECONDS_PER_POINT[interval];
-
-      pool
-        .intercept({
-          path: (path: string) => path.startsWith("/v8/finance/chart/PAGE"),
-          method: "GET",
-        })
-        .reply((opts: any) => {
-          const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
-          const lo = Number(url.searchParams.get("period1"));
-          const hi = Number(url.searchParams.get("period2"));
-          const pageIndex = pages.length;
-          pages.push([lo, hi]);
-
-          const emptyPage = interval === "1m" && pageIndex === 2;
-          const points: Array<[number, number | null, number]> = emptyPage
-            ? []
-            : [
-                [hi, 9001, 0],
-                [lo + 60, 10 + pageIndex, 1],
-                [lo - 1, 9002, 2],
-                [lo + 62, null, 3],
-                [lo + 60, 11 + pageIndex, 4],
-                [tail, 5000 + pageIndex, 5],
-              ];
-
-          for (const [ts, close] of points) {
-            if (Number.isSafeInteger(ts) && ts >= lo && ts < hi && close != null && Number.isFinite(close)) {
-              expected.set(ts, close);
-            }
-          }
-
-          const close = points.map((x) => x[1]);
-          const body = {
-            chart: {
-              result: [
-                {
-                  meta: { symbol: "PAGE" },
-                  timestamp: points.map((x) => x[0]),
-                  indicators: {
-                    quote: [
-                      {
-                        open: points.map((x, i) => (x[1] == null ? null : 1 + i)),
-                        high: points.map((x, i) => (x[1] == null ? null : 2 + i)),
-                        low: points.map((x, i) => (x[1] == null ? null : 3 + i)),
-                        close,
-                        volume: points.map((x, i) => (x[1] == null ? null : 100 + i)),
-                      },
-                    ],
-                  },
-                },
-              ],
-              error: null,
-            },
-          };
-          return {
-            statusCode: 200,
-            data: JSON.stringify(body),
-            responseOptions: { headers: { "content-type": "application/json" } },
-          };
-        })
-        .persist();
-
-      const bars = await fetchYahooIntradayBars("PAGE", interval, from, to);
-      const expectedPages = Math.ceil((end - start) / (1500 * seconds));
-      assert.equal(pages.length, expectedPages, `${interval} page count`);
-      assert.deepEqual(
-        pages.map(([lo]) => lo),
-        [start, ...pages.slice(0, -1).map(([, hi]) => hi)],
-        `${interval} page lower bounds advance by requested upper bounds`
-      );
-      assert.equal(pages.at(-1)?.[1], end, `${interval} final page uses exclusive next-day bound`);
-      assert.deepEqual(
-        bars.map((x) => [Date.parse(x.ts) / 1000, x.close]),
-        [...expected.entries()].sort((a, b) => a[0] - b[0]),
-        `${interval} bars are filtered, deduplicated, and sorted`
-      );
+      const replies = [
+        chart([end - 60, start + 120, start - 1, boundary, start, start, start, start + 60],
+          { close: [999, 12, 999, 999, 9, 10, null, 11], volume: [0, 120, 0, 0, 90, 100, 0, 110] }),
+        // Yahoo zeroes the first volume of a request. The leading day must be discarded.
+        chart([boundary - 60, boundary], { close: [999, 13], volume: [0, 130] }),
+        chart([], {}),
+        chart([end - 60, end], { close: [14, 999], volume: [140, 0] }),
+      ];
+      agent.get("https://query1.finance.yahoo.com")
+        .intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/PAGE") })
+        .reply(({ path }) => {
+          const params = new URL(path, "https://query1.finance.yahoo.com").searchParams;
+          pages.push([Number(params.get("period1")), Number(params.get("period2"))]);
+          return httpJsonReply(replies[pages.length - 1] ?? chart([], {}));
+        }).persist();
+      const bars = await fetchYahooIntradayBars("PAGE", interval, "2026-12-01", "2026-12-23");
+      assert.deepEqual(pages, [
+        [start, boundary], [boundary - DAY, start + 15 * DAY],
+        [start + 14 * DAY, start + 22 * DAY], [start + 21 * DAY, end],
+      ], interval);
+      assert.deepEqual(bars.map((x) => [Date.parse(x.ts) / 1000, x.close, x.volume]), [
+        [start, 10, 100], [start + 60, 11, 110], [start + 120, 12, 120],
+        [boundary, 13, 130], [end - 60, 14, 140],
+      ], interval);
     });
   }
+  console.log("  ok  long windows preserve volume across overlapping pages and empty sessions");
+}
 
-  console.log("  ok  intraday advances by requested bounds");
+async function checkSessionVolume() {
+  const open = Date.parse("2026-12-21T01:30:00Z") / 1000;
+  const afternoon = Date.parse("2026-12-21T05:00:00Z") / 1000;
+  await withYahooMock(async (agent) => {
+    agent.get("https://query1.finance.yahoo.com")
+      .intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/0700.HK") })
+      .reply(({ path }) => {
+        const params = new URL(path, "https://query1.finance.yahoo.com").searchParams;
+        const lo = Number(params.get("period1"));
+        const hi = Number(params.get("period2"));
+        if (lo > afternoon || hi <= afternoon) return httpJsonReply(chart([], {}));
+        return httpJsonReply(chart([afternoon], { close: [349.2], volume: [lo > open ? 0 : 465901] }));
+      }).persist();
+    const bars = await fetchYahooIntradayBars("0700.HK", "1m", "2026-12-17", "2026-12-23");
+    assert.deepEqual(bars.map((bar) => bar.volume), [465901]);
+  });
+  console.log("  ok  a Hong Kong afternoon session keeps its opening volume");
+}
+
+async function checkMalformedPage() {
+  const ts = Date.UTC(2026, 11, 1) / 1000;
+  for (const invalid of [chart([ts], {}), chart([ts], { close: "1" }), chart([ts, ts + 60], { close: [10] }),
+    { chart: { result: [true] } }, { chart: { result: null } }]) {
+    await withYahooMock(async (agent) => {
+      const pool = agent.get("https://query1.finance.yahoo.com");
+      const path = (p: string) => p.startsWith("/v8/finance/chart/BAD");
+      pool.intercept({ path }).reply(200, chart([ts], { close: [1] }));
+      pool.intercept({ path }).reply(200, invalid).persist();
+      await assert.rejects(fetchYahooIntradayBars("BAD", "1m", "2026-12-01", "2026-12-09"),
+        /yahoo chart:.*(quote|close|result)/i);
+    });
+  }
+  console.log("  ok  malformed second pages reject the entire intraday request");
 }
 
 function yahooFundamentalsResult(series: Record<string, any[]>) {
@@ -376,6 +356,8 @@ function checkCanaryAssertions() {
 }
 
 try {
+  await checkMalformedPage();
+  await checkSessionVolume();
   await checkIntradayPagination();
   checkRevenueSelection();
   await checkNewsLimits();
