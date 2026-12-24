@@ -1,7 +1,13 @@
 import type { SqliteConnection } from "../storage/database.js";
 import { freezeInput, type InputManifest } from "../storage/yahoo-input.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
-import { parseYahooFundamentalsResponse } from "../providers/yahoo.js";
+import {
+  parseYahooFundamentalsResponse,
+  extractRatiosFromSummary,
+  extractDividendsFromSummary,
+  extractInstitutionalHolders,
+  yahooNum,
+} from "../providers/yahoo.js";
 
 export interface ProjectionResult {
   id: string;
@@ -90,6 +96,70 @@ function projectSummary(db: SqliteConnection["db"], data: any): boolean {
     profile.website ?? null,
     id
   );
+  const asOf = new Date().toISOString().slice(0, 10);
+  for (const ratio of extractRatiosFromSummary(result, symbol, asOf)) {
+    if (ratio.value == null || !Number.isFinite(ratio.value)) continue;
+    db.prepare(
+      `INSERT INTO ratios(instrument_id,metric,as_of,value,source) VALUES (?,?,?,?,?)
+       ON CONFLICT(instrument_id,metric,as_of) DO UPDATE SET value=excluded.value, source=excluded.source`
+    ).run(id, ratio.metric, ratio.asOf, String(ratio.value), ratio.source);
+  }
+  for (const dividend of extractDividendsFromSummary(result)) {
+    db.prepare(
+      `INSERT INTO dividends(instrument_id,ex_date,amount,pay_date,ttm_dividend,yield_pct,source)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(instrument_id,ex_date) DO UPDATE SET amount=excluded.amount, pay_date=excluded.pay_date,
+         ttm_dividend=excluded.ttm_dividend, yield_pct=excluded.yield_pct, source=excluded.source`
+    ).run(
+      id,
+      dividend.exDate,
+      String(dividend.amount),
+      dividend.payDate,
+      dividend.ttmDividend == null ? null : String(dividend.ttmDividend),
+      dividend.yieldPct == null ? null : String(dividend.yieldPct),
+      dividend.source
+    );
+  }
+  const fd = result?.financialData ?? {};
+  if (yahooNum(fd.targetMeanPrice) != null) {
+    db.prepare(
+      `INSERT OR REPLACE INTO analyst_forecasts
+       (instrument_id,as_of,consensus,n_buy,n_hold,n_sell,n_estimates,target_high,target_low,target_mean,source)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(
+      id,
+      new Date().toISOString().slice(0, 19).replace("T", " "),
+      fd.recommendationKey ?? null,
+      null,
+      null,
+      null,
+      yahooNum(fd.numberOfAnalystOpinions),
+      yahooNum(fd.targetHighPrice)?.toString() ?? null,
+      yahooNum(fd.targetLowPrice)?.toString() ?? null,
+      yahooNum(fd.targetMeanPrice)?.toString() ?? null,
+      "yahoo"
+    );
+  }
+  for (const holder of extractInstitutionalHolders(result).slice(0, 30)) {
+    db.prepare(
+      `INSERT INTO holders
+       (instrument_id,holding_date,owner_name,shares_held,percent_of_shares,percent_of_portfolio,shares_changed,total_value,source)
+       VALUES (?,?,?,?,?,?,?,?, 'yahoo')
+       ON CONFLICT(instrument_id,holding_date,owner_name,source) DO UPDATE SET
+         shares_held=excluded.shares_held, percent_of_shares=excluded.percent_of_shares,
+         percent_of_portfolio=excluded.percent_of_portfolio, shares_changed=excluded.shares_changed,
+         total_value=excluded.total_value`
+    ).run(
+      id,
+      holder.holdingDate,
+      holder.ownerName,
+      holder.sharesHeld == null ? null : String(holder.sharesHeld),
+      holder.percentOfShares == null ? null : String(holder.percentOfShares),
+      holder.percentOfPortfolio == null ? null : String(holder.percentOfPortfolio),
+      holder.sharesChanged == null ? null : String(holder.sharesChanged),
+      holder.totalValue == null ? null : String(holder.totalValue)
+    );
+  }
   return true;
 }
 
@@ -187,6 +257,76 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: any): bool
   return true;
 }
 
+function projectOptions(db: SqliteConnection["db"], data: any, capture: any): boolean {
+  const result = data?.optionChain?.result?.[0];
+  const symbol = result?.underlyingSymbol ?? (String(capture.scope_key ?? "").startsWith("symbol:") ? String(capture.scope_key).slice(7) : "");
+  if (!result || typeof symbol !== "string" || !symbol.trim()) return false;
+  const instrumentId = ensureInstrument(db, symbol);
+  let count = 0;
+  for (const chain of result.options ?? []) {
+    if (!Number.isFinite(chain?.expirationDate)) continue;
+    const expiration = new Date(Number(chain.expirationDate) * 1000).toISOString().slice(0, 10);
+    for (const [optionType, legs] of [["CALL", chain.calls], ["PUT", chain.puts]] as const) {
+      for (const leg of Array.isArray(legs) ? legs : []) {
+        if (!leg?.contractSymbol || !Number.isFinite(leg.strike)) continue;
+        db.prepare(
+          `INSERT INTO options
+           (instrument_id,contract_symbol,expiration,option_type,strike,last_price,bid,ask,volume,open_interest,
+            implied_vol,in_the_money,currency,source,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'yahoo', CURRENT_TIMESTAMP)
+           ON CONFLICT(instrument_id,contract_symbol,source) DO UPDATE SET
+             expiration=excluded.expiration, option_type=excluded.option_type, strike=excluded.strike,
+             last_price=excluded.last_price, bid=excluded.bid, ask=excluded.ask, volume=excluded.volume,
+             open_interest=excluded.open_interest, implied_vol=excluded.implied_vol,
+             in_the_money=excluded.in_the_money, currency=excluded.currency, updated_at=CURRENT_TIMESTAMP`
+        ).run(
+          instrumentId,
+          String(leg.contractSymbol),
+          expiration,
+          optionType,
+          String(leg.strike),
+          numericText(leg.lastPrice),
+          numericText(leg.bid),
+          numericText(leg.ask),
+          Number.isFinite(leg.volume) ? Math.trunc(Number(leg.volume)) : null,
+          Number.isFinite(leg.openInterest) ? Math.trunc(Number(leg.openInterest)) : null,
+          numericText(leg.impliedVolatility),
+          leg.inTheMoney == null ? null : Number(Boolean(leg.inTheMoney)),
+          leg.currency ?? null
+        );
+        count++;
+      }
+    }
+  }
+  return count > 0 || result.options?.length === 0;
+}
+
+function projectNews(db: SqliteConnection["db"], data: any, capture: any): boolean {
+  const news = Array.isArray(data?.news) ? data.news : [];
+  if (!news.length) return true;
+  const symbol = String(capture.scope_key ?? "").startsWith("symbol:")
+    ? String(capture.scope_key).slice(7).toUpperCase()
+    : null;
+  const instrumentId = symbol ? ensureInstrument(db, symbol) : null;
+  for (const item of news) {
+    const title = typeof item?.title === "string" ? item.title : "";
+    if (!title) continue;
+    const link = typeof item?.link === "string" ? item.link : null;
+    const id = String(item?.uuid ?? link ?? (symbol ?? "") + "|" + title).slice(0, 256);
+    const published = Number.isFinite(item?.providerPublishTime)
+      ? new Date(Number(item.providerPublishTime) * 1000).toISOString()
+      : null;
+    db.prepare(
+      `INSERT OR REPLACE INTO news_articles(id,symbols,title,link,publisher,published_at,news_type)
+       VALUES (?,?,?,?,?,?,?)`
+    ).run(id, symbol, title, link, item?.publisher ?? null, published, item?.type ?? null);
+    if (instrumentId != null) {
+      db.prepare("INSERT OR IGNORE INTO instrument_news(instrument_id,news_id) VALUES (?,?)").run(instrumentId, id);
+    }
+  }
+  return true;
+}
+
 async function projectCapture(db: SqliteConnection["db"], runId: string, capture: any): Promise<boolean> {
   const status = Number(capture.http_status);
   if (status < 200 || status >= 300) return true;
@@ -200,6 +340,8 @@ async function projectCapture(db: SqliteConnection["db"], runId: string, capture
   if (capture.dataset === "quote") return projectQuote(db, data);
   if (capture.dataset === "summary") return projectSummary(db, data);
   if (capture.dataset === "chart") return projectChart(db, data, capture);
+  if (capture.dataset === "options") return projectOptions(db, data, capture);
+  if (capture.dataset === "search") return projectNews(db, data, capture);
   if (capture.dataset === "series" || capture.dataset === "statements") return projectFinancials(db, data, capture);
   return true;
 }
