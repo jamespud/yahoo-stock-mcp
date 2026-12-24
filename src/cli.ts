@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { planYahooFull, resumeYahooFull, runYahooFull, validateManifest } from "./services/yahoo-full.service.js";
+import { execute as executeYahooCommand } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
 import type { Manifest, RunReport } from "./providers/yahoo-contracts.js";
 import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
@@ -453,9 +454,10 @@ async function main() {
           console.log(JSON.stringify(planYahooFull(validated), null, 2));
           break;
         }
-        const report = await runYahooFull(validated, {
+        const executed = await executeYahooCommand(validated, {
           onCreated: id => rememberSelection(targets, { id, full, intraday }),
         });
+        const report = (executed.report ?? executed) as RunReport;
         await printReport(report);
         break;
       }

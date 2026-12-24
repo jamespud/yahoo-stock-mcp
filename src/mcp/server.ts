@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { resolveTargets } from "../services/yahoo-sync-mode.js";
+import { execute as executeYahooCommand } from "../services/yahoo-command.js";
 import { syncOne, syncSectors } from "../services/sync.service.js";
 import {
   catalogForQuery,
@@ -510,7 +511,7 @@ server.tool(
     if (resume) {
       if (strategy !== undefined) throw new Error("strategy cannot be changed on resume");
       if (dryRun) throw new Error("dryRun requires manifest and cannot resume a run");
-      return resumeYahooFull(resume, options);
+      return executeYahooCommand({ resume }, { ...options, dryRun: false });
     }
     if (!manifest) throw new Error("one of manifest or resume is required");
     const validated = validateManifest({
@@ -523,8 +524,7 @@ server.tool(
       const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, validated.symbols, "all");
       validated.symbols = [...new Set(targets.map(target => target.yahooSymbol))];
     }
-    if (dryRun) return planYahooFull(validated);
-    return runYahooFull(validated, options);
+    return executeYahooCommand(validated, { ...options, dryRun });
   })
 );
 

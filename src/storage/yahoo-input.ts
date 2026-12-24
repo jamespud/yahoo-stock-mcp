@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SqliteConnection } from "./database.js";
-import { withTransaction } from "./database.js";
+import { withSqliteTransaction } from "./sqlite.js";
 
 export interface InputObjectRef {
   captureId: string;
@@ -37,7 +37,10 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
   const objects: InputObjectRef[] = [];
   for (const runId of runIds) {
     const rows = db.prepare(
-      "SELECT capture_id,object_digest,commit_index FROM yahoo_capture_refs WHERE run_id = ? ORDER BY commit_index"
+      `SELECT r.capture_id,r.object_digest,r.commit_index,c.dataset
+       FROM yahoo_capture_refs r
+       JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
+       WHERE r.run_id = ? ORDER BY r.commit_index`
     ).all(runId);
     for (const row of rows) {
       objects.push({
@@ -63,9 +66,9 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     mappingVersion: "2026-12-24.v1",
     objects,
   };
-  withTransaction({ db } as unknown as SqliteConnection, () => {
+  withSqliteTransaction(db, () => {
     db.prepare(
-      `INSERT INTO yahoo_inputs
+      `INSERT OR IGNORE INTO yahoo_inputs
        (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at)
        VALUES (?,?,?,?,?,?,?,?,?)`
     ).run(
@@ -81,7 +84,7 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     );
     for (const object of objects) {
       db.prepare(
-        `INSERT INTO yahoo_input_objects
+        `INSERT OR IGNORE INTO yahoo_input_objects
          (input_id,run_id,capture_id,digest,seq,dataset,created_at)
          VALUES (?,?,?,?,?,?,?)`
       ).run(id, object.runId, object.captureId, object.digest, object.seq, object.dataset, new Date().toISOString());
