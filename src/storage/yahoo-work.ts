@@ -54,9 +54,10 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
       );
     }
     const previous = db.prepare(
-      `SELECT generation, expires_at FROM yahoo_work_claims
+      `SELECT generation, expires_at, released_at FROM yahoo_work_claims
        WHERE work_key = ? ORDER BY generation DESC LIMIT 1`
     ).get(key);
+    if (previous && previous.released_at == null && Number(previous.expires_at) > now) return null;
     const generation = previous ? Number(previous.generation) + 1 : 1;
     const owner = randomUUID();
     const expiresAt = now + 60_000;

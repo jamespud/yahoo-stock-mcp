@@ -77,7 +77,8 @@ export function appliedMigrations(conn: SqliteConnection): Map<string, { name: s
  */
 export function applySqliteMigrations(
   conn: SqliteConnection,
-  migrations: SqliteMigration[] = loadSqliteMigrations()
+  migrations: SqliteMigration[] = loadSqliteMigrations(),
+  options: { allowV5Upgrade?: boolean } = {}
 ): string[] {
   ensureMigrationTable(conn);
   const applied = appliedMigrations(conn);
@@ -95,7 +96,7 @@ export function applySqliteMigrations(
       continue;
     }
 
-    if ((migration.version === "0008_yahoo_scopes" || migration.version === "0009_yahoo_work") && applied.size) {
+    if ((migration.version === "0008_yahoo_scopes" || migration.version === "0009_yahoo_work") && applied.size && !options.allowV5Upgrade) {
       const runs = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_runs").get() as any)?.c ?? 0);
       if (runs > 0) {
         throw new Error(`migration ${migration.version} cannot upgrade a v5 database in place; use the offline importer`);

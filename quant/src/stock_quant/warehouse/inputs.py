@@ -8,7 +8,7 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
         (library_id, input_id),
     ).fetchone()
     if row is None:
-        raise KeyError(f"input manifest not found: {library_id}/{input_id}")
+        raise ValueError(f"input manifest not found: {library_id}/{input_id}")
     columns = [column[0] for column in conn.execute("SELECT * FROM yahoo_inputs LIMIT 0").description]
     manifest = dict(zip(columns, row))
     objects = conn.execute(

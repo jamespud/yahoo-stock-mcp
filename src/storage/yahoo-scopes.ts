@@ -29,7 +29,7 @@ export function settle(parts: Result[]): { status: Outcome; exitCode: 0 | 1 | 2 
 export async function createGroup(
   plans: ScopePlan[],
   nowMs: number,
-  frozenVersion: string
+  frozenVersion = "2026-12-24.v1"
 ): Promise<{ id: string; runIds: string[] }> {
   if (!plans.length) throw new Error("cannot create an empty Yahoo scope group");
   const id = randomUUID();
