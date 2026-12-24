@@ -70,6 +70,12 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
   });
 }
 
+export function release(db: any, lease: Lease, nowMs: number): void {
+  db.prepare(
+    "UPDATE yahoo_work_claims SET released_at = ? WHERE work_key = ? AND generation = ? AND owner = ? AND released_at IS NULL"
+  ).run(nowMs, lease.key, lease.generation, lease.owner);
+}
+
 export function publish(
   db: any,
   lease: Lease,
@@ -102,5 +108,8 @@ export function publish(
       `INSERT OR REPLACE INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)
        VALUES (?,?,?,?,?)`
     ).run(lease.key, lease.runId ?? "unknown", capture.taskKey, lease.generation, now);
+    db.prepare(
+      "UPDATE yahoo_work_claims SET released_at = ? WHERE work_key = ? AND generation = ?"
+    ).run(now, lease.key, lease.generation);
   });
 }

@@ -40,7 +40,7 @@ import {
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
 import { reserve as reserveAttempt } from "../storage/yahoo-budget.js";
-import { claim, publish } from "../storage/yahoo-work.js";
+import { claim, publish, release } from "../storage/yahoo-work.js";
 
 const FORBIDDEN_PATH_PART_RE = /(?:^|\/)(?:account|accounts|login|logout|signin|signout|subscribe|subscription|order|orders|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|oauth|consent|privacy|cookie|cookies|collect|telemetry|beacon|ads|ad[sd]?|pixel|track|graphql)(?:\/|$)/i;
 const STATIC_SUFFIX_RE = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map|html?)$/i;
@@ -491,7 +491,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
       const window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
       const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
-      if (!await fits(task,capture)) { pausedForBudget = true; break; }
+      if (!await fits(task,capture)) { release(db, lease, now()); pausedForBudget = true; break; }
       // An MCP slice may end inside a longer requested stream. Preserve actual frames
       // and the gap, and schedule the remaining duration without inventing continuity.
       const elapsed = Math.max(0, Math.floor((Date.parse(window.finishedAt) - Date.parse(window.startedAt)) / 1000));
@@ -521,14 +521,16 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || options.signal?.aborted || Number.isFinite(err?.retryAfterMs)) {
         if (Number.isFinite(err?.retryAfterMs)) await setYahooRetryAt(runId, now() + Math.ceil(err.retryAfterMs));
         const reason = options.signal?.aborted ? "interrupted" : err.retryAfterMs != null ? "rate-limited" : "request-budget";
+        release(db, lease, now());
         await markYahooTask(runId,task,"pending",reason,reason);
         pausedForBudget = true;
         break;
       }
+      release(db, lease, now());
       await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
       continue;
     }
-    if (!await fits(task,capture)) { pausedForBudget = true; break; }
+    if (!await fits(task,capture)) { release(db, lease, now()); pausedForBudget = true; break; }
 
     const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
     if (discovery) {

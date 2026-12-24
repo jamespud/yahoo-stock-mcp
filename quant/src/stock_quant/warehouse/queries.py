@@ -10,7 +10,7 @@ QUERY_DATASETS = {
     "financials": "financials",
     "options": "options",
 }
-ALLOWED_KEYS = {"query", "market", "fromMs", "toMs", "asOfMs", "symbols", "cursor", "limit"}
+ALLOWED_KEYS = {"query", "kind", "dataset", "market", "fromMs", "toMs", "asOfMs", "symbols", "cursor", "limit"}
 
 
 def _row_matches(kind: str, row: dict[str, Any], request: dict[str, Any]) -> bool:
@@ -37,7 +37,7 @@ def query(db: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -
     unknown = set(request) - ALLOWED_KEYS
     if unknown:
         raise ValueError(f"unsupported request fields: {sorted(unknown)}")
-    kind = request.get("query")
+    kind = request.get("query") or request.get("kind") or request.get("dataset")
     if kind not in QUERY_DATASETS:
         raise ValueError("query must be one of members, daily, financials, options")
     gen = db.execute("SELECT id, through FROM yahoo_generations WHERE id = ?", (generation_id,)).fetchone()
