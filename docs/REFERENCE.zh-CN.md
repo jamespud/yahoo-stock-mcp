@@ -41,9 +41,6 @@ npm test                # 全部测试组
 | `get_bars` | 历史 K 线（1d/1wk/1mo） |
 | `get_profile` | 公司资料 |
 | `get_financials` | 三张财务报表 |
-
-`get_financials` 会在各期的字段旁返回 `fieldSources` 和 `fieldValueBases`。数值依据为
-`reported`、`restated` 或 `unknown`，用于标明胜出来源中的数值类型，不代表该数值在当时已经可知。
 | `get_ratios` | 估值/财务比率 |
 | `get_dividends` | 分红历史与摘要 |
 | `get_analyst_forecast` | 分析师共识与目标价 |
@@ -67,6 +64,9 @@ npm test                # 全部测试组
 | `get_sector_performance` | 板块轮动视图：各板块最新价 + 1d/5d/20d 涨跌幅排名 + SPY 基准对比 |
 | `get_sector_members` | 板块成分股（板块 ETF topHoldings，含权重） |
 | `sync_sectors` | 同步全部板块 ETF 行情（约 30 天 K 线）与成分股 |
+
+`get_financials` 会在各期的字段旁返回 `fieldSources` 和 `fieldValueBases`。数值依据为
+`reported`、`restated` 或 `unknown`，用于标明胜出来源中的数值类型，不代表该数值在当时已经可知。
 
 ## 统一比率指标
 

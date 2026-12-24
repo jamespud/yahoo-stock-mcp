@@ -42,10 +42,6 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_bars` | Historical candles (1d/1wk/1mo) |
 | `get_profile` | Company profile |
 | `get_financials` | The three financial statements |
-
-`get_financials` returns `fieldSources` and `fieldValueBases` alongside each period's fields. A
-value basis is `reported`, `restated`, or `unknown`. It identifies the winning provider value and
-does not establish when that value first became knowable.
 | `get_ratios` | Valuation / financial ratios |
 | `get_dividends` | Dividend history & summary |
 | `get_analyst_forecast` | Analyst consensus & price target |
@@ -69,6 +65,10 @@ does not establish when that value first became knowable.
 | `get_sector_performance` | Sector rotation view: each sector's latest price + 1d/5d/20d change ranking vs SPY benchmark |
 | `get_sector_members` | Sector constituents (sector ETF `topHoldings`, incl. weights) |
 | `sync_sectors` | Sync all sector ETF quotes (~30 days of bars) and constituents |
+
+`get_financials` returns `fieldSources` and `fieldValueBases` alongside each period's fields. A
+value basis is `reported`, `restated`, or `unknown`. It identifies the winning provider value and
+does not establish when that value first became knowable.
 
 ## Canonical ratio metrics
 
