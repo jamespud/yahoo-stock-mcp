@@ -1,0 +1,51 @@
+import sqlite3
+
+import pytest
+
+from stock_quant.warehouse.queries import query
+
+
+def _db():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(
+        """
+        CREATE TABLE yahoo_generations (
+          id TEXT PRIMARY KEY,
+          through INTEGER NOT NULL
+        );
+        CREATE TABLE yahoo_partition_rows (
+          generation_id TEXT NOT NULL,
+          dataset TEXT NOT NULL,
+          market TEXT NOT NULL,
+          period TEXT NOT NULL,
+          row_key TEXT NOT NULL,
+          row_json TEXT NOT NULL,
+          PRIMARY KEY (generation_id, dataset, market, period, row_key)
+        );
+        INSERT INTO yahoo_generations VALUES ('g1', 8);
+        INSERT INTO yahoo_partition_rows VALUES
+          ('g1','members','US','2025-01','A','{"symbol":"A","id":"A"}'),
+          ('g1','daily','US','2025-01','A','{"symbol":"A","date":"2025-01-02","close":10,"closed":true}'),
+          ('g1','daily','US','2025-01','B','{"symbol":"B","date":"2025-01-03","close":20,"closed":false}'),
+          ('g1','financials','US','2025-01','A','{"symbol":"A","value":"101.25","verified":true,"availableAt":1}'),
+          ('g1','financials','US','2025-01','A2','{"symbol":"A","value":"999","verified":true,"availableAt":9999999999999}'),
+          ('g1','options','US','2025-01','A','{"symbol":"A","expiry":"2025-01-17","contract":"C1","volume":12}');
+        """
+    )
+    return db
+
+
+def test_four_queries_respect_evidence():
+    db = _db()
+    common = {"market": "US", "fromMs": 0, "toMs": 9_999_999_999_999, "asOfMs": 10_000}
+    members = query(db, "g1", {**common, "query": "members"})
+    assert members["rows"] == [{"symbol": "A", "id": "A"}]
+    daily = query(db, "g1", {**common, "query": "daily"})
+    assert [row["symbol"] for row in daily["rows"]] == ["A"]
+    financials = query(db, "g1", {**common, "query": "financials"})
+    assert [row["value"] for row in financials["rows"]] == ["101.25"]
+    options = query(db, "g1", {**common, "query": "options"})
+    assert [(row["expiry"], row["volume"]) for row in options["rows"]] == [("2025-01-17", 12)]
+    with pytest.raises(ValueError):
+        query(db, "g1", {**common, "query": "members", "sql": "select 1"})
