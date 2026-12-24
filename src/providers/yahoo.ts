@@ -273,13 +273,13 @@ const YAHOO_FINANCIAL_STATEMENT_BY_FIELD: Record<
 
 interface YahooRevenueSeries {
   periodType: "ANNUAL" | "QUARTERLY";
-  periodCode?: "12M" | "3M";
+  periodCode: "12M" | "3M";
   valueBasis: "reported" | "restated";
 }
 
 const YAHOO_REVENUE_SERIES: Record<string, YahooRevenueSeries> = {
-  annualTotalRevenue: { periodType: "ANNUAL", valueBasis: "reported" },
-  quarterlyTotalRevenue: { periodType: "QUARTERLY", valueBasis: "reported" },
+  annualTotalRevenue: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "reported" },
+  quarterlyTotalRevenue: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "reported" },
   EQ2CG_12M: { periodType: "ANNUAL", periodCode: "12M", valueBasis: "restated" },
   EQ2CG_3M: { periodType: "QUARTERLY", periodCode: "3M", valueBasis: "restated" },
 };
@@ -344,15 +344,11 @@ export function parseYahooFundamentalsResponse(
             : finiteRaw(item.reportedValue?.raw);
           if (raw == null) continue;
 
-          const currency = revenue.valueBasis === "restated"
-            ? (typeof item.currencyCode === "string" && item.currencyCode.trim()
-                ? item.currencyCode.trim()
-                : null)
-            : (typeof item.currencyCode === "string" && item.currencyCode.trim()
-                ? item.currencyCode.trim()
-                : "USD");
+          const currency = typeof item.currencyCode === "string" ? item.currencyCode.trim() : "";
           if (!currency) continue;
-          if (revenue.periodCode && item.periodType !== revenue.periodCode) continue;
+          // Legacy keys encode the period and may omit it from the observation.
+          const implicitPeriod = revenue.valueBasis === "reported" && item.periodType === undefined;
+          if (!implicitPeriod && item.periodType !== revenue.periodCode) continue;
 
           const field: FinancialField = {
             statementType: "INCOME",

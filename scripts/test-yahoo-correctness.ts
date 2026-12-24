@@ -159,6 +159,25 @@ function checkRevenueSelection() {
     "a valid restatement fills a gap left by invalid reported revenue"
   );
 
+  for (const [legacyKey, modernKey, code, wrongCode] of [
+    ["annualTotalRevenue", "EQ2CG_12M", "12M", "3M"],
+    ["quarterlyTotalRevenue", "EQ2CG_3M", "3M", "12M"],
+  ]) {
+    const valid = { asOfDate: "2025-12-31", periodType: code, currencyCode: "CNY" };
+    for (const invalid of [
+      { periodType: wrongCode }, { periodType: "TTM" }, { currencyCode: undefined }, { currencyCode: "  " },
+    ]) {
+      const legacy = { ...valid, ...invalid, reportedValue: { raw: 123 } };
+      const modern = { ...valid, restatedValue: { raw: 999 } };
+      const parse = (withFallback: boolean) => parseYahooFundamentalsResponse(yahooFundamentalsResult({
+        [legacyKey]: [legacy], [modernKey]: withFallback ? [modern] : [],
+      }), [legacyKey]);
+      assert.deepEqual(parse(false), [], "invalid reported revenue cannot establish coverage");
+      assert.deepEqual(parse(true).map((row) => [row.value, row.currency, row.valueBasis]),
+        [[999, "CNY", "restated"]], "valid restatement fills an invalid legacy observation");
+    }
+  }
+
   const duplicateModern = [restated.EQ2CG_12M[0], { ...restated.EQ2CG_12M[0] }];
   assert.equal(
     parseYahooFundamentalsResponse(yahooFundamentalsResult({ EQ2CG_12M: duplicateModern }), ["annualTotalRevenue"]).length,
