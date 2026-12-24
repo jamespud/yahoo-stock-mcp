@@ -334,6 +334,42 @@ async function main() {
       }
     }
 
+    case "db:backup-yahoo":
+      if (help) {
+        printHelp("db:backup-yahoo");
+        return;
+      }
+      {
+        const root = args[1] && args[1].startsWith("--root") ? args[2] : undefined;
+        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        if (!root || !target) {
+          console.error("db:backup-yahoo requires --root <dir> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { backup } = await import("./storage/yahoo-maintenance.js");
+        console.log(await backup(root, target));
+      }
+      break;
+
+    case "db:restore-yahoo":
+      if (help) {
+        printHelp("db:restore-yahoo");
+        return;
+      }
+      {
+        const backupDir = args[1] && args[1].startsWith("--backup") ? args[2] : undefined;
+        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        if (!backupDir || !target) {
+          console.error("db:restore-yahoo requires --backup <dir> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { restore } = await import("./storage/yahoo-maintenance.js");
+        await restore(backupDir, target);
+      }
+      break;
+
     case "db:import-yahoo":
       if (help) {
         printHelp("db:import-yahoo");
