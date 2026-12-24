@@ -163,8 +163,8 @@ async function verify(copy: ReturnType<typeof snapshot>) {
       if (q.crumb === "[REDACTED]") delete q.crumb;
       if (!c.dataset.startsWith("discovery-") && (t.method !== c.method || t.path !== c.path ||
           t.body_text !== c.request_body || t.query_json !== JSON.stringify(q))) fail("capture request mismatch");
-      audit.observe(t, c, fail);
-      normalized.observe(t, c, fail);
+      audit.observe(t, verifiedCapture, fail);
+      normalized.observe(t, verifiedCapture, fail);
     }
     await normalized.finish(mcp);
   } catch (error) { blockers.push(String(error)); } finally { await mcp.close(); }
