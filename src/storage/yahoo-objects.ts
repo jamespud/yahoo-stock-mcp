@@ -44,8 +44,11 @@ export async function stageObject(root: string, capture: Capture): Promise<Objec
 export async function readCaptureBody(db: any, runId: string, captureId: string): Promise<Buffer> {
   const ref = db.prepare("SELECT 1 FROM yahoo_capture_refs WHERE run_id = ? AND capture_id = ?").get(runId, captureId);
   if (ref) return readBody(db, runId, captureId);
-  const row = db.prepare("SELECT body_text FROM yahoo_captures WHERE run_id = ? AND id = ?").get(runId, captureId);
+  const row = db.prepare("SELECT body_text, byte_length FROM yahoo_captures WHERE run_id = ? AND id = ?").get(runId, captureId);
   if (!row) throw new Error(`capture not found: ${runId}/${captureId}`);
+  if (String(row.body_text ?? "") === "" && Number(row.byte_length) > 0) {
+    throw new Error(`DIGEST missing object ref for ${runId}/${captureId}`);
+  }
   return Buffer.from(String(row.body_text ?? ""), "utf8");
 }
 
