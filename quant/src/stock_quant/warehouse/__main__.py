@@ -5,6 +5,7 @@ import sqlite3
 import sys
 
 from .inputs import open_input, iter_rows
+from .partitions import build
 from .queries import query
 
 
@@ -30,7 +31,8 @@ def main(argv: list[str] | None = None) -> int:
             open_input(conn, str(library[0]), input_id)
         finally:
             conn.close()
-        print(json.dumps({"id": job_id, "state": "complete", "inputId": input_id}))
+        result = build(job_id, input_id)
+        print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
     if op == "query":
         if len(args) < 4:
