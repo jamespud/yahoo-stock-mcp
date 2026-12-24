@@ -5,16 +5,16 @@
  * Nothing in the persistence layer is mocked: `syncOne` / `syncAll` / `syncSectors` run for real
  * through the service, storage, UPSERT and transaction code into a real SQLite database.
  *
- * The whole run is offline and MySQL is actively blocked — `YAHOO_STOCK_MCP_DATABASE_URL` points at
- * a dead endpoint, so any stray MySQL I/O fails immediately.
+ * Investing uses a separate native transport, so inject its request handler in every scenario.
  */
+import { useMockAgent } from "./offline-providers.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MockAgent, setGlobalDispatcher } from "undici";
+import { MockAgent } from "undici";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 
@@ -24,15 +24,13 @@ const INVESTING = JSON.parse(readFileSync(resolve(root, "scripts/fixtures/invest
 
 // ---- environment: SQLite only, offline, MySQL blocked -----------------------
 process.env.YAHOO_STOCK_MCP_STORAGE_BACKEND = "sqlite";
-delete process.env.YAHOO_STOCK_MCP_PROXY_URL;
-process.env.YAHOO_STOCK_MCP_REQUEST_DELAY_MS = "0";
 process.env.YAHOO_STOCK_MCP_PRIMARY_PROVIDER = "yahoo";
 process.env.YAHOO_STOCK_MCP_BARS_START_DATE = "2026-01-01";
+if (!process.argv.includes("--news-limit-child")) process.env.YAHOO_STOCK_MCP_NEWS_COUNT = "20";
 
 // ---- provider request boundary ---------------------------------------------
 const agent = new MockAgent();
-agent.disableNetConnect();
-setGlobalDispatcher(agent);
+useMockAgent(agent);
 
 function json(pool: ReturnType<MockAgent["get"]>, path: string | ((p: string) => boolean), body: unknown, status = 200) {
   pool
@@ -129,30 +127,19 @@ json(q1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
 json(q1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
 json(q1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
 
-// Investing answers three different GraphQL queries on one endpoint, so the reply is chosen from
-// the request body rather than the path.
-agent
-  .get("https://gql.api.investing.com")
-  .intercept({ path: "/graphql", method: "POST" })
-  .reply((opts: any) => {
-    const body = String(opts.body ?? "");
-    const payload = body.includes("investingID")
-      ? INVESTING.id
-      : body.includes("idType: ALIAS")
-        ? INVESTING.identity
-        : INVESTING.snapshot;
-    return {
-      statusCode: 200,
-      data: JSON.stringify(payload),
-      responseOptions: { headers: { "content-type": "application/json" } },
-    };
-  })
-  .persist();
+const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
+const investingHandler = async (_method: string, _url: string, _headers: Record<string, string>, body?: string) => {
+  const q = String(body ?? "");
+  if (q.includes("investingID")) return { status: 200, text: JSON.stringify(INVESTING.id) };
+  if (q.includes("idType: ALIAS")) return { status: 200, text: JSON.stringify(INVESTING.identity) };
+  if (q.includes("investingAsset(id:")) return { status: 200, text: JSON.stringify(INVESTING.snapshot) };
+  // An unrecognised request must fail the test rather than fall through to the real network.
+  throw new Error(`unmatched investing GraphQL request: ${q.slice(0, 100)}`);
+};
 
 // ---- per-scenario database -------------------------------------------------
 function freshDb(name: string): string {
-  const dir = mkdtempSync(resolve(tmpdir(), `sync-e2e-${name}-`));
-  const path = resolve(dir, "sync.db");
+  const path = resolve(testDir, `${name}.db`);
   const conn = openDatabase(path);
   applySqliteMigrations(conn);
   conn.close();
@@ -179,8 +166,7 @@ if (process.argv.includes("--restart-child")) {
     process.exit(1);
   }
   const childAgent = new MockAgent();
-  childAgent.disableNetConnect();
-  setGlobalDispatcher(childAgent);
+  useMockAgent(childAgent);
   const pfc = childAgent.get("https://fc.yahoo.com");
   pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
   const p2 = childAgent.get("https://query2.finance.yahoo.com");
@@ -194,7 +180,7 @@ if (process.argv.includes("--restart-child")) {
 
   const svc = await import("../src/services/sync.service.js");
   const { closeStorageBackend } = await import("../src/storage/sqlite.js");
-  const result = await svc.syncOne("FIX", { full: false });
+  await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: false }));
   closeStorageBackend();
 
   const check = openDatabase(dbPath);
@@ -217,8 +203,7 @@ if (process.argv.includes("--intraday-failure-child")) {
   conn.close();
 
   const childAgent = new MockAgent();
-  childAgent.disableNetConnect();
-  setGlobalDispatcher(childAgent);
+  useMockAgent(childAgent);
   const pfc = childAgent.get("https://fc.yahoo.com");
   pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
   const p2 = childAgent.get("https://query2.finance.yahoo.com");
@@ -241,23 +226,9 @@ if (process.argv.includes("--intraday-failure-child")) {
   json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
   json(p1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
   json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
-  childAgent
-    .get("https://gql.api.investing.com")
-    .intercept({ path: "/graphql", method: "POST" })
-    .reply((opts: any) => {
-      const body = String(opts.body ?? "");
-      const payload = body.includes("investingID")
-        ? INVESTING.id
-        : body.includes("idType: ALIAS")
-          ? INVESTING.identity
-          : INVESTING.snapshot;
-      return httpJsonReply(payload);
-    })
-    .persist();
-
   const svc = await import("../src/services/sync.service.js");
   const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-  const result = await svc.syncOne("FIX", { full: true, intraday: "1m" });
+  const result = await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true, intraday: "1m" }));
   const db = await sqliteDatabase();
   const rows = (db.prepare("SELECT COUNT(*) AS c FROM intraday_bars").get() as any).c;
   closeStorageBackend();
@@ -272,8 +243,7 @@ if (process.argv.includes("--intraday-failure-child")) {
 
 if (process.argv.includes("--news-limit-child")) {
   const newsAgent = new MockAgent();
-  newsAgent.disableNetConnect();
-  setGlobalDispatcher(newsAgent);
+  useMockAgent(newsAgent);
   const pfc = newsAgent.get("https://fc.yahoo.com");
   pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
   const p2 = newsAgent.get("https://query2.finance.yahoo.com");
@@ -299,7 +269,6 @@ if (process.argv.includes("--news-limit-child")) {
   const { config } = await import("../src/config.js");
   const svc = await import("../src/services/sync.service.js");
   const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-  const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
   const investingDisabled = async () => ({ status: 403, text: "blocked" });
   const first = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
   const second = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
@@ -336,7 +305,7 @@ if (process.argv.includes("--news-limit-child")) {
 let failures = 0;
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   try {
-    await fn();
+    await runWithInvestingRequestHandler(investingHandler, fn);
     console.log(`  ok  ${name}`);
   } catch (err: any) {
     failures++;
@@ -345,11 +314,12 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 }
 
 // ------------------------------------------------------------------ scenarios
+const testDir = mkdtempSync(resolve(tmpdir(), "sync-e2e-"));
+process.once("exit", () => rmSync(testDir, { recursive: true, force: true }));
 const dbPath = freshDb("main");
 process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
 const svc = await import("../src/services/sync.service.js");
 const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
 const querySvc = await import("../src/services/query.service.js");
 
 await check("1. syncOne --full writes the fixture data into the target tables", async () => {
@@ -536,7 +506,7 @@ await check("4. options snapshot replacement is atomic: a bad row rolls the whol
   // A duplicate contract symbol inside one snapshot violates the primary key on insert, which must
   // roll back the DELETE that preceded it — otherwise the old snapshot would be lost.
   const duplicateLeg = { ...FIXTURE.options.optionChain.result[0].options[0].calls[0] };
-  const dup = { ...FIXTURE.options };
+  const dup = structuredClone(FIXTURE.options);
   dup.optionChain.result[0].options[0].calls = [
     FIXTURE.options.optionChain.result[0].options[0].calls[0],
     duplicateLeg,
@@ -563,10 +533,9 @@ await check("4. options snapshot replacement is atomic: a bad row rolls the whol
 await check("5. a failing provider endpoint yields partial results without losing good data", async () => {
   const db = await sqliteDatabase();
   const newsBefore = count(db, "news_articles");
-  // Stop intercepting the news endpoint: it now fails offline, like a provider outage.
+  // Explicit non-retryable failures avoid network backoff in the offline test.
   const failingAgent = new MockAgent();
-  failingAgent.disableNetConnect();
-  setGlobalDispatcher(failingAgent);
+  useMockAgent(failingAgent);
   const p1 = failingAgent.get("https://query1.finance.yahoo.com");
   const p2 = failingAgent.get("https://query2.finance.yahoo.com");
   const pfc = failingAgent.get("https://fc.yahoo.com");
@@ -575,13 +544,17 @@ await check("5. a failing provider endpoint yields partial results without losin
   json(p1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
   json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
   json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-  // deliberately no /v1/finance/search and no fundamentals-timeseries
-  const result = await svc.syncOne("FIX", { full: true });
-  assert.ok(result.warnings.length > 0, "a provider outage must be reported");
-  assert.ok(["partial", "success"].includes(result.status), `status was ${result.status}`);
+  json(p1, (p) => p.startsWith("/v1/finance/search"), null, 403);
+  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), null, 403);
+  const result = await svc.syncOne("FIX", { full: true }).finally(async () => {
+    useMockAgent(agent);
+    await failingAgent.close();
+  });
+  assert.equal(result.components.news.status, "failed");
+  assert.equal(result.components.yahooFundamentals.status, "failed");
+  assert.equal(result.status, "partial");
   assert.equal(count(db, "news_articles"), newsBefore, "the failing component contributed no news");
   assert.ok(count(db, "daily_bars") >= 3, "the succeeding components still wrote their data");
-  setGlobalDispatcher(agent);
 });
 
 await check("6. syncAll walks a non-empty instrument list and syncs each symbol", async () => {
@@ -678,18 +651,9 @@ await check("11. syncSectors({members:true}) writes real sector_members rows wit
 });
 
 // ------------------------------------------------------------------ Investing (request seam)
-const investingHandler = async (_method: string, _url: string, _headers: Record<string, string>, body?: string) => {
-  const q = String(body ?? "");
-  if (q.includes("investingID")) return { status: 200, text: JSON.stringify(INVESTING.id) };
-  if (q.includes("idType: ALIAS")) return { status: 200, text: JSON.stringify(INVESTING.identity) };
-  if (q.includes("investingAsset(id:")) return { status: 200, text: JSON.stringify(INVESTING.snapshot) };
-  // An unrecognised request must fail the test rather than fall through to the real network.
-  throw new Error(`unmatched investing GraphQL request: ${q.slice(0, 100)}`);
-};
-
 await check("9. a successful Investing response is parsed and persisted through the real save* path", async () => {
   const db = await sqliteDatabase();
-  const result = await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true }));
+  const result = await svc.syncOne("FIX", { full: true });
   assert.equal(result.components.investingSnapshot?.status, "ok", JSON.stringify(result.components.investingSnapshot));
 
   assert.ok(
@@ -723,11 +687,11 @@ await check("9. a successful Investing response is parsed and persisted through 
 await check("12. Yahoo and Investing both succeed: priority merges them and repeats stay idempotent", async () => {
   const db = await sqliteDatabase();
   const id: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
-  await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true }));
+  await svc.syncOne("FIX", { full: true });
   const before = ["instruments", "daily_bars", "ratios", "holders", "dividends", "financial_statements"].map((t) =>
     db.prepare(`SELECT COUNT(*) c FROM ${t}`).get().c
   );
-  await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true }));
+  await svc.syncOne("FIX", { full: true });
   const after = ["instruments", "daily_bars", "ratios", "holders", "dividends", "financial_statements"].map((t) =>
     db.prepare(`SELECT COUNT(*) c FROM ${t}`).get().c
   );
@@ -804,8 +768,7 @@ await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable
   ]);
 
   const revenueAgent = new MockAgent();
-  revenueAgent.disableNetConnect();
-  setGlobalDispatcher(revenueAgent);
+  useMockAgent(revenueAgent);
   try {
     const rfc = revenueAgent.get("https://fc.yahoo.com");
     rfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
@@ -838,7 +801,7 @@ await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable
     json(r1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
 
     const runSync = (symbol: string) =>
-      runWithInvestingRequestHandler(investingHandler, () => svc.syncOne(symbol, { full: true }));
+      svc.syncOne(symbol, { full: true });
 
     const full = await runSync("REVFULL");
     assert.equal(full.components.yahooFundamentals.status, "ok");
@@ -896,12 +859,12 @@ await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable
     assert.match(empty.warnings.join(" "), /quarterlyTotalRevenue/);
   } finally {
     await revenueAgent.close();
-    setGlobalDispatcher(agent);
+    useMockAgent(agent);
   }
 });
 
 closeStorageBackend();
-rmSync(dirname(dbPath), { recursive: true, force: true });
+await agent.close();
 
 if (failures > 0) {
   console.error(`\nsqlite sync e2e: ${failures} failure(s)`);
