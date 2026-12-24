@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 
+import { readFileSync } from "node:fs";
+import { planYahooFull, resumeYahooFull, runYahooFull, validateManifest } from "./services/yahoo-full.service.js";
+import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
+import type { RunReport } from "./providers/yahoo-contracts.js";
 import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
@@ -42,23 +46,37 @@ Examples:
 const SYNC_HELP = `Sync stock data from Yahoo Finance / Investing.com into the local SQLite database.
 
 Usage:
-  ${NAME} sync --symbol <SYMBOL> [--full|--incremental] [--intraday <interval>]
-  ${NAME} sync --all [--full] [--intraday <interval>]
+  ${NAME} sync --symbol <SYMBOL> [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --all [--full] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --yahoo all --manifest <path> [--dry-run]
+  ${NAME} sync --yahoo all --resume <runId> [--max-requests N] [--max-bytes B]
   ${NAME} sync --sectors [--no-members]
 
 Options:
-  --symbol <SYMBOL>   Sync a single symbol
-  --all               Sync every symbol already stored in the database
-  --sectors           Sync the 11 GICS sector ETFs + their top holdings (rotation data)
-  --no-members        With --sectors, skip the top-holdings members sync
-  --full              Full sync: bars since YAHOO_STOCK_MCP_BARS_START_DATE + all fundamentals
-  --incremental       Incremental sync (default): only new data since the last sync
-  --intraday <int>    Also pull minute bars: ${INTRADAY_INTERVALS.join(" | ")} (default 15m)
+  --symbol <SYMBOL>     Sync a single symbol
+  --all                 Sync every symbol already stored in the database
+  --sectors             Sync the 11 GICS sector ETFs + their top holdings (rotation data)
+  --no-members          With --sectors, skip the top-holdings members sync
+  --full                Full sync; defaults to Yahoo all unless --yahoo compact is explicit
+  --incremental         Default; inherits the last Yahoo mode per symbol until --yahoo compact
+  --yahoo compact|all   compact = legacy lightweight path; all = exhaustive Yahoo capture
+  --manifest <path>     JSON manifest for exhaustive Yahoo capture
+  --universe US,HK      Enumerate Yahoo screener universes and expand every discovered symbol
+  --resume <runId>      Continue a paused Yahoo all run
+  --discover            Enable public page/script discovery (default in all mode)
+  --no-discover         Disable dynamic discovery but keep the complete built-in catalog
+  --max-requests N      Stop and return a resume id after N actual HTTP requests
+  --max-bytes B         Stop and return a resume id after B archived business bytes
+  --stream-seconds N    Capture a bounded public Yahoo WebSocket push window
+  --dry-run             Plan a new all run without network or database writes
+                        Explicit budgets skip legacy Yahoo and Investing sync
+  --intraday <int>      Also pull minute bars: ${INTRADAY_INTERVALS.join(" | ")} (default 15m)
 
 Examples:
   ${NAME} sync --symbol NVDA --full
-  ${NAME} sync --symbol NVDA --intraday 15m
-  ${NAME} sync --all --full
+  ${NAME} sync --yahoo all --symbol AAPL
+  ${NAME} sync --yahoo all --manifest ./manifest.json --dry-run
+  ${NAME} sync --yahoo all --resume <runId>
   ${NAME} sync --sectors`;
 
 const SERVER_HELP = `Start the MCP server over stdio.
@@ -112,6 +130,15 @@ interface SyncArgs {
   symbol?: string;
   all: boolean;
   full: boolean;
+  yahoo?: "compact" | "all";
+  manifest?: string;
+  universe?: string[];
+  resume?: string;
+  discover?: boolean;
+  dryRun: boolean;
+  maxRequests?: number;
+  maxBytes?: number;
+  streamSeconds?: number;
   sectors: boolean;
   sectorMembers: boolean;
   intraday?: IntradayInterval;
@@ -119,15 +146,53 @@ interface SyncArgs {
   help: boolean;
 }
 
+function positiveIntegerFlag(flag: string, raw: string | undefined): number {
+  const n = Number(raw);
+  if (!raw || !Number.isSafeInteger(n) || n <= 0) {
+    console.error(`${flag} requires a positive integer`);
+    process.exit(1);
+  }
+  return n;
+}
+
 function parseArgs(args: string[]): SyncArgs {
   const cmd = args[0] ?? "server";
-  const opts: SyncArgs = { cmd, all: false, full: false, sectors: false, sectorMembers: true, help: false };
+  const opts: SyncArgs = {
+    cmd, all: false, full: false, dryRun: false,
+    sectors: false, sectorMembers: true, help: false,
+  };
+  const seen = new Set<string>();
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
-    if (a === "--symbol" && args[i + 1]) opts.symbol = args[++i];
+    if (cmd === "sync") {
+      const key = a.startsWith("--sqlite=") ? "--sqlite" : a;
+      if (seen.has(key)) throw new Error("duplicate sync option: " + key);
+      seen.add(key);
+      if (["--symbol", "--manifest", "--resume", "--universe"].includes(a) &&
+          (!args[i + 1]?.trim() || args[i + 1].startsWith("-"))) {
+        throw new Error(a + " requires a value");
+      }
+    }
+    if (a === "--symbol" && args[i + 1]) opts.symbol = args[++i].trim();
     else if (a === "--all") opts.all = true;
     else if (a === "--full") opts.full = true;
     else if (a === "--incremental") opts.full = false;
+    else if (a === "--yahoo") {
+      const mode = args[++i];
+      if (mode !== "compact" && mode !== "all") {
+        console.error("--yahoo requires compact or all");
+        process.exit(1);
+      }
+      opts.yahoo = mode;
+    } else if (a === "--manifest" && args[i + 1]) opts.manifest = args[++i];
+    else if (a === "--universe" && args[i + 1]) opts.universe = args[++i].split(",").map((v) => v.trim()).filter(Boolean);
+    else if (a === "--resume" && args[i + 1]) opts.resume = args[++i];
+    else if (a === "--discover") opts.discover = true;
+    else if (a === "--no-discover") opts.discover = false;
+    else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--max-requests") opts.maxRequests = positiveIntegerFlag(a, args[++i]);
+    else if (a === "--max-bytes") opts.maxBytes = positiveIntegerFlag(a, args[++i]);
+    else if (a === "--stream-seconds") opts.streamSeconds = positiveIntegerFlag(a, args[++i]);
     else if (a === "--sectors") opts.sectors = true;
     else if (a === "--no-members") opts.sectorMembers = false;
     else if (a === "--sqlite") opts.sqlite = args[i + 1] && !args[i + 1].startsWith("--") ? args[++i] : ":default:";
@@ -140,6 +205,27 @@ function parseArgs(args: string[]): SyncArgs {
         process.exit(1);
       }
       opts.intraday = iv as IntradayInterval;
+    } else if (cmd === "sync") throw new Error("unknown sync option: " + a);
+  }
+  if (cmd === "sync" && !opts.help) {
+    if (seen.has("--full") && seen.has("--incremental")) {
+      throw new Error("--full and --incremental are mutually exclusive");
+    }
+    if (seen.has("--discover") && seen.has("--no-discover")) throw new Error("conflicting discovery options");
+    if (opts.universe && !opts.universe.length) throw new Error("--universe requires a region");
+    const scopes = [opts.symbol, opts.all, opts.sectors, opts.manifest, opts.resume].filter(Boolean);
+    if (scopes.length > 1 || (opts.universe && scopes.length && !opts.symbol)) {
+      throw new Error("conflicting sync scopes");
+    }
+    if (!opts.sectors && !opts.sectorMembers) throw new Error("--no-members requires --sectors");
+    if (opts.sectors || opts.resume) {
+      const allowed = opts.sectors ? ["--sectors", "--no-members"] : ["--resume", "--yahoo", "--max-requests", "--max-bytes"];
+      for (const key of seen) {
+        if (key !== "--sqlite" && !allowed.includes(key)) throw new Error("unsupported sync combination: " + key);
+      }
+    }
+    if (opts.yahoo === "compact" && (opts.resume || opts.manifest || opts.universe)) {
+      throw new Error("--resume, --manifest and --universe require Yahoo all mode");
     }
   }
   return opts;
@@ -182,7 +268,10 @@ async function main() {
     return;
   }
 
-  const { cmd, symbol, all, full, sectors, sectorMembers, intraday, sqlite, help } = parseArgs(args);
+  const {
+    cmd, symbol, all, full, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
+    streamSeconds, sectors, sectorMembers, intraday, sqlite, help,
+  } = parseArgs(args);
 
   switch (cmd) {
     case "version":
@@ -251,16 +340,63 @@ async function main() {
         printHelp("sync");
         return;
       }
+      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
       if (sectors) {
         const r = await syncSectors({ members: sectorMembers });
         console.log(`sync --sectors status=${r.status} sectors=${r.sectors.length}`);
         if (r.status !== "success") process.exitCode = 1;
-      } else if (all) {
+        break;
+      }
+      const budgeted = maxRequests !== undefined || maxBytes !== undefined;
+      const printReport = async (report: RunReport) => {
+        const compatibility = await syncCompatibility(report, budgeted);
+        console.log(JSON.stringify({ ...report, compatibility }, null, 2));
+        if (report.tasks.failed || !["success", "skipped"].includes(compatibility.status)) process.exitCode = 1;
+        else if (report.status !== "success") process.exitCode = ["limited", "paused"].includes(report.status) ? 2 : 1;
+      };
+      if (resume) {
+        await printReport(await resumeYahooFull(resume, { maxRequests, maxBytes }));
+        break;
+      }
+      if (!manifest && !all && !symbol && !universe) {
+        printHelp("sync");
+        process.exitCode = 1;
+        break;
+      }
+
+      const input = manifest ? validateManifest(JSON.parse(readFileSync(manifest, "utf8"))) : {
+        symbols: symbol ? [symbol] : undefined, universe,
+      };
+      const mode = yahoo ?? (full || manifest || universe ? "all" : undefined);
+      const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, all ? undefined : input.symbols ?? [], mode);
+      const exhaustive = targets.filter(target => target.mode === "all");
+      if (mode === "all" || exhaustive.length) {
+        if (exhaustive.length) input.symbols = [...new Set(exhaustive.map(target => target.yahooSymbol))];
+        if (discover !== undefined) input.includeDiscovery = discover;
+        if (maxRequests !== undefined) input.maxRequests = maxRequests;
+        if (maxBytes !== undefined) input.maxBytes = maxBytes;
+        if (streamSeconds !== undefined) input.streamSeconds = streamSeconds;
+        const validated = validateManifest(input);
+        if (dryRun) {
+          console.log(JSON.stringify(planYahooFull(validated), null, 2));
+          break;
+        }
+        const report = await runYahooFull(validated, {
+          onCreated: id => rememberSelection(targets, { id, full, intraday }),
+        });
+        await printReport(report);
+        break;
+      }
+      if (dryRun || budgeted || streamSeconds !== undefined || discover !== undefined) {
+        throw new Error("--dry-run, budgets, streaming and discovery require Yahoo all mode");
+      }
+      if (yahoo === "compact") await rememberSelection(targets);
+      if (all) {
         const r = await syncAll({ full, intraday });
         console.log(`sync --all status=${r.status} symbols=${r.results.length}`);
         if (r.status !== "success") process.exitCode = 1;
       } else if (symbol) {
-        const r = await syncOne(symbol, { full, intraday });
+        const r = await syncOne(targets[0].symbol, { full, intraday });
         console.log(
           `synced ${symbol}: status=${r.status} bars=${r.bars} news=${r.news} options=${r.options} intraday=${r.intraday}`
         );

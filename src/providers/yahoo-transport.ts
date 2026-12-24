@@ -1,0 +1,644 @@
+import type { RequestInit, Response } from "undici";
+import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { config } from "../config.js";
+import { httpFetch } from "./http.js";
+import {
+  canonicalQuery,
+  isAllowedYahooHost,
+  jsonPointerEscape,
+  makeTask,
+  stableRequestKey,
+  type Capture,
+  type HttpMethod,
+  type Leaf,
+  type YahooRequestSpec,
+  type YahooTask,
+} from "./yahoo-contracts.js";
+
+export type JsonNode =
+  | { kind: "object"; entries: Array<{ key: string; value: JsonNode }> }
+  | { kind: "array"; items: JsonNode[] }
+  | { kind: "string"; value: string }
+  | { kind: "number"; raw: string }
+  | { kind: "boolean"; value: boolean }
+  | { kind: "null" };
+
+const SENSITIVE_KEY_RE = /\b(?:auth|session)\b|crumb|cookie|token|authorization|password|passwd|secret|session[-_]?id|[cx]srf|api[-_]?key|access[-_]?key|auth[-_]?key|credential/i;
+const SENSITIVE_TEXT_RE = new RegExp(
+  "(?:" + SENSITIVE_KEY_RE.source + ")[\\w.-]*[\"']?\\s*(?:[:=]|%3[ad])|\\bBearer\\s+\\S+|https?://[^/\\s@]+@", "i"
+);
+const REDACTED = "[REDACTED]";
+
+// Opaque text has no reliable boundary for a credential (e.g. a Cookie header).
+// Keep ordinary CSV and text intact, but never guess where a secret ends.
+export function hasSensitiveText(value: string): boolean {
+  return SENSITIVE_TEXT_RE.test(value);
+}
+
+function safeText(value: string): string {
+  return hasSensitiveText(value) ? REDACTED : value;
+}
+
+const READ_ONLY_POST_PATHS = new Set(["/v1/finance/screener", "/v1/finance/visualization"]);
+
+export class ExactJsonParser {
+  private i = 0;
+
+  constructor(private readonly text: string) {}
+
+  parse(): JsonNode {
+    this.ws();
+    const node = this.value();
+    this.ws();
+    if (this.i !== this.text.length) this.fail("trailing characters");
+    return node;
+  }
+
+  private fail(message: string): never {
+    throw new Error(`exact JSON parse error at ${this.i}: ${message}`);
+  }
+
+  private ws(): void {
+    while (this.i < this.text.length && /[\t\n\r ]/.test(this.text[this.i])) this.i++;
+  }
+
+  private value(): JsonNode {
+    this.ws();
+    const ch = this.text[this.i];
+    if (ch === "{") return this.object();
+    if (ch === "[") return this.array();
+    if (ch === '"') return { kind: "string", value: this.string() };
+    if (ch === "t" && this.text.slice(this.i, this.i + 4) === "true") {
+      this.i += 4;
+      return { kind: "boolean", value: true };
+    }
+    if (ch === "f" && this.text.slice(this.i, this.i + 5) === "false") {
+      this.i += 5;
+      return { kind: "boolean", value: false };
+    }
+    if (ch === "n" && this.text.slice(this.i, this.i + 4) === "null") {
+      this.i += 4;
+      return { kind: "null" };
+    }
+    return { kind: "number", raw: this.number() };
+  }
+
+  private object(): JsonNode {
+    this.i++;
+    this.ws();
+    const entries: Array<{ key: string; value: JsonNode }> = [];
+    if (this.text[this.i] === "}") {
+      this.i++;
+      return { kind: "object", entries };
+    }
+    while (true) {
+      this.ws();
+      if (this.text[this.i] !== '"') this.fail("object key must be a string");
+      const key = this.string();
+      this.ws();
+      if (this.text[this.i++] !== ":") this.fail("missing colon");
+      const value = this.value();
+      entries.push({ key, value });
+      this.ws();
+      const sep = this.text[this.i++];
+      if (sep === "}") break;
+      if (sep !== ",") this.fail("expected comma or closing brace");
+    }
+    return { kind: "object", entries };
+  }
+
+  private array(): JsonNode {
+    this.i++;
+    this.ws();
+    const items: JsonNode[] = [];
+    if (this.text[this.i] === "]") {
+      this.i++;
+      return { kind: "array", items };
+    }
+    while (true) {
+      items.push(this.value());
+      this.ws();
+      const sep = this.text[this.i++];
+      if (sep === "]") break;
+      if (sep !== ",") this.fail("expected comma or closing bracket");
+    }
+    return { kind: "array", items };
+  }
+
+  private string(): string {
+    const start = this.i;
+    if (this.text[this.i++] !== '"') this.fail("expected quote");
+    while (this.i < this.text.length) {
+      const ch = this.text[this.i++];
+      if (ch === '"') {
+        return JSON.parse(this.text.slice(start, this.i)) as string;
+      }
+      if (ch === "\\") {
+        if (this.i >= this.text.length) this.fail("unterminated escape");
+        this.i++;
+      } else if (ch.charCodeAt(0) < 0x20) {
+        this.fail("control character in string");
+      }
+    }
+    this.fail("unterminated string");
+  }
+
+  private number(): string {
+    const re = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+    re.lastIndex = this.i;
+    const match = re.exec(this.text);
+    if (!match) this.fail("invalid value");
+    this.i = re.lastIndex;
+    return match[0];
+  }
+}
+
+export function parseJsonExact(text: string): JsonNode {
+  return new ExactJsonParser(text).parse();
+}
+
+export function serializeJsonExact(node: JsonNode): string {
+  switch (node.kind) {
+    case "null": return "null";
+    case "boolean": return node.value ? "true" : "false";
+    case "number": return node.raw;
+    case "string": return JSON.stringify(node.value);
+    case "array": return `[${node.items.map(serializeJsonExact).join(",")}]`;
+    case "object":
+      return `{${node.entries.map(({ key, value }) => `${JSON.stringify(key)}:${serializeJsonExact(value)}`).join(",")}}`;
+  }
+}
+
+export function redactJsonNode(node: JsonNode, pointer = "", paths: string[] = []): JsonNode {
+  if (node.kind === "object") {
+    return {
+      kind: "object",
+      entries: node.entries.map(({ key, value }) => {
+        const next = `${pointer}/${jsonPointerEscape(key)}`;
+        if (SENSITIVE_KEY_RE.test(key)) {
+          paths.push(next);
+          return { key, value: { kind: "string", value: REDACTED } };
+        }
+        return { key, value: redactJsonNode(value, next, paths) };
+      }),
+    };
+  }
+  if (node.kind === "array") {
+    return { kind: "array", items: node.items.map((value, i) => redactJsonNode(value, `${pointer}/${i}`, paths)) };
+  }
+  if (node.kind === "string" && safeText(node.value) !== node.value) {
+    paths.push(pointer);
+    return { kind: "string", value: REDACTED };
+  }
+  return node;
+}
+
+export function flattenJsonNode(node: JsonNode, pointer = "", out: Leaf[] = []): Leaf[] {
+  if (node.kind === "object") {
+    if (node.entries.length === 0) {
+      out.push({ pointer, type: "object", text: null });
+      return out;
+    }
+    for (const { key, value } of node.entries) {
+      flattenJsonNode(value, `${pointer}/${jsonPointerEscape(key)}`, out);
+    }
+    return out;
+  }
+  if (node.kind === "array") {
+    if (node.items.length === 0) {
+      out.push({ pointer, type: "array", text: null });
+      return out;
+    }
+    node.items.forEach((value, i) => flattenJsonNode(value, `${pointer}/${i}`, out));
+    return out;
+  }
+  if (node.kind === "null") {
+    out.push({ pointer, type: "null", text: null });
+  } else if (node.kind === "number") {
+    out.push({ pointer, type: "number", text: node.raw });
+  } else if (node.kind === "boolean") {
+    out.push({ pointer, type: "boolean", text: node.value ? "true" : "false" });
+  } else {
+    out.push({ pointer, type: "string", text: node.value });
+  }
+  return out;
+}
+
+export interface FlattenedCapture {
+  bodyText: string;
+  leaves: Leaf[];
+  redactedPaths: string[];
+  contentType: string;
+  parsed: boolean;
+}
+
+export function flattenResponseText(text: string, contentType: string): FlattenedCapture {
+  contentType = safeText(contentType);
+  const lower = contentType.toLowerCase();
+  const looksJson = lower.includes("json") || /^\s*[\[{]/.test(text);
+  if (looksJson && text.trim() !== "") {
+    try {
+      const parsed = parseJsonExact(text);
+      const redactedPaths: string[] = [];
+      const safeNode = redactJsonNode(parsed, "", redactedPaths);
+      const bodyText = serializeJsonExact(safeNode);
+      return {
+        bodyText,
+        leaves: flattenJsonNode(safeNode),
+        redactedPaths: [...new Set(redactedPaths)].sort(),
+        contentType: contentType || "application/json",
+        parsed: true,
+      };
+    } catch {
+      // Fall through: malformed/HTML-like bodies remain opaque text with an explicit leaf.
+    }
+  }
+  const bodyText = safeText(text);
+  return {
+    bodyText,
+    leaves: [{ pointer: "", type: "string", text: bodyText }],
+    redactedPaths: bodyText === text ? [] : [""],
+    contentType: contentType || "text/plain",
+    parsed: false,
+  };
+}
+
+export function sanitizeYahooQuery(query: YahooRequestSpec["query"]): Record<string, string> {
+  return Object.fromEntries(Object.entries(canonicalQuery(query)).map(([key, value]) => [
+    key, SENSITIVE_KEY_RE.test(key) ? REDACTED : safeText(value),
+  ]));
+}
+
+export function sanitizeYahooBody(body: unknown): string | null {
+  if (body == null) return null;
+  return serializeJsonExact(redactJsonNode(parseJsonExact(JSON.stringify(body))));
+}
+
+function buildUrl(spec: YahooRequestSpec, crumb?: string): string {
+  const url = new URL(`https://${spec.host}${spec.path.startsWith("/") ? spec.path : `/${spec.path}`}`);
+  for (const [k, v] of Object.entries(canonicalQuery(spec.query))) {
+    if (k === "crumb") continue;
+    url.searchParams.set(k, v);
+  }
+  if (crumb) url.searchParams.set("crumb", crumb);
+  return url.toString();
+}
+
+function requiresCrumb(host: string, path: string): boolean {
+  if (!host.startsWith("query1.finance.yahoo.com") && !host.startsWith("query2.finance.yahoo.com")) return false;
+  if (
+    path.startsWith("/v8/finance/chart/") ||
+    path.startsWith("/v1/finance/search") ||
+    path.startsWith("/v1/finance/lookup") ||
+    path.startsWith("/v1/finance/trending/") ||
+    path.startsWith("/v6/finance/quote/marketSummary") ||
+    path.startsWith("/v6/finance/markettime") ||
+    path.startsWith("/ws/fundamentals-timeseries/")
+  ) return false;
+  return true;
+}
+
+const BLOCKED_ROUTE = /(?:^|\/)(?:accounts?|login|logout|signin|signout|subscribe|subscription|orders?|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|edit|write|mutate|mutation|oauth|consent|privacy|cookies?|collect|telemetry|beacon|ads?|pixel|track|graphql)(?:[./;_-]|$)/i;
+
+export function isReadableAsset(pathname: string): boolean {
+  try {
+    const path = decodeURIComponent(pathname);
+    return /\.m?js$/i.test(path) && !BLOCKED_ROUTE.test(path) && !/[%\\?#\x00-\x1f]|\/{2}/.test(path);
+  } catch { return false; }
+}
+
+function validateTarget(spec: YahooRequestSpec, url: URL, redirect = false): void {
+  const page = spec.purpose === "discovery-page";
+  const asset = spec.purpose === "discovery-asset";
+  if (!isAllowedYahooHost(spec.host, page || asset) || url.origin !== "https://" + spec.host ||
+      url.username || url.password || (page && spec.host !== "finance.yahoo.com")) {
+    throw new Error(redirect ? "redirect to disallowed host" : "host is not allowlisted");
+  }
+  if (spec.method === "POST") {
+    if (redirect) throw new Error("POST redirect forbidden");
+    if (page || asset || spec.host !== "query1.finance.yahoo.com" || !READ_ONLY_POST_PATHS.has(spec.path)) {
+      throw new Error("POST path is not allowlisted as read-only");
+    }
+    return;
+  }
+  if (spec.method !== "GET" || spec.body != null) throw new Error("expected a read-only GET");
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    throw new Error("invalid Yahoo request or redirect path");
+  }
+  const allowed = page ? path === "/research-hub/screener/" || /^\/(?:$|(?:quote|markets|screener)(?:\/|$))/.test(path)
+    : asset ? isReadableAsset(url.pathname)
+    : /^\/(?:v\d+\/finance|ws|xhr)\//.test(path);
+  if (!allowed || /%2f/i.test(url.pathname) || BLOCKED_ROUTE.test(path) || /[%\\?#\x00-\x1f]|\/{2}/.test(path)) {
+    throw new Error(redirect ? "disallowed redirect path" : "GET path is not allowlisted as read-only");
+  }
+}
+
+function retryDelay(header: string | null, now: number): number {
+  if (!header) return 1000;
+  const ms = /^\d+(?:\.\d+)?$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+  return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms)) : 1000;
+}
+
+class NetworkFailure extends Error {}
+
+// Also interrupt injected sleeps and the shared HTTP limiter while the actual
+// fetch receives the same cancellation signal.
+async function interruptible<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+export interface TransportOptions {
+  fetcher?: typeof httpFetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  maxRetries?: number;
+  timeoutMs?: number;
+}
+
+export class YahooCaptureTransport {
+  private readonly fetcher: typeof httpFetch;
+  private readonly now: () => number;
+  private readonly sleep?: TransportOptions["sleep"];
+  private readonly maxRetries: number;
+  private readonly timeoutMs: number;
+  private cookie = "";
+  private crumb = "";
+  private crumbExpiresAt = 0;
+  requestsUsed = 0;
+  beforeRequest?: () => void;
+  signal?: AbortSignal;
+
+  constructor(options: TransportOptions = {}) {
+    this.fetcher = options.fetcher ?? httpFetch;
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep;
+    this.maxRetries = options.maxRetries ?? 2;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+  }
+
+  private async rawFetch(url: string, init: RequestInit): Promise<Response> {
+    this.signal?.throwIfAborted();
+    this.beforeRequest?.();
+    this.signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
+    this.requestsUsed++;
+    let response: Response;
+    try {
+      response = await interruptible(this.fetcher(url, { ...init, signal, redirect: "manual" }), signal);
+    } catch (error) {
+      this.networkError(error);
+    }
+    this.signal?.throwIfAborted();
+    if (response.status === 429) {
+      void response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error("Yahoo HTTP 429"), {
+        retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now()),
+      });
+    }
+    return response;
+  }
+
+  private networkError(error: unknown): never {
+    if (String(error instanceof Error ? error.message : error).includes("YAHOO_REQUEST_BUDGET_EXHAUSTED")) throw error;
+    this.signal?.throwIfAborted();
+    // Fetch and body errors can include a URL with a live crumb or proxy credentials.
+    throw new NetworkFailure(error instanceof Error && error.name === "TimeoutError"
+      ? "Yahoo request timed out" : "Yahoo network request failed");
+  }
+
+  private async readText(response: Response): Promise<string> {
+    try {
+      const text = await interruptible(response.text(), this.signal);
+      this.signal?.throwIfAborted();
+      return text;
+    } catch (error) {
+      this.networkError(error);
+    }
+  }
+
+  private async backoff(ms: number): Promise<void> {
+    this.signal?.throwIfAborted();
+    try {
+      if (this.sleep) await interruptible(this.sleep(ms), this.signal);
+      else await delay(ms, undefined, { signal: this.signal });
+    } finally {
+      this.signal?.throwIfAborted();
+    }
+  }
+
+  private async refreshAnonymousSession(): Promise<void> {
+    const cookieRes = await this.rawFetch("https://fc.yahoo.com/", {
+      method: "GET",
+      headers: { "user-agent": config.userAgent, accept: "text/plain,*/*" },
+    });
+    await this.readText(cookieRes);
+    if ((cookieRes.status >= 300 && cookieRes.status < 400) || cookieRes.status >= 500) throw new Error(`yahoo cookie HTTP ${cookieRes.status}`);
+    const cookie = cookieRes.headers.getSetCookie().map((v) => v.split(";")[0]).join("; ");
+    if (!cookie) throw new Error("yahoo: no cookie from fc.yahoo.com");
+    const crumbRes = await this.rawFetch("https://query2.finance.yahoo.com/v1/test/getcrumb", {
+      method: "GET",
+      headers: { "user-agent": config.userAgent, cookie },
+    });
+    const crumb = (await this.readText(crumbRes)).trim();
+    if (!crumbRes.ok || !crumb) throw new Error(`yahoo: crumb HTTP ${crumbRes.status}`);
+    this.cookie = cookie;
+    this.crumb = crumb;
+    this.crumbExpiresAt = this.now() + 25 * 60 * 1000;
+  }
+
+  private async session(): Promise<void> {
+    if (!this.crumb || this.now() >= this.crumbExpiresAt) await this.refreshAnonymousSession();
+  }
+
+  async capture(task: YahooTask, wiring: { runId?: string; dynamic?: boolean } = {}): Promise<Capture> {
+    const spec = task.request;
+    this.signal?.throwIfAborted();
+    if (!spec.path.startsWith("/") || /[?#\\]/.test(spec.path) || !URL.canParse("https://" + spec.host + spec.path)) {
+      throw new Error("invalid Yahoo request path");
+    }
+    const initial = new URL(buildUrl(spec));
+    if (initial.pathname !== spec.path) throw new Error("invalid Yahoo request path");
+    validateTarget(spec, initial);
+    const wantsCrumb = requiresCrumb(spec.host, spec.path);
+    let refreshedAfter401 = false;
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (wantsCrumb) await this.session();
+      let currentUrl = buildUrl(spec, wantsCrumb ? this.crumb : undefined);
+      let response: Response;
+      try {
+        for (let redirects = 0; ; redirects++) {
+          response = await this.rawFetch(currentUrl, {
+            method: spec.method,
+            headers: {
+              "user-agent": config.userAgent,
+              accept: "application/json, text/csv, text/plain, text/html, */*",
+              ...(wantsCrumb ? { cookie: this.cookie } : {}),
+              ...(spec.body != null ? { "content-type": "application/json" } : {}),
+            },
+            body: spec.body != null ? JSON.stringify(spec.body) : undefined,
+          });
+          if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          void response.body?.cancel().catch(() => {});
+          const location = response.headers.get("location");
+          if (!location || !URL.canParse(location, currentUrl)) throw new Error("invalid redirect location");
+          if (redirects >= 4) throw new Error("too many redirects");
+          const next = new URL(location, currentUrl);
+          validateTarget(spec, next, true);
+          currentUrl = next.toString();
+        }
+        if (response.status === 401 && wantsCrumb && !refreshedAfter401) {
+          void response.body?.cancel().catch(() => {});
+          refreshedAfter401 = true;
+          this.crumb = "";
+          this.crumbExpiresAt = 0;
+          attempt--;
+          continue;
+        }
+        if (response.status < 500) {
+          return await this.finishCapture(task, response, currentUrl, Boolean(wiring.dynamic ?? task.dynamic), null);
+        }
+        void response.body?.cancel().catch(() => {});
+        lastError = new Error(`HTTP ${response.status}`);
+      } catch (error) {
+        if (!(error instanceof NetworkFailure)) throw error;
+        lastError = error;
+      }
+      if (attempt < this.maxRetries) await this.backoff(250 * (attempt + 1));
+    }
+    return this.failureCapture(task, null, lastError ?? new Error("request failed"));
+  }
+
+  private async finishCapture(
+    task: YahooTask,
+    response: Response,
+    finalUrl: string,
+    dynamic: boolean,
+    error: string | null
+  ): Promise<Capture> {
+    const rawText = await this.readText(response);
+    const contentType = response.headers.get("content-type") ?? "";
+    // Discovery sources are parsed in memory, then stripped by the service.
+    const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
+    const flattened = discovery && response.ok
+      ? { bodyText: rawText, leaves: [], redactedPaths: [], contentType: safeText(contentType) }
+      : flattenResponseText(rawText, contentType);
+    const bodyText = flattened.bodyText;
+    const digest = createHash("sha256").update(bodyText).digest("hex");
+    const id = createHash("sha256")
+      .update(JSON.stringify({ taskKey: task.taskKey, digest, status: response.status }))
+      .digest("hex")
+      .slice(0, 32);
+    const final = new URL(finalUrl);
+    const query = sanitizeYahooQuery(Object.fromEntries(final.searchParams.entries()));
+    return {
+      id,
+      taskKey: task.taskKey,
+      dataset: task.dataset,
+      scopeKey: task.scopeKey,
+      variant: task.variant,
+      method: task.request.method,
+      host: final.hostname,
+      path: final.pathname,
+      query,
+      body: sanitizeYahooBody(task.request.body),
+      fetchedAt: new Date(this.now()).toISOString(),
+      status: response.status,
+      contentType: flattened.contentType,
+      byteLength: Buffer.byteLength(bodyText),
+      digest,
+      bodyText,
+      redactedPaths: flattened.redactedPaths,
+      leaves: flattened.leaves,
+      dynamic,
+      error,
+    };
+  }
+
+  private failureCapture(task: YahooTask, response: Response | null, error: Error): Capture {
+    const digest = createHash("sha256").update(`ERROR:${error.message}`).digest("hex");
+    const id = createHash("sha256").update(JSON.stringify({ taskKey: task.taskKey, digest })).digest("hex").slice(0, 32);
+    return {
+      id,
+      taskKey: task.taskKey,
+      dataset: task.dataset,
+      scopeKey: task.scopeKey,
+      variant: task.variant,
+      method: task.request.method,
+      host: task.request.host,
+      path: task.request.path,
+      query: sanitizeYahooQuery(task.request.query ?? {}),
+      body: sanitizeYahooBody(task.request.body),
+      fetchedAt: new Date(this.now()).toISOString(),
+      status: response?.status ?? 0,
+      contentType: response?.headers.get("content-type") ?? "",
+      byteLength: 0,
+      digest,
+      bodyText: "",
+      redactedPaths: [],
+      leaves: [],
+      dynamic: Boolean(task.dynamic),
+      error: error.message,
+    };
+  }
+}
+
+export function dynamicTaskFromSpec(input: {
+  dataset: string;
+  scopeKey: string;
+  variant: string;
+  request: YahooRequestSpec;
+  parentKey?: string | null;
+}): YahooTask {
+  return makeTask({ ...input, dynamic: true });
+}
+
+export function redactHeaderPreview(headers: Headers): string {
+  return [...headers.entries()]
+    .filter(([key]) => !SENSITIVE_KEY_RE.test(key))
+    .map(([key, value]) => `${key}: ${safeText(value)}`)
+    .join("\n");
+}
+
+export function redactedRequestKey(task: YahooTask): string {
+  return stableRequestKey(task.request);
+}
+
+export function methodAllowsBody(method: HttpMethod): boolean {
+  return method === "POST";
+}
+
+export function readJsonPointer(node: JsonNode, pointer: string): JsonNode | undefined {
+  if (pointer === "") return node;
+  if (!pointer.startsWith("/")) throw new Error("JSON Pointer must start with /");
+  let cur: JsonNode | undefined = node;
+  for (const raw of pointer.slice(1).split("/")) {
+    const segment = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (segment === "__proto__" || segment === "prototype" || segment === "constructor") {
+      throw new Error(`unsafe JSON Pointer segment: ${segment}`);
+    }
+    if (!cur) return undefined;
+    if (cur.kind === "object") {
+      cur = cur.entries.find((entry) => entry.key === segment)?.value;
+    } else if (cur.kind === "array") {
+      if (!/^(?:0|[1-9]\d*)$/.test(segment)) return undefined;
+      const index = Number(segment);
+      if (index >= cur.items.length) return undefined;
+      cur = cur.items[index];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}

@@ -34,12 +34,12 @@ The package already ships compiled `dist/`, so no local build step is needed —
 yahoo-stock-mcp --version        # print version
 yahoo-stock-mcp --help           # print usage (also: yahoo-stock-mcp help sync)
 
-# 1. (Optional) choose where the SQLite file lives.
+# 1. Set the SQLite file used by sync and server.
 #    Without this, db:init uses a per-user data directory:
 #      Linux   ${XDG_DATA_HOME:-~/.local/share}/yahoo-stock-mcp/stocks.db
 #      macOS   ~/Library/Application Support/yahoo-stock-mcp/stocks.db
 #      Windows %APPDATA%\yahoo-stock-mcp\stocks.db
-#    YAHOO_STOCK_MCP_SQLITE_PATH=/path/to/stocks.db
+export YAHOO_STOCK_MCP_SQLITE_PATH="$HOME/stocks.db"
 
 # 2. Initialise the database (creates the file and applies every migration).
 yahoo-stock-mcp db:init
@@ -48,7 +48,7 @@ yahoo-stock-mcp db:init
 yahoo-stock-mcp db:migrate
 
 # 3. Full sync of one stock (pull history from 2000-01-01 + all fundamentals)
-yahoo-stock-mcp sync --symbol NVDA --full
+yahoo-stock-mcp sync --symbol NVDA --full --yahoo compact
 
 # Incremental sync afterwards (only new data)
 yahoo-stock-mcp sync --symbol NVDA
@@ -57,7 +57,7 @@ yahoo-stock-mcp sync --symbol NVDA
 yahoo-stock-mcp sync --symbol NVDA --intraday 15m
 
 # Sync every stored symbol
-yahoo-stock-mcp sync --all --full
+yahoo-stock-mcp sync --all --full --yahoo compact
 
 # Sync all GICS sector ETFs + constituents (sector rotation data)
 yahoo-stock-mcp sync --sectors
@@ -65,6 +65,37 @@ yahoo-stock-mcp sync --sectors
 # 4. Start the MCP server (stdio)
 yahoo-stock-mcp server
 ```
+
+## Exhaustive Yahoo capture
+
+The `all` mode is a persistent, resumable capture engine. It stores redacted raw responses plus a lossless JSON Pointer leaf index, so unknown nested fields remain readable without changing a hand-written parser first.
+
+```bash
+# Plan only: no network and no database writes
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --dry-run
+
+# Full capture: 1,143 financial series probes, 45 summary modules, 13 chart intervals,
+# every option expiration, search/research, market/taxonomy/screener, and same-origin discovery
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --stream-seconds 60
+
+# Pause at a budget, then continue the same run
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --max-requests 500
+yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
+
+# Explicit market-universe traversal (persisted as a resumable Yahoo queue)
+yahoo-stock-mcp sync --yahoo all --universe US,HK
+
+# Legacy lightweight sync remains available
+yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
+```
+
+CLI `--full` selects `all` by default. Incremental runs remember the mode per symbol until you select `--yahoo compact`. Use the quick-start compact command to register a new symbol for conventional queries. After an unbudgeted CLI capture finishes, registered instruments also run the existing sync to update Investing data, conventional tables and sync state. Paused and budgeted runs skip this step. MCP `sync_yahoo` writes the archive only. Use `sync_stock` for conventional tables.
+
+A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
+
+Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening and several GB of indexed data. Only `--universe` expands the resulting symbols individually. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
+
+Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
 
 ## Command reference
 

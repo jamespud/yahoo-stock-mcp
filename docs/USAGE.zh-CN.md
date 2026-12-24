@@ -34,12 +34,12 @@ codex plugin marketplace add jamespud/yahoo-stock-mcp
 yahoo-stock-mcp --version        # 打印版本号
 yahoo-stock-mcp --help           # 打印使用说明（也可用：yahoo-stock-mcp help sync）
 
-# 1.（可选）指定 SQLite 文件位置。
+# 1. 指定 sync 和 server 使用的 SQLite 文件。
 #    不设置时 db:init 使用用户数据目录：
 #      Linux   ${XDG_DATA_HOME:-~/.local/share}/yahoo-stock-mcp/stocks.db
 #      macOS   ~/Library/Application Support/yahoo-stock-mcp/stocks.db
 #      Windows %APPDATA%\yahoo-stock-mcp\stocks.db
-#    YAHOO_STOCK_MCP_SQLITE_PATH=/path/to/stocks.db
+export YAHOO_STOCK_MCP_SQLITE_PATH="$HOME/stocks.db"
 
 # 2. 初始化数据库（创建文件并应用全部迁移）。
 yahoo-stock-mcp db:init
@@ -48,7 +48,7 @@ yahoo-stock-mcp db:init
 yahoo-stock-mcp db:migrate
 
 # 3. 全量同步一只股票（从 2000-01-01 开始拉历史 + 全部基本面）
-yahoo-stock-mcp sync --symbol NVDA --full
+yahoo-stock-mcp sync --symbol NVDA --full --yahoo compact
 
 # 之后增量同步（只拉新增数据）
 yahoo-stock-mcp sync --symbol NVDA
@@ -57,7 +57,7 @@ yahoo-stock-mcp sync --symbol NVDA
 yahoo-stock-mcp sync --symbol NVDA --intraday 15m
 
 # 同步所有已入库标的
-yahoo-stock-mcp sync --all --full
+yahoo-stock-mcp sync --all --full --yahoo compact
 
 # 同步全部 GICS 板块 ETF 行情 + 成分股（板块轮动数据）
 yahoo-stock-mcp sync --sectors
@@ -65,6 +65,37 @@ yahoo-stock-mcp sync --sectors
 # 4. 启动 MCP server（stdio）
 yahoo-stock-mcp server
 ```
+
+## Yahoo 激进全覆盖
+
+`all` 模式是持久化、可续跑的全量采集引擎。它同时保存脱敏原文和无损 JSON Pointer 叶子索引，新出现的深层字段不需要先写解析器就能查询。
+
+```bash
+# 只生成计划，不联网也不写数据库
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --dry-run
+
+# 全量采集：1,143 个财报/指标探针、45 个摘要模块、13 个图表周期、
+# 全部期权到期日、搜索/研究、市场/行业/筛选器以及同源动态发现
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --stream-seconds 60
+
+# 到预算后暂停，再续跑同一个任务
+yahoo-stock-mcp sync --yahoo all --symbol AAPL --max-requests 500
+yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
+
+# 显式遍历市场范围（所有发现的标的进入可续跑 Yahoo 队列）
+yahoo-stock-mcp sync --yahoo all --universe US,HK
+
+# 仍保留旧的轻量路径
+yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
+```
+
+CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模式，直到显式切回 `--yahoo compact`。首次登记新标的并写入常规查询表，请使用上面的 compact 命令。已登记标的在无预算的 CLI 全量归档结束后还会调用原同步流程，更新 Investing、常规表和同步状态。指定预算或处于暂停状态时跳过该步骤。MCP 的 `sync_yahoo` 只写归档，常规同步仍用 `sync_stock`。
+
+`--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的 all 任务，不能和 `--resume` 同用。显式参数优先于清单值。
+
+请求和字节上限按整次运行累计。鉴权和重试计入请求数，单个响应放不下时暂停，增加预算后重新获取。HTTP 429 会返回 `retryAt`，到期后用原 ID 续跑。MCP 每次分配 20 秒，超时保留待办。单只股票也会触发所在市场的筛选，叶子索引可能占用数 GB。只有 `--universe` 会进一步逐股采集，建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
+
+退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
 
 ## 命令参考
 

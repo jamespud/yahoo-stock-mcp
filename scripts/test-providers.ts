@@ -26,10 +26,12 @@ import {
 } from "../src/providers/priority.js";
 import {
   buildYahooFundamentalsUrl,
+  buildYahooNewsUrl,
   classifyYahooFinancialStatement,
   extractRatiosFromSummary,
   YAHOO_SUMMARY_MODULES,
   parseYahooFundamentalsResponse,
+  requireYahooCoreStatements,
   extractCalendarEvents,
   extractDividendsFromSummary,
   extractInstitutionalHolders,
@@ -809,6 +811,37 @@ assert.throws(
   /no requested data series.*annualTotalRevenue/,
   "unrequested series must not satisfy the requested-series guard"
 );
+
+assert.equal(new URL(buildYahooNewsUrl("AAPL", 20)).searchParams.get("newsCount"), "20");
+assert.equal(classifyYahooFinancialStatement("EQ4P8_3M"), "INCOME");
+assert.equal(classifyYahooFinancialStatement("EQAFC_TTM"), "INCOME");
+const modernIncome = parseYahooFundamentalsResponse({ timeseries: { result: [{
+  EQ4P8_3M: [{ asOfDate: "2026-09-30", periodType: "3M", currencyCode: "USD", restatedValue: { raw: 2 } }],
+  EQAFC_TTM: [{ asOfDate: "2026-09-30", periodType: "TTM", reportedValue: { raw: 10 } }],
+}] } }, ["EQ4P8_3M", "EQAFC_TTM"]);
+assert.deepEqual(modernIncome.map(f => [f.periodType, f.fieldName, f.value, f.valueBasis]), [
+  ["QUARTERLY", "Diluted EPS", 2, "restated"],
+  ["LTM", "Diluted Average Shares", 10, "reported"],
+]);
+
+// Keep each statement family populated even when a required canary field is missing.
+const coreKeys = [
+  "annualTotalRevenue", "quarterlyTotalRevenue", "annualTotalAssets", "annualOperatingCashFlow",
+  "annualNetIncome", "annualTotalLiabilitiesNetMinorityInterest", "quarterlyTotalAssets", "annualFreeCashFlow",
+];
+const coreFields = parseYahooFundamentalsResponse({
+  timeseries: {
+    result: coreKeys.map((key) => ({ [key]: [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 42 } }] })),
+  },
+}, coreKeys);
+assert.doesNotThrow(() => requireYahooCoreStatements(coreFields));
+for (const [frequency, name] of [
+  ["ANNUAL", "Total Revenue"], ["QUARTERLY", "Total Revenue"],
+  ["ANNUAL", "Total Assets"], ["ANNUAL", "Operating Cash Flow"],
+]) {
+  const partial = coreFields.filter((f) => f.periodType !== frequency || f.fieldName !== name);
+  assert.throws(() => requireYahooCoreStatements(partial), new RegExp(frequency + " " + name, "i"));
+}
 
 // ── dividends: never synthesize a provider date ──
 

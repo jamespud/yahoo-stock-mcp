@@ -1,0 +1,255 @@
+import { makeTask, type YahooTask } from "../providers/yahoo-contracts.js";
+import { sqliteDatabase } from "../storage/sqlite.js";
+
+export interface Continuation {
+  children: YahooTask[];
+  terminal?: string;
+  failure?: string;
+  members?: string[];
+}
+
+function invalid(failure: string): Continuation {
+  return { children: [], failure };
+}
+
+const MAX_WINDOW = 10_000;
+function partition(task: YahooTask, rows: any[]): Continuation {
+  const body = task.request.body as any;
+  const field = "intradaymarketcap";
+  const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
+  const spawn = (name: string, ...conditions: unknown[]) =>
+    makeTask({
+      dataset: task.dataset,
+      scopeKey: task.scopeKey,
+      parentKey: task.taskKey,
+      variant: task.variant.replace(/:\d+$/, `:${name}:0`),
+      request: {
+        ...task.request,
+        body: {
+          ...body,
+          offset: 0,
+          sortField: "ticker",
+          query: { operator: "and", operands: [...body.query.operands, ...conditions] },
+        },
+      },
+    });
+  if (/^(?:retry:)?custom:region:\d+$/.test(task.variant)) {
+    // Yahoo clamps offsets above 10k. Use disjoint half-open bands, including absent caps.
+    return {
+      terminal: "partitioned",
+      children: [
+        spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }),
+        spawn("small", condition("gte", 0), condition("lt", 1e8)),
+        spawn("medium", condition("gte", 1e8), condition("lt", 1e9)),
+        spawn("large", condition("gte", 1e9)),
+      ],
+    };
+  }
+  const caps = [...new Set<number>(rows.map((r) => r.marketCap).filter(Number.isFinite))].sort((a, b) => a - b);
+  if (caps.length < 2) return invalid("screener truncated: no separating market cap");
+  const pivot = caps[Math.floor(caps.length / 2)];
+  const stagnant = body.query.operands.some(
+    (op: any) =>
+      op.operands[0] === field && (op.operator === "gte" ? pivot <= op.operands[1] : pivot >= op.operands[1]),
+  );
+  if (stagnant) return invalid("screener partition did not narrow the range");
+  return {
+    terminal: "partitioned",
+    children: [spawn("lo", condition("lt", pivot)), spawn("hi", condition("gte", pivot))],
+  };
+}
+
+function screenRows(result: any): any[] | undefined {
+  return Array.isArray(result?.quotes)
+    ? result.quotes
+    : Array.isArray(result?.documents)
+      ? result.documents
+      : undefined;
+}
+
+function screenFamily(variant: string) {
+  return variant.match(/^(?:retry:)?custom:region:/)?.[0] ?? variant.replace(/\d+$/, "");
+}
+
+// One fresh generation per query. Keep every superseded response for audit,
+// but never seed a universe or count its rows against the replacement snapshot.
+export async function screenPage(runId: string, task: YahooTask, data: any): Promise<Continuation> {
+  const family = screenFamily(task.variant);
+  const db = await sqliteDatabase();
+  const retry = "retry:" + family + "0";
+  if (
+    !family.startsWith("retry:") &&
+    db
+      .prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND scope_key=? AND dataset='screener' AND variant=?")
+      .get(runId, task.scopeKey, retry)
+  )
+    return { children: [], terminal: "superseded" };
+  const page = await checkScreen(runId, task, data, family);
+  if (!page.failure || family.startsWith("retry:")) return page;
+  const root = db
+    .prepare("SELECT * FROM yahoo_tasks WHERE run_id=? AND scope_key=? AND dataset='screener' AND variant=?")
+    .get(runId, task.scopeKey, family + "0");
+  if (!root) return page;
+  return {
+    terminal: "snapshot-retry",
+    children: [
+      makeTask({
+        dataset: "screener",
+        scopeKey: task.scopeKey,
+        variant: retry,
+        parentKey: task.taskKey,
+        request: {
+          method: root.method,
+          host: root.host,
+          path: root.path,
+          query: JSON.parse(root.query_json),
+          body: root.body_text ? JSON.parse(root.body_text) : undefined,
+        },
+      }),
+    ],
+  };
+}
+
+async function checkScreen(runId: string, task: YahooTask, data: any, family: string): Promise<Continuation> {
+  const result = data?.finance?.result?.[0];
+  const rows = screenRows(result);
+  if (!rows || rows.some((r) => typeof r?.symbol !== "string" || !r.symbol.trim()))
+    return invalid("invalid screener members");
+  const post = task.request.method === "POST";
+  const body = task.request.body as any;
+  const start = Number(post ? body.offset : (task.request.query?.start ?? 0));
+  const total = result.total;
+  if (!Number.isSafeInteger(total) || total < 0) return invalid("invalid screener total");
+  if (!Number.isSafeInteger(result.start) || result.start < 0) return invalid("missing screener start");
+  const next = start + rows.length;
+  const clamped = result.start !== start;
+  if (post && ((start === 0 && total > MAX_WINDOW) || (clamped && start >= MAX_WINDOW))) {
+    return partition(task, rows);
+  }
+  if (clamped || next > total || (!rows.length && next < total)) {
+    return invalid(`screener truncated or drifted: requested=${start} returned=${result.start} total=${total}`);
+  }
+  const prefix = task.variant.replace(/\d+$/, "");
+  const db = await sqliteDatabase();
+  const page = (variant: string) =>
+    db
+      .prepare(
+        "SELECT body_text FROM yahoo_captures WHERE run_id=? AND dataset='screener' AND scope_key=? AND variant=?",
+      )
+      .get(runId, task.scopeKey, variant);
+  if (start > 0) {
+    const first = page(prefix + "0");
+    const initial = first && JSON.parse(String(first.body_text)).finance.result[0];
+    if (!initial || (initial.total ?? null) !== (result.total ?? null))
+      return invalid("screener total changed while paging");
+    if (rows.length && screenRows(initial)?.[0]?.symbol === rows[0].symbol)
+      return invalid("screener repeated first member");
+  }
+  if (next < total) {
+    if (!rows.length) return invalid("screener made no progress");
+    const request = post
+      ? { ...task.request, body: { ...body, offset: next } }
+      : { ...task.request, query: { ...task.request.query, start: next } };
+    return {
+      children: [
+        makeTask({
+          dataset: task.dataset,
+          scopeKey: task.scopeKey,
+          parentKey: task.taskKey,
+          variant: prefix + next,
+          request,
+        }),
+      ],
+    };
+  }
+
+  // Only seal the snapshot after all siblings have finished. Reconstruct IDs from durable
+  // responses so the same checks apply after a pause or process restart.
+
+  const other = db
+    .prepare(
+      `SELECT 1 FROM yahoo_tasks WHERE run_id=? AND dataset='screener' AND scope_key=?
+    AND task_key<>? AND status='pending' AND substr(variant,1,?)=? LIMIT 1`,
+    )
+    .get(runId, task.scopeKey, task.taskKey, family.length, family);
+  const check = other ? prefix : family;
+  const seen = new Set(rows.map((r) => r.symbol));
+  let expected = total;
+  let count = rows.length;
+  for (const row of db
+    .prepare(
+      `SELECT c.body_text,c.variant,t.terminal FROM yahoo_captures c
+    JOIN yahoo_tasks t USING(run_id,task_key) WHERE c.run_id=? AND c.dataset='screener' AND c.scope_key=?
+    AND substr(c.variant,1,?)=? AND c.http_status=200`,
+    )
+    .iterate(runId, task.scopeKey, check.length, check)) {
+    const saved = JSON.parse(String(row.body_text)).finance.result[0];
+    if (row.variant === check + "0") expected = saved.total ?? null;
+    if (row.terminal === "partitioned") continue;
+    const previous = screenRows(saved) ?? [];
+    count += previous.length;
+    for (const member of previous) seen.add(member.symbol);
+  }
+  if (count !== seen.size || (expected != null && seen.size !== Number(expected))) {
+    return invalid(`screener unique members ${seen.size}, rows ${count}, expected ${expected}`);
+  }
+  return { children: [], terminal: rows.length ? "verified-members" : "empty", members: other ? undefined : [...seen] };
+}
+
+function searchIds(data: any): string[] {
+  return Object.entries(data ?? {}).flatMap(([branch, entries]) =>
+    Array.isArray(entries)
+      ? entries.map(
+          (item) =>
+            `${branch}:${item?.uuid ?? item?.symbol ?? item?.id ?? item?.url ?? item?.link ?? item?.title ?? JSON.stringify(item)}`,
+        )
+      : [],
+  );
+}
+
+export async function searchPage(runId: string, task: YahooTask, data: any): Promise<Continuation> {
+  if (!Array.isArray(data?.quotes) && !Array.isArray(data?.news)) return invalid("invalid search envelope");
+  const query = task.request.query!;
+  const db = await sqliteDatabase();
+  // A larger count may overlap a later offset page. Only compare each traversal
+  // against its own previous pages and the common root.
+  const family = task.variant.split(":")[0] + ":";
+  const seen = new Set<string>();
+  for (const row of db
+    .prepare(
+      `SELECT body_text FROM yahoo_captures WHERE run_id=? AND scope_key=?
+    AND dataset='search' AND http_status=200 AND (variant='start:0' OR substr(variant,1,?)=?)`,
+    )
+    .iterate(runId, task.scopeKey, family.length, family)) {
+    for (const key of searchIds(JSON.parse(String(row.body_text)))) seen.add(key);
+  }
+  const ids = searchIds(data);
+  const fresh = ids.some((id) => !seen.has(id));
+  const children: YahooTask[] = [];
+  const add = (variant: string, params: Record<string, number>) =>
+    children.push(
+      makeTask({
+        dataset: task.dataset,
+        scopeKey: task.scopeKey,
+        parentKey: task.taskKey,
+        variant,
+        request: { ...task.request, query: { ...query, ...params } },
+      }),
+    );
+  const root = task.variant === "start:0";
+  if ((root || task.variant.startsWith("grow:")) && fresh) {
+    const newsCount = Number(query.newsCount) + 20;
+    const quotesCount = Number(query.quotesCount) + 20;
+    add(`grow:${newsCount}`, { newsCount, quotesCount });
+  }
+  // Offset branches advance independently. A page of 20 quotes cannot advance by 50 news.
+  for (const branch of ["news", "quotes"] as const) {
+    const records = data[branch];
+    const prefix = branch === "news" ? "start:" : "quotes:";
+    if (!records?.length || !(root || task.variant.startsWith(prefix))) continue;
+    if (!searchIds({ [branch]: records }).some((id) => !seen.has(id))) continue;
+    const start = Number(query.start ?? 0) + records.length;
+    add(prefix + start, { start, [branch === "news" ? "quotesCount" : "newsCount"]: 0 });
+  }
+  return { children, terminal: fresh ? "complete" : ids.length ? "no-new-ids" : "empty" };
+}

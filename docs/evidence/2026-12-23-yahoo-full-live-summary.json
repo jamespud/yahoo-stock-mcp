@@ -1,0 +1,313 @@
+{
+  "date": "2026-12-23",
+  "baseline": "afc9b3b",
+  "node": "v22.22.0",
+  "egress": "configured local proxy; anonymous Yahoo session; no credentials stored",
+  "fullRun": {
+    "runId": "9dd206cf-2af9-48f8-8c3d-766529438928",
+    "status": "limited",
+    "exitCode": 2,
+    "requestsUsed": 662,
+    "bytesUsed": 72994843,
+    "taskCounts": {
+      "complete": 547,
+      "limited": 108,
+      "restricted": 1
+    },
+    "financial": {
+      "coreExpected": 994,
+      "coreCaptured": 994,
+      "coreMissing": [],
+      "extraProbeKeys": 149,
+      "extraObserved": 0
+    },
+    "optionExpiries": {
+      "root": 22,
+      "childComplete": 21
+    },
+    "searchNewsObserved": 49,
+    "discovery": {
+      "pages": 10,
+      "assets": 9,
+      "dynamic2xx": 17
+    },
+    "datasets": [
+      {
+        "dataset": "calendar",
+        "status": "complete",
+        "tasks": 3,
+        "leaves": 864,
+        "bytes": 11275,
+        "requests": 3
+      },
+      {
+        "dataset": "chart",
+        "status": "complete",
+        "tasks": 109,
+        "leaves": 640073,
+        "bytes": 8291741,
+        "requests": 109
+      },
+      {
+        "dataset": "discovery-asset",
+        "status": "complete",
+        "tasks": 9,
+        "leaves": 0,
+        "bytes": 1646363,
+        "requests": 9
+      },
+      {
+        "dataset": "discovery-page",
+        "status": "complete",
+        "tasks": 10,
+        "leaves": 0,
+        "bytes": 9357470,
+        "requests": 11
+      },
+      {
+        "dataset": "dynamic",
+        "status": "complete",
+        "tasks": 17,
+        "leaves": 5005,
+        "bytes": 128748,
+        "requests": 17
+      },
+      {
+        "dataset": "dynamic",
+        "status": "limited",
+        "tasks": 10,
+        "leaves": 14,
+        "bytes": 2278,
+        "requests": 10
+      },
+      {
+        "dataset": "extensions",
+        "status": "restricted",
+        "tasks": 1,
+        "leaves": 3,
+        "bytes": 97,
+        "requests": 4
+      },
+      {
+        "dataset": "insights",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 518,
+        "bytes": 140349,
+        "requests": 1
+      },
+      {
+        "dataset": "lookup",
+        "status": "complete",
+        "tasks": 7,
+        "leaves": 1232,
+        "bytes": 32276,
+        "requests": 7
+      },
+      {
+        "dataset": "market",
+        "status": "complete",
+        "tasks": 3,
+        "leaves": 693,
+        "bytes": 17716,
+        "requests": 3
+      },
+      {
+        "dataset": "options",
+        "status": "complete",
+        "tasks": 22,
+        "leaves": 46335,
+        "bytes": 958543,
+        "requests": 22
+      },
+      {
+        "dataset": "peers",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 12,
+        "bytes": 252,
+        "requests": 1
+      },
+      {
+        "dataset": "quote",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 88,
+        "bytes": 2537,
+        "requests": 3
+      },
+      {
+        "dataset": "screener",
+        "status": "complete",
+        "tasks": 91,
+        "leaves": 1717127,
+        "bytes": 48946072,
+        "requests": 91
+      },
+      {
+        "dataset": "search",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 940,
+        "bytes": 39200,
+        "requests": 1
+      },
+      {
+        "dataset": "statements",
+        "status": "complete",
+        "tasks": 115,
+        "leaves": 12800,
+        "bytes": 313678,
+        "requests": 115
+      },
+      {
+        "dataset": "statements",
+        "status": "limited",
+        "tasks": 98,
+        "leaves": 294,
+        "bytes": 10486,
+        "requests": 98
+      },
+      {
+        "dataset": "summary",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 12351,
+        "bytes": 322872,
+        "requests": 1
+      },
+      {
+        "dataset": "taxonomy",
+        "status": "complete",
+        "tasks": 156,
+        "leaves": 94776,
+        "bytes": 2772890,
+        "requests": 156
+      }
+    ],
+    "blockers": [],
+    "limits": [
+      "upstream limited tasks: 108",
+      "anonymous restricted tasks: 1"
+    ]
+  },
+  "financialMatrix": {
+    "coreKeys": 994,
+    "batches": 19,
+    "symbols": {
+      "AAPL": {
+        "requests": 19,
+        "non200": 0,
+        "requestedCoreKeys": 994,
+        "returnedMetaKeys": 994,
+        "withFiniteValues": 385,
+        "missingReturnedMeta": 0
+      },
+      "MSFT": {
+        "requests": 19,
+        "non200": 0,
+        "requestedCoreKeys": 994,
+        "returnedMetaKeys": 994,
+        "withFiniteValues": 474,
+        "missingReturnedMeta": 0
+      },
+      "JPM": {
+        "requests": 19,
+        "non200": 0,
+        "requestedCoreKeys": 994,
+        "returnedMetaKeys": 994,
+        "withFiniteValues": 366,
+        "missingReturnedMeta": 0
+      },
+      "0700.HK": {
+        "requests": 19,
+        "non200": 0,
+        "requestedCoreKeys": 994,
+        "returnedMetaKeys": 994,
+        "withFiniteValues": 406,
+        "missingReturnedMeta": 0
+      }
+    },
+    "allSymbolsReturnedAllCore": true
+  },
+  "crossMarketSummary": {
+    "AAPL": {
+      "status": 200,
+      "modules": 36,
+      "leaves": 12366
+    },
+    "0700.HK": {
+      "status": 200,
+      "modules": 33,
+      "leaves": 2458
+    },
+    "7203.T": {
+      "status": 200,
+      "modules": 33,
+      "leaves": 1932
+    },
+    "SPY": {
+      "status": 200,
+      "modules": 11,
+      "leaves": 394
+    },
+    "BTC-USD": {
+      "status": 200,
+      "modules": 7,
+      "leaves": 120
+    }
+  },
+  "intradayPagination": {
+    "1m": {
+      "from": "2026-12-16",
+      "to": "2026-12-23",
+      "app": 2123,
+      "directFiltered": 2123,
+      "missing": 0,
+      "extra": 0,
+      "sameTimestampSet": true
+    },
+    "5m": {
+      "from": "2026-12-16",
+      "to": "2026-12-23",
+      "app": 426,
+      "directFiltered": 426,
+      "missing": 0,
+      "extra": 0,
+      "sameTimestampSet": true
+    }
+  },
+  "canary": {
+    "status": "PASS",
+    "checks": [
+      "yahoo.chart",
+      "yahoo.quoteSummary",
+      "yahoo.fundamentals",
+      "yahoo.options",
+      "yahoo.news",
+      "investing.snapshot"
+    ],
+    "aaplAnnualRevenuePeriod": "2026-09-30",
+    "aaplQuarterlyRevenuePeriod": "2026-09-30",
+    "aaplOptionExpirations": 22
+  },
+  "stdioMcp": {
+    "tools": 34,
+    "catalogVersion": "2026-12-23.v3.1",
+    "optionCoverage": 22,
+    "payloadPointerMatchedSqlite": true
+  },
+  "stream": {
+    "symbol": "AAPL",
+    "connected": true,
+    "verified": true,
+    "seconds": 8,
+    "frames": 7,
+    "decodedAapl": 7,
+    "gaps": 0,
+    "lastPrice": 341.7349853515625,
+    "lastTime": 1798046899000,
+    "unknownFields": 2,
+    "errors": []
+  }
+}

@@ -17,8 +17,16 @@ npm run test:indicators # technical-indicator fixtures and edge cases (no DB req
 npm run test:db         # query + migration layer in a throwaway database: queries, LIMIT binding, legacy-schema replay
 npm run test:db-bootstrap # optional missing-database bootstrap integration (needs YAHOO_STOCK_MCP_TEST_ADMIN_DATABASE_URL)
 npm run test:mcp        # protocol layer: initialize/tools/list/tools/call end-to-end + stdin close exit
+npm run test:yahoo-full # lossless capture, catalog, discovery, pagination, budget/resume and storage
+npm run verify:yahoo-full -- --replay  # offline verifier
+npm run verify:yahoo-full -- --db /path/to/archive.db --runId "$RUN_ID"
+npm run verify:yahoo-matrix -- --output matrix.json
 npm test                # every group
 ```
+
+`verify:yahoo-full -- --db` uses a private copy to rebuild leaves from redacted bodies and compare the SQLite archive with paginated stdio MCP payloads, leaves and coverage. It also checks business fields and task counts. Exit codes are 0 for complete, 1 for blocked and 2 for limited. Verification rejects a changing source. Set `RUN_ID` to the target run or omit `--runId` for the latest run.
+
+`verify:yahoo-matrix` calls live providers. It compares the last seven complete UTC days by default and accepts `--from YYYY-MM-DD --to YYYY-MM-DD`. Empty or mismatched timestamp sets fail verification.
 
 Tests use a dedicated `ZZTEST` symbol and clean up automatically. `test:db` goes further and runs
 `scripts/test-db.ts` inside a throwaway database created and dropped by
@@ -37,6 +45,11 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | Tool | Description |
 |---|---|
 | `sync_stock` | Full/incremental sync of one stock into SQLite |
+| `sync_yahoo` | Persistent exhaustive Yahoo capture with discovery, budgets and resume IDs |
+| `get_yahoo_coverage` | Per-run/dataset task, capture, leaf, byte and issue coverage |
+| `get_yahoo_history` | Cursor-paginated lossless JSON Pointer leaf query |
+| `get_yahoo_payload` | Redacted raw capture chunks or one exact JSON Pointer value |
+| `get_yahoo_catalog` | Built-in exhaustive catalog and fixed coverage floor |
 | `search_symbol` | Search stored instruments by symbol/name |
 | `get_quote` | Latest quote + key metrics |
 | `get_bars` | Historical candles (1d/1wk/1mo) |

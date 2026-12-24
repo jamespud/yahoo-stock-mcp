@@ -1,0 +1,1862 @@
+{
+  "baseline": "afc9b3b",
+  "auditDate": "2026-12-23",
+  "meaning": "Sample counts and top-level keys only. Presence does not prove nonempty data. Never use as live constants. No response bodies or credentials.",
+  "symbols": [
+    "AAPL",
+    "MSFT",
+    "NVDA",
+    "JPM",
+    "XOM",
+    "TSLA",
+    "0700.HK",
+    "7203.T",
+    "SPY",
+    "XLK",
+    "^GSPC",
+    "BTC-USD",
+    "EURUSD=X",
+    "GC=F",
+    "VFIAX"
+  ],
+  "productionModules": [
+    "price",
+    "summaryDetail",
+    "defaultKeyStatistics",
+    "financialData",
+    "assetProfile",
+    "quoteType",
+    "calendarEvents",
+    "earnings",
+    "recommendationTrend",
+    "earningsTrend",
+    "institutionOwnership",
+    "fundOwnership",
+    "majorHoldersBreakdown",
+    "insiderTransactions",
+    "upgradeDowngradeHistory",
+    "summaryProfile",
+    "topHoldings"
+  ],
+  "extraModules": [
+    "fundProfile",
+    "esgScores",
+    "incomeStatementHistory",
+    "incomeStatementHistoryQuarterly",
+    "balanceSheetHistory",
+    "balanceSheetHistoryQuarterly",
+    "cashFlowStatementHistory",
+    "cashFlowStatementHistoryQuarterly",
+    "secFilings",
+    "majorDirectHolders",
+    "insiderHolders",
+    "netSharePurchaseActivity",
+    "earningsHistory",
+    "earningsHistoryGaap",
+    "earningsHistoryNonGaap",
+    "earningsTrendGaap",
+    "earningsTrendNonGaap",
+    "industryTrend",
+    "indexTrend",
+    "sectorTrend",
+    "futuresChain",
+    "corporateActions",
+    "cashflowStatementHistory",
+    "cashflowStatementHistoryQuarterly",
+    "fundPerformance",
+    "pageViews",
+    "symbol",
+    "priceHint"
+  ],
+  "extraProbeSymbols": [
+    "AAPL",
+    "JPM",
+    "SPY",
+    "VFIAX",
+    "GC=F"
+  ],
+  "summary": {
+    "price": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "BTC-USD",
+        "EURUSD=X",
+        "GC=F",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM",
+        "^GSPC"
+      ],
+      "observedKeys": [
+        "averageDailyVolume10Day",
+        "averageDailyVolume3Month",
+        "circulatingSupply",
+        "currency",
+        "currencySymbol",
+        "exchange",
+        "exchangeDataDelayedBy",
+        "exchangeName",
+        "expireDate",
+        "fromCurrency",
+        "fulldayChange",
+        "fulldayChangePercent",
+        "fulldayPrice",
+        "lastMarket",
+        "longName",
+        "marketCap",
+        "marketState",
+        "maxAge",
+        "openInterest",
+        "postMarketChange",
+        "postMarketChangePercent",
+        "postMarketPrice",
+        "postMarketSource",
+        "postMarketTime",
+        "preMarketSource",
+        "priceHint",
+        "quoteSourceName",
+        "quoteType",
+        "regularMarketChange",
+        "regularMarketChangePercent",
+        "regularMarketDayHigh",
+        "regularMarketDayLow",
+        "regularMarketOpen",
+        "regularMarketPreviousClose",
+        "regularMarketPrice",
+        "regularMarketSource",
+        "regularMarketTime",
+        "regularMarketVolume",
+        "shortName",
+        "symbol",
+        "toCurrency",
+        "underlyingSymbol",
+        "volume24Hr",
+        "volumeAllCurrencies"
+      ]
+    },
+    "summaryDetail": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "BTC-USD",
+        "EURUSD=X",
+        "GC=F",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM",
+        "^GSPC"
+      ],
+      "observedKeys": [
+        "algorithm",
+        "allTimeHigh",
+        "allTimeLow",
+        "ask",
+        "askSize",
+        "averageDailyVolume10Day",
+        "averageVolume",
+        "averageVolume10days",
+        "beta",
+        "bid",
+        "bidSize",
+        "circulatingSupply",
+        "coinMarketCapLink",
+        "currency",
+        "dayHigh",
+        "dayLow",
+        "dividendRate",
+        "dividendYield",
+        "exDividendDate",
+        "expireDate",
+        "fiftyDayAverage",
+        "fiftyTwoWeekHigh",
+        "fiftyTwoWeekLow",
+        "fiveYearAvgDividendYield",
+        "forwardPE",
+        "fromCurrency",
+        "fulldayChange",
+        "fulldayChangePercent",
+        "fulldayPrice",
+        "fullyDilutedValue",
+        "lastMarket",
+        "marketCap",
+        "maxAge",
+        "maxSupply",
+        "navPrice",
+        "open",
+        "openInterest",
+        "payoutRatio",
+        "previousClose",
+        "priceHint",
+        "priceToSalesTrailing12Months",
+        "regularMarketDayHigh",
+        "regularMarketDayLow",
+        "regularMarketOpen",
+        "regularMarketPreviousClose",
+        "regularMarketVolume",
+        "startDate",
+        "toCurrency",
+        "totalAssets",
+        "totalSupply",
+        "tradeable",
+        "trailingAnnualDividendRate",
+        "trailingAnnualDividendYield",
+        "trailingPE",
+        "twoHundredDayAverage",
+        "volume",
+        "volume24Hr",
+        "volume24HrMarketCapPercent",
+        "volumeAllCurrencies",
+        "yield",
+        "ytdReturn"
+      ]
+    },
+    "defaultKeyStatistics": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM",
+        "^GSPC"
+      ],
+      "observedKeys": [
+        "52WeekChange",
+        "SandP52WeekChange",
+        "annualHoldingsTurnover",
+        "annualReportExpenseRatio",
+        "beta",
+        "beta3Year",
+        "bookValue",
+        "category",
+        "dateShortInterest",
+        "earningsQuarterlyGrowth",
+        "enterpriseToEbitda",
+        "enterpriseToRevenue",
+        "enterpriseValue",
+        "fiveYearAverageReturn",
+        "floatShares",
+        "forwardEps",
+        "forwardPE",
+        "fundFamily",
+        "fundInceptionDate",
+        "heldPercentInsiders",
+        "heldPercentInstitutions",
+        "impliedSharesOutstanding",
+        "lastCapGain",
+        "lastDividendDate",
+        "lastDividendValue",
+        "lastFiscalYearEnd",
+        "lastSplitDate",
+        "lastSplitFactor",
+        "latestShareClass",
+        "leadInvestor",
+        "legalType",
+        "maxAge",
+        "morningStarOverallRating",
+        "morningStarRiskRating",
+        "mostRecentQuarter",
+        "netIncomeToCommon",
+        "nextFiscalYearEnd",
+        "pegRatio",
+        "priceHint",
+        "priceToBook",
+        "profitMargins",
+        "sharesOutstanding",
+        "sharesPercentSharesOut",
+        "sharesShort",
+        "sharesShortPreviousMonthDate",
+        "sharesShortPriorMonth",
+        "shortPercentOfFloat",
+        "shortRatio",
+        "threeYearAverageReturn",
+        "totalAssets",
+        "trailingEps",
+        "yield",
+        "ytdReturn"
+      ]
+    },
+    "financialData": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "currentPrice",
+        "currentRatio",
+        "debtToEquity",
+        "earningsGrowth",
+        "ebitda",
+        "ebitdaMargins",
+        "financialCurrency",
+        "freeCashflow",
+        "grossMargins",
+        "grossProfits",
+        "maxAge",
+        "numberOfAnalystOpinions",
+        "operatingCashflow",
+        "operatingMargins",
+        "profitMargins",
+        "quickRatio",
+        "recommendationKey",
+        "recommendationMean",
+        "returnOnAssets",
+        "returnOnEquity",
+        "revenueGrowth",
+        "revenuePerShare",
+        "targetHighPrice",
+        "targetLowPrice",
+        "targetMeanPrice",
+        "targetMedianPrice",
+        "totalCash",
+        "totalCashPerShare",
+        "totalDebt",
+        "totalRevenue"
+      ]
+    },
+    "assetProfile": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "BTC-USD",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM"
+      ],
+      "observedKeys": [
+        "address1",
+        "address2",
+        "address3",
+        "auditRisk",
+        "blockNumber",
+        "blockReward",
+        "blockRewardReduction",
+        "boardRisk",
+        "city",
+        "companyOfficers",
+        "compensationAsOfEpochDate",
+        "compensationRisk",
+        "country",
+        "description",
+        "executiveTeam",
+        "fullTimeEmployees",
+        "governanceEpochDate",
+        "industry",
+        "industryDisp",
+        "industryKey",
+        "irWebsite",
+        "longBusinessSummary",
+        "maxAge",
+        "name",
+        "netHashesPerSecond",
+        "overallRisk",
+        "phone",
+        "sector",
+        "sectorDisp",
+        "sectorKey",
+        "shareHolderRightsRisk",
+        "startDate",
+        "state",
+        "website",
+        "whitepaper",
+        "zip"
+      ]
+    },
+    "quoteType": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "BTC-USD",
+        "EURUSD=X",
+        "GC=F",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM",
+        "^GSPC"
+      ],
+      "observedKeys": [
+        "exchange",
+        "firstTradeDateEpochUtc",
+        "gmtOffSetMilliseconds",
+        "longName",
+        "maxAge",
+        "messageBoardId",
+        "quoteType",
+        "shortName",
+        "symbol",
+        "timeZoneFullName",
+        "timeZoneShortName",
+        "underlyingSymbol",
+        "uuid"
+      ]
+    },
+    "calendarEvents": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "dividendDate",
+        "earnings",
+        "exDividendDate",
+        "maxAge"
+      ]
+    },
+    "earnings": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "earningsChart",
+        "financialCurrency",
+        "financialsChart",
+        "maxAge"
+      ]
+    },
+    "recommendationTrend": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "maxAge",
+        "trend"
+      ]
+    },
+    "earningsTrend": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "maxAge",
+        "trend"
+      ]
+    },
+    "institutionOwnership": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "maxAge",
+        "ownershipList"
+      ]
+    },
+    "fundOwnership": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "maxAge",
+        "ownershipList"
+      ]
+    },
+    "majorHoldersBreakdown": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "insidersPercentHeld",
+        "institutionsCount",
+        "institutionsFloatPercentHeld",
+        "institutionsPercentHeld",
+        "maxAge"
+      ]
+    },
+    "insiderTransactions": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "maxAge",
+        "transactions"
+      ]
+    },
+    "upgradeDowngradeHistory": {
+      "observedOn": [
+        "AAPL",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "TSLA",
+        "XOM"
+      ],
+      "observedKeys": [
+        "history",
+        "maxAge"
+      ]
+    },
+    "summaryProfile": {
+      "observedOn": [
+        "0700.HK",
+        "7203.T",
+        "AAPL",
+        "BTC-USD",
+        "JPM",
+        "MSFT",
+        "NVDA",
+        "SPY",
+        "TSLA",
+        "VFIAX",
+        "XLK",
+        "XOM"
+      ],
+      "observedKeys": [
+        "address1",
+        "address2",
+        "address3",
+        "blockNumber",
+        "blockReward",
+        "blockRewardReduction",
+        "city",
+        "companyOfficers",
+        "country",
+        "description",
+        "executiveTeam",
+        "fullTimeEmployees",
+        "industry",
+        "industryDisp",
+        "industryKey",
+        "irWebsite",
+        "longBusinessSummary",
+        "maxAge",
+        "name",
+        "netHashesPerSecond",
+        "phone",
+        "sector",
+        "sectorDisp",
+        "sectorKey",
+        "startDate",
+        "state",
+        "website",
+        "whitepaper",
+        "zip"
+      ]
+    },
+    "topHoldings": {
+      "observedOn": [
+        "SPY",
+        "VFIAX",
+        "XLK"
+      ],
+      "observedKeys": [
+        "bondHoldings",
+        "bondPosition",
+        "bondRatings",
+        "cashPosition",
+        "convertiblePosition",
+        "equityHoldings",
+        "holdings",
+        "maxAge",
+        "otherPosition",
+        "preferredPosition",
+        "sectorWeightings",
+        "stockPosition"
+      ]
+    },
+    "fundProfile": {
+      "observedOn": [
+        "SPY",
+        "VFIAX"
+      ],
+      "observedKeys": [
+        "brokerages",
+        "categoryName",
+        "family",
+        "feesExpensesInvestment",
+        "feesExpensesInvestmentCat",
+        "initInvestment",
+        "legalType",
+        "managementInfo",
+        "styleBoxUrl",
+        "subseqInvestment"
+      ]
+    },
+    "esgScores": {
+      "observedOn": [],
+      "observedKeys": []
+    },
+    "incomeStatementHistory": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "incomeStatementHistory"
+      ]
+    },
+    "incomeStatementHistoryQuarterly": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "incomeStatementHistory"
+      ]
+    },
+    "balanceSheetHistory": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "balanceSheetStatements"
+      ]
+    },
+    "balanceSheetHistoryQuarterly": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "balanceSheetStatements"
+      ]
+    },
+    "cashFlowStatementHistory": {
+      "observedOn": [],
+      "observedKeys": []
+    },
+    "cashFlowStatementHistoryQuarterly": {
+      "observedOn": [],
+      "observedKeys": []
+    },
+    "secFilings": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "filings"
+      ]
+    },
+    "majorDirectHolders": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "holders"
+      ]
+    },
+    "insiderHolders": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "holders"
+      ]
+    },
+    "netSharePurchaseActivity": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "buyInfoCount",
+        "buyInfoShares",
+        "buyPercentInsiderShares",
+        "netInfoCount",
+        "netInfoShares",
+        "netInstBuyingPercent",
+        "netInstSharesBuying",
+        "netPercentInsiderShares",
+        "period",
+        "sellInfoCount",
+        "sellInfoShares",
+        "sellPercentInsiderShares",
+        "totalInsiderShares"
+      ]
+    },
+    "earningsHistory": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "history"
+      ]
+    },
+    "earningsHistoryGaap": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "history"
+      ]
+    },
+    "earningsHistoryNonGaap": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "history"
+      ]
+    },
+    "earningsTrendGaap": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "trend"
+      ]
+    },
+    "earningsTrendNonGaap": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "defaultMethodology",
+        "trend"
+      ]
+    },
+    "industryTrend": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "estimates",
+        "symbol"
+      ]
+    },
+    "indexTrend": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "estimates",
+        "symbol"
+      ]
+    },
+    "sectorTrend": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "estimates",
+        "symbol"
+      ]
+    },
+    "futuresChain": {
+      "observedOn": [
+        "GC=F"
+      ],
+      "observedKeys": [
+        "futures",
+        "futuresChainDetails"
+      ]
+    },
+    "corporateActions": {
+      "observedOn": [
+        "AAPL",
+        "GC=F",
+        "JPM",
+        "SPY",
+        "VFIAX"
+      ],
+      "observedKeys": [
+        "corporateActions"
+      ]
+    },
+    "cashflowStatementHistory": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "cashflowStatements"
+      ]
+    },
+    "cashflowStatementHistoryQuarterly": {
+      "observedOn": [
+        "AAPL",
+        "JPM"
+      ],
+      "observedKeys": [
+        "cashflowStatements"
+      ]
+    },
+    "fundPerformance": {
+      "observedOn": [
+        "SPY",
+        "VFIAX"
+      ],
+      "observedKeys": [
+        "annualTotalReturns",
+        "fundCategoryName",
+        "loadAdjustedReturns",
+        "pastQuarterlyReturns",
+        "performanceOverview",
+        "performanceOverviewCat",
+        "rankInCategory",
+        "riskOverviewStatistics",
+        "riskOverviewStatisticsCat",
+        "trailingReturns",
+        "trailingReturnsCat",
+        "trailingReturnsNav"
+      ]
+    },
+    "pageViews": {
+      "observedOn": [
+        "AAPL",
+        "JPM",
+        "SPY",
+        "VFIAX"
+      ],
+      "observedKeys": [
+        "longTermTrend",
+        "midTermTrend",
+        "shortTermTrend"
+      ]
+    },
+    "symbol": {
+      "observedOn": [],
+      "observedKeys": []
+    },
+    "priceHint": {
+      "observedOn": [],
+      "observedKeys": []
+    }
+  },
+  "requests": {
+    "quote": {
+      "path": "/v7/finance/quote",
+      "result": {
+        "n": 5,
+        "first": "AAPL",
+        "keys": [
+          "language",
+          "region",
+          "quoteType",
+          "typeDisp",
+          "quoteSourceName",
+          "triggerable",
+          "customPriceAlertConfidence",
+          "currency",
+          "postMarketChangePercent",
+          "postMarketPrice",
+          "postMarketChange",
+          "regularMarketChange",
+          "regularMarketChangePercent",
+          "fulldayChange",
+          "fulldayChangePercent",
+          "fulldayPrice",
+          "regularMarketPrice",
+          "regularMarketDayHigh",
+          "regularMarketDayRange",
+          "regularMarketDayLow",
+          "regularMarketVolume",
+          "regularMarketPreviousClose",
+          "bid",
+          "ask",
+          "bidSize",
+          "askSize",
+          "fullExchangeName",
+          "financialCurrency",
+          "regularMarketOpen",
+          "averageDailyVolume3Month",
+          "averageDailyVolume10Day",
+          "fiftyTwoWeekLowChange",
+          "fiftyTwoWeekLowChangePercent",
+          "fiftyTwoWeekRange",
+          "fiftyTwoWeekHighChange",
+          "fiftyTwoWeekHighChangePercent",
+          "fiftyTwoWeekLow",
+          "fiftyTwoWeekHigh",
+          "fiftyTwoWeekChangePercent",
+          "dividendDate",
+          "earningsTimestamp",
+          "earningsTimestampStart",
+          "earningsTimestampEnd",
+          "earningsCallTimestampStart",
+          "earningsCallTimestampEnd",
+          "isEarningsDateEstimate",
+          "trailingAnnualDividendRate",
+          "trailingPE",
+          "shortName",
+          "longName",
+          "marketState",
+          "corporateActions",
+          "postMarketTime",
+          "regularMarketTime",
+          "exchange",
+          "messageBoardId",
+          "exchangeTimezoneName",
+          "exchangeTimezoneShortName",
+          "gmtOffSetMilliseconds",
+          "market",
+          "esgPopulated",
+          "tradeable",
+          "cryptoTradeable",
+          "dividendRate",
+          "trailingAnnualDividendYield",
+          "dividendYield",
+          "epsTrailingTwelveMonths",
+          "epsForward",
+          "epsCurrentYear",
+          "priceEpsCurrentYear",
+          "sharesOutstanding",
+          "impliedSharesOutstanding",
+          "bookValue",
+          "fiftyDayAverage",
+          "fiftyDayAverageChange",
+          "fiftyDayAverageChangePercent",
+          "twoHundredDayAverage",
+          "twoHundredDayAverageChange",
+          "twoHundredDayAverageChangePercent",
+          "marketCap",
+          "forwardPE",
+          "priceToBook",
+          "sourceInterval",
+          "exchangeDataDelayedBy",
+          "averageAnalystRating",
+          "hasPrePostMarketData",
+          "firstTradeDateMilliseconds",
+          "priceHint",
+          "displayName",
+          "symbol",
+          "isCMEFuture"
+        ]
+      }
+    },
+    "market": {
+      "path": "/v6/finance/quote/marketSummary",
+      "result": {
+        "n": 16,
+        "first": "ES=F",
+        "keys": [
+          "fullExchangeName",
+          "symbol",
+          "isCMEFuture",
+          "fulldayChangePercent",
+          "headSymbolAsString",
+          "gmtOffSetMilliseconds",
+          "fulldayChange",
+          "language",
+          "regularMarketTime",
+          "regularMarketChangePercent",
+          "headSymbol",
+          "quoteType",
+          "typeDisp",
+          "tradeable",
+          "contractSymbol",
+          "regularMarketPreviousClose",
+          "exchangeTimezoneName",
+          "regularMarketChange",
+          "cryptoTradeable",
+          "exchangeDataDelayedBy",
+          "firstTradeDateMilliseconds",
+          "exchangeTimezoneShortName",
+          "fulldayPrice",
+          "hasPrePostMarketData",
+          "customPriceAlertConfidence",
+          "marketState",
+          "regularMarketPrice",
+          "market",
+          "quoteSourceName",
+          "exchange",
+          "sourceInterval",
+          "region",
+          "shortName",
+          "triggerable"
+        ]
+      }
+    },
+    "clock": {
+      "path": "/v6/finance/markettime",
+      "result": {
+        "marketTime": 1
+      }
+    },
+    "trending": {
+      "path": "/v1/finance/trending/US",
+      "result": {
+        "n": 10,
+        "first": "MP",
+        "keys": [
+          "symbol"
+        ]
+      }
+    },
+    "peers": {
+      "path": "/v6/finance/recommendationsbysymbol/AAPL",
+      "result": {
+        "n": 5,
+        "first": "AMZN",
+        "keys": [
+          "symbol",
+          "score"
+        ]
+      }
+    },
+    "insights": {
+      "path": "/ws/insights/v1/finance/insights",
+      "result": {
+        "symbol": 1,
+        "instrumentInfo": 1,
+        "reports": 100,
+        "companySnapshot": 3
+      }
+    },
+    "screener": {
+      "path": "/v1/finance/screener/predefined/saved",
+      "result": {
+        "n": 10,
+        "first": "MP",
+        "keys": [
+          "language",
+          "region",
+          "quoteType",
+          "typeDisp",
+          "quoteSourceName",
+          "triggerable",
+          "customPriceAlertConfidence",
+          "lastCloseTevEbitLtm",
+          "lastClosePriceToNNWCPerShare",
+          "fullExchangeName",
+          "longName",
+          "regularMarketOpen",
+          "averageDailyVolume3Month",
+          "averageDailyVolume10Day",
+          "corporateActions",
+          "fiftyTwoWeekLowChange",
+          "fiftyTwoWeekLowChangePercent",
+          "fiftyTwoWeekRange",
+          "fiftyTwoWeekHighChange",
+          "fiftyTwoWeekHighChangePercent",
+          "fiftyTwoWeekChangePercent",
+          "earningsTimestamp",
+          "earningsTimestampStart",
+          "earningsTimestampEnd",
+          "earningsCallTimestampStart",
+          "earningsCallTimestampEnd",
+          "isEarningsDateEstimate",
+          "trailingAnnualDividendRate",
+          "trailingAnnualDividendYield",
+          "marketState",
+          "epsTrailingTwelveMonths",
+          "epsForward",
+          "epsCurrentYear",
+          "priceEpsCurrentYear",
+          "bid",
+          "sharesOutstanding",
+          "impliedSharesOutstanding",
+          "bookValue",
+          "fiftyDayAverage",
+          "fiftyDayAverageChange",
+          "fiftyDayAverageChangePercent",
+          "twoHundredDayAverage",
+          "twoHundredDayAverageChange",
+          "twoHundredDayAverageChangePercent",
+          "forwardPE",
+          "priceToBook",
+          "sourceInterval",
+          "exchangeDataDelayedBy",
+          "exchangeTimezoneName",
+          "exchangeTimezoneShortName",
+          "gmtOffSetMilliseconds",
+          "esgPopulated",
+          "tradeable",
+          "cryptoTradeable",
+          "currency",
+          "hasPrePostMarketData",
+          "firstTradeDateMilliseconds",
+          "priceHint",
+          "postMarketChangePercent",
+          "postMarketTime",
+          "postMarketPrice",
+          "postMarketChange",
+          "regularMarketChange",
+          "regularMarketTime",
+          "regularMarketPrice",
+          "regularMarketDayHigh",
+          "regularMarketDayRange",
+          "regularMarketDayLow",
+          "regularMarketVolume",
+          "regularMarketPreviousClose",
+          "bidSize",
+          "askSize",
+          "market",
+          "messageBoardId",
+          "fiftyTwoWeekHigh",
+          "fiftyTwoWeekLow",
+          "averageAnalystRating",
+          "dividendYield",
+          "ask",
+          "exchange",
+          "marketCap",
+          "regularMarketChangePercent",
+          "financialCurrency",
+          "shortName",
+          "fulldayPrice",
+          "fulldayChange",
+          "fulldayChangePercent",
+          "displayName",
+          "symbol",
+          "isCMEFuture"
+        ]
+      }
+    },
+    "custom": {
+      "path": "/v1/finance/screener",
+      "result": {
+        "n": 5,
+        "first": "AAPL",
+        "keys": [
+          "language",
+          "region",
+          "quoteType",
+          "typeDisp",
+          "quoteSourceName",
+          "triggerable",
+          "customPriceAlertConfidence",
+          "currency",
+          "fiftyTwoWeekHigh",
+          "fiftyTwoWeekLow",
+          "averageAnalystRating",
+          "dividendYield",
+          "financialCurrency",
+          "corporateActions",
+          "fiftyTwoWeekLowChange",
+          "fiftyTwoWeekLowChangePercent",
+          "fiftyTwoWeekRange",
+          "fiftyTwoWeekHighChange",
+          "fiftyTwoWeekHighChangePercent",
+          "fiftyTwoWeekChangePercent",
+          "dividendDate",
+          "earningsTimestamp",
+          "earningsTimestampStart",
+          "earningsTimestampEnd",
+          "earningsCallTimestampStart",
+          "earningsCallTimestampEnd",
+          "isEarningsDateEstimate",
+          "trailingAnnualDividendRate",
+          "trailingPE",
+          "dividendRate",
+          "trailingAnnualDividendYield",
+          "marketState",
+          "epsTrailingTwelveMonths",
+          "epsForward",
+          "epsCurrentYear",
+          "priceEpsCurrentYear",
+          "sharesOutstanding",
+          "impliedSharesOutstanding",
+          "bookValue",
+          "fiftyDayAverage",
+          "fiftyDayAverageChange",
+          "fiftyDayAverageChangePercent",
+          "twoHundredDayAverage",
+          "twoHundredDayAverageChange",
+          "twoHundredDayAverageChangePercent",
+          "forwardPE",
+          "priceToBook",
+          "sourceInterval",
+          "exchangeDataDelayedBy",
+          "exchangeTimezoneName",
+          "exchangeTimezoneShortName",
+          "gmtOffSetMilliseconds",
+          "esgPopulated",
+          "tradeable",
+          "cryptoTradeable",
+          "ask",
+          "bid",
+          "marketCap",
+          "hasPrePostMarketData",
+          "firstTradeDateMilliseconds",
+          "priceHint",
+          "postMarketChangePercent",
+          "postMarketTime",
+          "postMarketPrice",
+          "postMarketChange",
+          "regularMarketChange",
+          "regularMarketTime",
+          "regularMarketPrice",
+          "regularMarketDayHigh",
+          "regularMarketDayRange",
+          "regularMarketDayLow",
+          "regularMarketVolume",
+          "regularMarketPreviousClose",
+          "bidSize",
+          "askSize",
+          "market",
+          "messageBoardId",
+          "fullExchangeName",
+          "longName",
+          "regularMarketOpen",
+          "averageDailyVolume3Month",
+          "averageDailyVolume10Day",
+          "exchange",
+          "shortName",
+          "fulldayPrice",
+          "fulldayChange",
+          "fulldayChangePercent",
+          "regularMarketChangePercent",
+          "displayName",
+          "symbol",
+          "isCMEFuture"
+        ]
+      }
+    },
+    "sectors/technology": {
+      "path": "/v1/finance/sectors/technology",
+      "result": {
+        "name": 1,
+        "symbol": 1,
+        "key": 1,
+        "overview": 7,
+        "performance": 5,
+        "performanceOverviewBenchmark": 6,
+        "topCompanies": 50,
+        "topETFs": 10,
+        "topMutualFunds": 10,
+        "industries": 13,
+        "researchReports": 4
+      }
+    },
+    "industries/semiconductors": {
+      "path": "/v1/finance/industries/semiconductors",
+      "result": {
+        "name": 1,
+        "symbol": 1,
+        "key": 1,
+        "sectorName": 1,
+        "sectorKey": 1,
+        "overview": 6,
+        "performance": 5,
+        "performanceOverviewBenchmark": 6,
+        "topCompanies": 45,
+        "topPerformingCompanies": 5,
+        "topGrowthCompanies": 5,
+        "researchReports": 4
+      }
+    },
+    "lookup": {
+      "path": "/v1/finance/lookup",
+      "result": {
+        "error": "HTTP 400 Valid types: [equity, mutualfund, etf, index, currency, future, cryptocurrency]"
+      }
+    },
+    "search_old": {
+      "path": "/v1/finance/search",
+      "result": {
+        "news": 7,
+        "quotes": 7,
+        "related": 7,
+        "keys": [
+          "explains",
+          "count",
+          "quotes",
+          "news",
+          "nav",
+          "lists",
+          "researchReports",
+          "screenerFieldResults",
+          "totalTime",
+          "timeTakenForQuotes",
+          "timeTakenForNews",
+          "timeTakenForAlgowatchlist",
+          "timeTakenForPredefinedScreener",
+          "timeTakenForCrunchbase",
+          "timeTakenForNav",
+          "timeTakenForResearchReports",
+          "timeTakenForQuestions",
+          "timeTakenForScreenerField",
+          "timeTakenForCulturalAssets",
+          "timeTakenForSearchLists"
+        ]
+      }
+    },
+    "search_new": {
+      "path": "/v1/finance/search",
+      "result": {
+        "news": 3,
+        "quotes": 7,
+        "related": 3,
+        "keys": [
+          "explains",
+          "count",
+          "quotes",
+          "news",
+          "nav",
+          "lists",
+          "researchReports",
+          "screenerFieldResults",
+          "totalTime",
+          "timeTakenForQuotes",
+          "timeTakenForNews",
+          "timeTakenForAlgowatchlist",
+          "timeTakenForPredefinedScreener",
+          "timeTakenForCrunchbase",
+          "timeTakenForNav",
+          "timeTakenForResearchReports",
+          "timeTakenForQuestions",
+          "timeTakenForScreenerField",
+          "timeTakenForCulturalAssets",
+          "timeTakenForSearchLists"
+        ]
+      }
+    },
+    "search_one": {
+      "path": "/v1/finance/search",
+      "result": {
+        "news": 1,
+        "quotes": 7,
+        "related": 1,
+        "keys": [
+          "explains",
+          "count",
+          "quotes",
+          "news",
+          "nav",
+          "lists",
+          "researchReports",
+          "screenerFieldResults",
+          "totalTime",
+          "timeTakenForQuotes",
+          "timeTakenForNews",
+          "timeTakenForAlgowatchlist",
+          "timeTakenForPredefinedScreener",
+          "timeTakenForCrunchbase",
+          "timeTakenForNav",
+          "timeTakenForResearchReports",
+          "timeTakenForQuestions",
+          "timeTakenForScreenerField",
+          "timeTakenForCulturalAssets",
+          "timeTakenForSearchLists"
+        ]
+      }
+    },
+    "search_max": {
+      "path": "/v1/finance/search",
+      "result": {
+        "news": 29,
+        "quotes": 7,
+        "related": 29,
+        "keys": [
+          "explains",
+          "count",
+          "quotes",
+          "news",
+          "nav",
+          "lists",
+          "researchReports",
+          "screenerFieldResults",
+          "totalTime",
+          "timeTakenForQuotes",
+          "timeTakenForNews",
+          "timeTakenForAlgowatchlist",
+          "timeTakenForPredefinedScreener",
+          "timeTakenForCrunchbase",
+          "timeTakenForNav",
+          "timeTakenForResearchReports",
+          "timeTakenForQuestions",
+          "timeTakenForScreenerField",
+          "timeTakenForCulturalAssets",
+          "timeTakenForSearchLists"
+        ]
+      }
+    },
+    "search_none": {
+      "path": "/v1/finance/search",
+      "result": {
+        "news": 0,
+        "quotes": 7,
+        "related": 0,
+        "keys": [
+          "explains",
+          "count",
+          "quotes",
+          "news",
+          "nav",
+          "lists",
+          "researchReports",
+          "screenerFieldResults",
+          "totalTime",
+          "timeTakenForQuotes",
+          "timeTakenForNews",
+          "timeTakenForAlgowatchlist",
+          "timeTakenForPredefinedScreener",
+          "timeTakenForCrunchbase",
+          "timeTakenForNav",
+          "timeTakenForResearchReports",
+          "timeTakenForQuestions",
+          "timeTakenForScreenerField",
+          "timeTakenForCulturalAssets",
+          "timeTakenForSearchLists"
+        ]
+      }
+    },
+    "newsStream": {
+      "path": "https://finance.yahoo.com/xhr/ncp",
+      "result": {
+        "error": "HTTP 404 text/html"
+      }
+    },
+    "timeseriesRatios": {
+      "path": "/ws/fundamentals-timeseries/v1/finance/timeseries/AAPL",
+      "result": {
+        "shares_out": 0,
+        "trailingPegRatio": 0
+      }
+    },
+    "earningsCalendar": {
+      "path": "/v1/finance/visualization",
+      "result": {
+        "rows": 12
+      }
+    }
+  },
+  "rechecks": {
+    "lookupEquity": 10,
+    "download": {
+      "error": "HTTP 401 User is not logged in"
+    },
+    "newsStream": {
+      "error": "HTTP 404 text/html"
+    },
+    "esgScores": {
+      "error": "HTTP 404 application/json;charset=utf-8"
+    },
+    "newsCount": {
+      "requested": 20,
+      "actual": 7,
+      "camel": 19
+    },
+    "metrics": {
+      "quarterlyPsRatio": 5,
+      "quarterlyPeRatio": 5,
+      "quarterlyEnterprisesValueEBITDARatio": 5,
+      "shares_out": 191,
+      "quarterlyPbRatio": 5,
+      "quarterlyMarketCap": null,
+      "quarterlyEnterpriseValue": null,
+      "trailingPegRatio": null
+    }
+  },
+  "chart": {
+    "1d-null": {
+      "n": 11599,
+      "first": "1980-12-12T14:30:00.000Z",
+      "last": "2026-12-21T14:30:00.000Z",
+      "div": 93,
+      "splits": 5,
+      "adj": 11599
+    },
+    "1m-7": {
+      "n": 1951,
+      "first": "2026-12-16T14:30:00.000Z",
+      "last": "2026-12-22T21:00:00.000Z",
+      "div": 0,
+      "splits": 0
+    },
+    "1m-10": {
+      "error": "HTTP 422 1m data not available for startTime=1797141048 and endTime=1798005048. Only 8 days worth of 1m granularity data are allowed to be fetched per request."
+    },
+    "5m-59": {
+      "n": 3145,
+      "first": "2026-10-26T13:30:00.000Z",
+      "last": "2026-12-22T21:00:00.000Z",
+      "div": 1,
+      "splits": 0
+    },
+    "5m-61": {
+      "error": "HTTP 422 5m data not available for startTime=1792734648 and endTime=1798005048. The requested range must be within the last 60 days."
+    },
+    "60m-729": {
+      "n": 3485,
+      "first": "2024-12-24T14:30:00.000Z",
+      "last": "2026-12-22T21:00:00.000Z",
+      "div": 8,
+      "splits": 0
+    },
+    "60m-731": {
+      "error": "HTTP 422 1h data not available for startTime=1734846648 and endTime=1798005048. The requested range must be within the last 730 days."
+    },
+    "5m-7-extended": {
+      "n": 900,
+      "first": "2026-12-16T09:00:00.000Z",
+      "last": "2026-12-23T00:59:59.000Z",
+      "div": 0,
+      "splits": 0
+    },
+    "2m-7": {
+      "n": 976,
+      "first": "2026-12-16T14:30:00.000Z",
+      "last": "2026-12-22T21:00:00.000Z",
+      "div": 0,
+      "splits": 0
+    },
+    "90m-7": {
+      "n": 26,
+      "first": "2026-12-16T14:30:00.000Z",
+      "last": "2026-12-22T21:00:00.000Z",
+      "div": 0,
+      "splits": 0
+    },
+    "3mo-3650": {
+      "n": 42,
+      "first": "2016-12-01T05:00:00.000Z",
+      "last": "2026-12-22T21:00:01.000Z",
+      "div": 40,
+      "splits": 1,
+      "adj": 42
+    }
+  },
+  "intraday": {
+    "1m": {
+      "direct": 1951,
+      "app": 391,
+      "missing": 1560
+    },
+    "5m": {
+      "direct": 391,
+      "app": 235,
+      "missing": 156
+    },
+    "15m": {
+      "direct": 131,
+      "app": 131,
+      "missing": 0
+    },
+    "30m": {
+      "direct": 66,
+      "app": 66,
+      "missing": 0
+    },
+    "60m": {
+      "direct": 36,
+      "app": 36,
+      "missing": 0
+    }
+  },
+  "options": {
+    "AAPL": {
+      "exp": 22,
+      "legs": 79,
+      "matched": 131
+    },
+    "MSFT": {
+      "exp": 24,
+      "legs": 115,
+      "matched": 182
+    },
+    "NVDA": {
+      "exp": 23,
+      "legs": 163,
+      "matched": 208
+    },
+    "JPM": {
+      "exp": 14,
+      "legs": 95,
+      "matched": 80
+    },
+    "XOM": {
+      "exp": 16,
+      "legs": 78,
+      "matched": 64
+    },
+    "TSLA": {
+      "exp": 20,
+      "legs": 159,
+      "matched": 260
+    },
+    "0700.HK": {
+      "exp": 0,
+      "legs": 0,
+      "matched": 0
+    },
+    "7203.T": {
+      "exp": 0,
+      "legs": 0,
+      "matched": 0
+    },
+    "SPY": {
+      "exp": 29,
+      "legs": 244,
+      "matched": 363
+    },
+    "XLK": {
+      "exp": 16,
+      "legs": 135,
+      "matched": 113
+    },
+    "^GSPC": {
+      "exp": 0,
+      "legs": 0,
+      "matched": 0
+    }
+  },
+  "excludedBalanceTTM": {
+    "keys": [
+      "trailingTreasurySharesNumber",
+      "trailingPreferredSharesNumber",
+      "trailingOrdinarySharesNumber",
+      "trailingShareIssued",
+      "trailingNetDebt",
+      "trailingTotalDebt",
+      "trailingTangibleBookValue",
+      "trailingInvestedCapital",
+      "trailingWorkingCapital",
+      "trailingNetTangibleAssets",
+      "trailingCapitalLeaseObligations",
+      "trailingCommonStockEquity",
+      "trailingPreferredStockEquity",
+      "trailingTotalCapitalization",
+      "trailingTotalEquityGrossMinorityInterest",
+      "trailingMinorityInterest",
+      "trailingStockholdersEquity",
+      "trailingOtherEquityInterest",
+      "trailingGainsLossesNotAffectingRetainedEarnings",
+      "trailingOtherEquityAdjustments",
+      "trailingFixedAssetsRevaluationReserve",
+      "trailingForeignCurrencyTranslationAdjustments",
+      "trailingMinimumPensionLiabilities",
+      "trailingUnrealizedGainLoss",
+      "trailingTreasuryStock",
+      "trailingRetainedEarnings",
+      "trailingAdditionalPaidInCapital",
+      "trailingCapitalStock",
+      "trailingOtherCapitalStock",
+      "trailingCommonStock",
+      "trailingPreferredStock",
+      "trailingTotalPartnershipCapital",
+      "trailingGeneralPartnershipCapital",
+      "trailingLimitedPartnershipCapital",
+      "trailingTotalLiabilitiesNetMinorityInterest",
+      "trailingTotalNonCurrentLiabilitiesNetMinorityInterest",
+      "trailingOtherNonCurrentLiabilities",
+      "trailingLiabilitiesHeldforSaleNonCurrent",
+      "trailingRestrictedCommonStock",
+      "trailingPreferredSecuritiesOutsideStockEquity",
+      "trailingDerivativeProductLiabilities",
+      "trailingEmployeeBenefits",
+      "trailingNonCurrentPensionAndOtherPostretirementBenefitPlans",
+      "trailingNonCurrentAccruedExpenses",
+      "trailingDuetoRelatedPartiesNonCurrent",
+      "trailingTradeandOtherPayablesNonCurrent",
+      "trailingNonCurrentDeferredLiabilities",
+      "trailingNonCurrentDeferredRevenue",
+      "trailingNonCurrentDeferredTaxesLiabilities",
+      "trailingLongTermDebtAndCapitalLeaseObligation",
+      "trailingLongTermCapitalLeaseObligation",
+      "trailingLongTermDebt",
+      "trailingLongTermProvisions",
+      "trailingCurrentLiabilities",
+      "trailingOtherCurrentLiabilities",
+      "trailingCurrentDeferredLiabilities",
+      "trailingCurrentDeferredRevenue",
+      "trailingCurrentDeferredTaxesLiabilities",
+      "trailingCurrentDebtAndCapitalLeaseObligation",
+      "trailingCurrentCapitalLeaseObligation",
+      "trailingCurrentDebt",
+      "trailingOtherCurrentBorrowings",
+      "trailingLineOfCredit",
+      "trailingCommercialPaper",
+      "trailingCurrentNotesPayable",
+      "trailingPensionandOtherPostRetirementBenefitPlansCurrent",
+      "trailingCurrentProvisions",
+      "trailingPayablesAndAccruedExpenses",
+      "trailingCurrentAccruedExpenses",
+      "trailingInterestPayable",
+      "trailingPayables",
+      "trailingOtherPayable",
+      "trailingDuetoRelatedPartiesCurrent",
+      "trailingDividendsPayable",
+      "trailingTotalTaxPayable",
+      "trailingIncomeTaxPayable",
+      "trailingAccountsPayable",
+      "trailingTotalAssets",
+      "trailingTotalNonCurrentAssets",
+      "trailingOtherNonCurrentAssets",
+      "trailingDefinedPensionBenefit",
+      "trailingNonCurrentPrepaidAssets",
+      "trailingNonCurrentDeferredAssets",
+      "trailingNonCurrentDeferredTaxesAssets",
+      "trailingDuefromRelatedPartiesNonCurrent",
+      "trailingNonCurrentNoteReceivables",
+      "trailingNonCurrentAccountsReceivable",
+      "trailingFinancialAssets",
+      "trailingInvestmentsAndAdvances",
+      "trailingOtherInvestments",
+      "trailingInvestmentinFinancialAssets",
+      "trailingHeldToMaturitySecurities",
+      "trailingAvailableForSaleSecurities",
+      "trailingFinancialAssetsDesignatedasFairValueThroughProfitorLossTotal",
+      "trailingTradingSecurities",
+      "trailingLongTermEquityInvestment",
+      "trailingInvestmentsinJointVenturesatCost",
+      "trailingInvestmentsInOtherVenturesUnderEquityMethod",
+      "trailingInvestmentsinAssociatesatCost",
+      "trailingInvestmentsinSubsidiariesatCost",
+      "trailingInvestmentProperties",
+      "trailingGoodwillAndOtherIntangibleAssets",
+      "trailingOtherIntangibleAssets",
+      "trailingGoodwill",
+      "trailingNetPPE",
+      "trailingAccumulatedDepreciation",
+      "trailingGrossPPE",
+      "trailingLeases",
+      "trailingConstructionInProgress",
+      "trailingOtherProperties",
+      "trailingMachineryFurnitureEquipment",
+      "trailingBuildingsAndImprovements",
+      "trailingLandAndImprovements",
+      "trailingProperties",
+      "trailingCurrentAssets",
+      "trailingOtherCurrentAssets",
+      "trailingHedgingAssetsCurrent",
+      "trailingAssetsHeldForSaleCurrent",
+      "trailingCurrentDeferredAssets",
+      "trailingCurrentDeferredTaxesAssets",
+      "trailingRestrictedCash",
+      "trailingPrepaidAssets",
+      "trailingInventory",
+      "trailingInventoriesAdjustmentsAllowances",
+      "trailingOtherInventories",
+      "trailingFinishedGoods",
+      "trailingWorkInProcess",
+      "trailingRawMaterials",
+      "trailingReceivables",
+      "trailingReceivablesAdjustmentsAllowances",
+      "trailingOtherReceivables",
+      "trailingDuefromRelatedPartiesCurrent",
+      "trailingTaxesReceivable",
+      "trailingAccruedInterestReceivable",
+      "trailingNotesReceivable",
+      "trailingLoansReceivable",
+      "trailingAccountsReceivable",
+      "trailingAllowanceForDoubtfulAccountsReceivable",
+      "trailingGrossAccountsReceivable",
+      "trailingCashCashEquivalentsAndShortTermInvestments",
+      "trailingOtherShortTermInvestments",
+      "trailingCashAndCashEquivalents",
+      "trailingCashEquivalents",
+      "trailingCashFinancial",
+      "trailingCashCashEquivalentsAndFederalFundsSold",
+      "trailingFixedMaturityInvestments",
+      "trailingEquityInvestments",
+      "trailingNetLoan",
+      "trailingDeferredAssets"
+    ],
+    "resultBySymbol": {
+      "AAPL": {
+        "batchError": 110,
+        "missing": 39
+      },
+      "JPM": {
+        "batchError": 110,
+        "missing": 39
+      },
+      "MSFT": {
+        "batchError": 110,
+        "missing": 39
+      },
+      "0700.HK": {
+        "batchError": 110,
+        "missing": 39
+      }
+    }
+  }
+}

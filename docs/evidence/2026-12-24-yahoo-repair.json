@@ -1,0 +1,541 @@
+{
+  "date": "2026-12-24",
+  "baseline": "afc9b3b",
+  "node": "v22.22.0",
+  "scope": "Local temporary SQLite databases with anonymous access. One interrupted and resumed AAPL capture. No per-member universe expansion, deployment, production DB writes, GitHub rerun or Quant suite.",
+  "offline": {
+    "passed": [
+      "typecheck",
+      "strict type checking for Yahoo scripts",
+      "build",
+      "npm test",
+      "verify:yahoo-full -- --replay",
+      "verify:pack",
+      "SQLite migration failure rollback and pre-upgrade snapshot readback"
+    ],
+    "nodeTestCases": 70,
+    "packFiles": 217
+  },
+  "liveCanary": {
+    "passed": [
+      "yahoo.chart",
+      "yahoo.quoteSummary",
+      "yahoo.fundamentals",
+      "yahoo.options",
+      "yahoo.news",
+      "investing.snapshot"
+    ],
+    "fundamentals": "rows=55 INCOME=26 BALANCE=17 CASHFLOW=12 annualRevenue=2026-09-30 quarterlyRevenue=2026-09-30 totalAssets=2026-09-30 operatingCashFlow=2026-09-30"
+  },
+  "compact": {
+    "symbol": "AAPL",
+    "yahooRevenueRows": {
+      "ANNUAL": 4,
+      "QUARTERLY": 5
+    },
+    "bars": 6785,
+    "news": 20,
+    "options": 131
+  },
+  "stdioMcpSmoke": {
+    "quote": true,
+    "bars": 1000,
+    "revenuePeriods": 7,
+    "paused": {
+      "requests": 1,
+      "bytes": 0
+    },
+    "resumed": {
+      "status": "success",
+      "tasks": {
+        "complete": 6
+      },
+      "datasets": [
+        "screener",
+        "search",
+        "taxonomy"
+      ],
+      "requests": 9,
+      "leaves": 12923
+    }
+  },
+  "negativeControl": {
+    "source": "Earlier interrupted development run, excluded from acceptance",
+    "exitCode": 1,
+    "deletedLeaves": {
+      "statements": 9,
+      "chart": 11784,
+      "options": 3455,
+      "screener": 18753
+    },
+    "detectedMissing": 34001,
+    "otherBlockers": [
+      "request accounting discrepancy of one",
+      "nested metadata-only dynamic response"
+    ]
+  },
+  "liveMatrix": {
+    "blockers": [],
+    "exitCode": 0,
+    "date": "2026-12-24T00:40:09.886Z",
+    "financialMatrix": {
+      "coreKeys": 994,
+      "batches": 19,
+      "symbols": {
+        "AAPL": {
+          "revenue": [
+            "12M",
+            "3M"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 994,
+          "returnedMetaKeys": 994,
+          "withFiniteValues": 385,
+          "missingReturnedMeta": 0
+        },
+        "MSFT": {
+          "revenue": [
+            "12M",
+            "3M"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 994,
+          "returnedMetaKeys": 994,
+          "withFiniteValues": 474,
+          "missingReturnedMeta": 0
+        },
+        "JPM": {
+          "revenue": [
+            "12M",
+            "3M"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 994,
+          "returnedMetaKeys": 994,
+          "withFiniteValues": 366,
+          "missingReturnedMeta": 0
+        },
+        "0700.HK": {
+          "revenue": [
+            "12M",
+            "3M"
+          ],
+          "requests": 19,
+          "non200": 0,
+          "requestedCoreKeys": 994,
+          "returnedMetaKeys": 994,
+          "withFiniteValues": 406,
+          "missingReturnedMeta": 0
+        }
+      },
+      "allSymbolsReturnedAllCore": true
+    },
+    "crossMarketSummary": {
+      "AAPL": {
+        "status": 200,
+        "leaves": 12371,
+        "modules": 36
+      },
+      "0700.HK": {
+        "status": 200,
+        "leaves": 2458,
+        "modules": 33
+      },
+      "7203.T": {
+        "status": 200,
+        "leaves": 1932,
+        "modules": 33
+      },
+      "SPY": {
+        "status": 200,
+        "leaves": 399,
+        "modules": 11
+      },
+      "BTC-USD": {
+        "status": 200,
+        "leaves": 120,
+        "modules": 7
+      }
+    },
+    "intradayPagination": {
+      "1m": {
+        "from": "2026-12-17",
+        "to": "2026-12-23",
+        "app": 1951,
+        "directFiltered": 1951,
+        "missing": 0,
+        "extra": 0,
+        "sameTimestampSet": true
+      },
+      "5m": {
+        "from": "2026-12-17",
+        "to": "2026-12-23",
+        "app": 391,
+        "directFiltered": 391,
+        "missing": 0,
+        "extra": 0,
+        "sameTimestampSet": true
+      }
+    }
+  },
+  "usEquityBands": {
+    "small": 9382,
+    "medium": 3783,
+    "large": 6491,
+    "missing": 336
+  },
+  "sqliteQuickCheck": "ok",
+  "manifest": {
+    "symbols": [
+      "AAPL"
+    ],
+    "maxRequests": 1200,
+    "streamSeconds": 8
+  },
+  "startedAt": "2026-12-24T00:51:52.441Z",
+  "finishedAt": "2026-12-24T00:57:52.475Z",
+  "oneMinuteClosesOlderThan29Days": {
+    "extended": 797,
+    "regular": 390
+  },
+  "boundaries": {
+    "statementSingleKeyHttpStatus": {
+      "404": 149
+    },
+    "chartWindowsWithoutInRangeClose": [
+      "2m:extended:w8",
+      "2m:extended:w9:retained",
+      "2m:regular:w8",
+      "2m:regular:w9:retained"
+    ],
+    "stream": {
+      "connected": true,
+      "verified": false,
+      "seconds": 8
+    },
+    "downloadHttpStatus": 401,
+    "dynamicByResult": [
+      {
+        "httpStatus": 200,
+        "reason": "complete",
+        "count": 15
+      },
+      {
+        "httpStatus": 200,
+        "reason": "invalid-business-data",
+        "count": 1
+      },
+      {
+        "httpStatus": 400,
+        "reason": "unsupported-or-boundary",
+        "count": 2
+      },
+      {
+        "httpStatus": 404,
+        "reason": "unsupported-or-boundary",
+        "count": 4
+      },
+      {
+        "httpStatus": 405,
+        "reason": "unsupported-or-boundary",
+        "count": 4
+      }
+    ]
+  },
+  "archiveVerification": {
+    "status": "limited",
+    "exitCode": 2,
+    "runId": "29d59263-2939-45ba-a81f-eb300373a018",
+    "catalogVersion": "2026-12-24.v3.2",
+    "requestsUsed": 641,
+    "bytesUsed": 72870337,
+    "taskCounts": {
+      "complete": 466,
+      "limited": 165,
+      "restricted": 1
+    },
+    "sqlite": {
+      "captures": 632,
+      "attempts": 641,
+      "archivedBytes": 72870337,
+      "expectedLeaves": 2543042,
+      "actualLeaves": 2543042
+    },
+    "mcp": {
+      "captures": 632,
+      "historyPages": 5501,
+      "payloadPages": 796,
+      "coveragePages": 2,
+      "leaves": 2543042
+    },
+    "symbols": {
+      "AAPL": {
+        "quoteType": "EQUITY",
+        "requests": 389,
+        "coreExpected": 994,
+        "coreCaptured": 994,
+        "coreMissing": [],
+        "extraProbeKeys": 149,
+        "extraObserved": 0,
+        "unprobed": 0,
+        "withFiniteValues": 385,
+        "revenue": [
+          "12M",
+          "3M"
+        ],
+        "summaryModules": 36,
+        "chartIntervals": [
+          "15m",
+          "1d",
+          "1h",
+          "1m",
+          "1mo",
+          "1wk",
+          "2m",
+          "30m",
+          "3mo",
+          "5d",
+          "5m",
+          "60m",
+          "90m"
+        ],
+        "optionExpiries": {
+          "root": 21,
+          "observed": 21
+        },
+        "contracts": 2746,
+        "news": 49
+      }
+    },
+    "screeners": {
+      "market:US:en-US/custom:region": {
+        "total": 19992,
+        "unique": 19992,
+        "rows": 19992
+      },
+      "market:US:en-US/predefined:aggressive_small_caps": {
+        "total": 457,
+        "unique": 457,
+        "rows": 457
+      },
+      "market:US:en-US/predefined:day_gainers": {
+        "total": 97,
+        "unique": 97,
+        "rows": 97
+      },
+      "market:US:en-US/predefined:day_losers": {
+        "total": 41,
+        "unique": 41,
+        "rows": 41
+      },
+      "market:US:en-US/predefined:growth_technology_stocks": {
+        "total": 65,
+        "unique": 65,
+        "rows": 65
+      },
+      "market:US:en-US/predefined:most_actives": {
+        "total": 238,
+        "unique": 238,
+        "rows": 238
+      },
+      "market:US:en-US/predefined:small_cap_gainers": {
+        "total": 56,
+        "unique": 56,
+        "rows": 56
+      },
+      "market:US:en-US/predefined:undervalued_growth_stocks": {
+        "total": 270,
+        "unique": 270,
+        "rows": 270
+      },
+      "market:US:en-US/predefined:undervalued_large_caps": {
+        "total": 105,
+        "unique": 105,
+        "rows": 105
+      }
+    },
+    "discovery": {
+      "pages": 10,
+      "assets": 8,
+      "dynamic2xx": 15
+    },
+    "datasets": [
+      {
+        "dataset": "calendar",
+        "status": "complete",
+        "tasks": 3,
+        "leaves": 864,
+        "bytes": 11275,
+        "requests": 3
+      },
+      {
+        "dataset": "chart",
+        "status": "complete",
+        "tasks": 121,
+        "leaves": 654021,
+        "bytes": 8487772,
+        "requests": 122
+      },
+      {
+        "dataset": "chart",
+        "status": "limited",
+        "tasks": 4,
+        "leaves": 328,
+        "bytes": 6748,
+        "requests": 4
+      },
+      {
+        "dataset": "discovery-asset",
+        "status": "complete",
+        "tasks": 8,
+        "leaves": 0,
+        "bytes": 1493377,
+        "requests": 8
+      },
+      {
+        "dataset": "discovery-page",
+        "status": "complete",
+        "tasks": 10,
+        "leaves": 0,
+        "bytes": 9695823,
+        "requests": 11
+      },
+      {
+        "dataset": "dynamic",
+        "status": "complete",
+        "tasks": 15,
+        "leaves": 5772,
+        "bytes": 144181,
+        "requests": 15
+      },
+      {
+        "dataset": "dynamic",
+        "status": "limited",
+        "tasks": 11,
+        "leaves": 17,
+        "bytes": 2369,
+        "requests": 11
+      },
+      {
+        "dataset": "extensions",
+        "status": "restricted",
+        "tasks": 1,
+        "leaves": 3,
+        "bytes": 97,
+        "requests": 4
+      },
+      {
+        "dataset": "insights",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 518,
+        "bytes": 140361,
+        "requests": 1
+      },
+      {
+        "dataset": "lookup",
+        "status": "complete",
+        "tasks": 7,
+        "leaves": 1232,
+        "bytes": 32454,
+        "requests": 7
+      },
+      {
+        "dataset": "market",
+        "status": "complete",
+        "tasks": 3,
+        "leaves": 691,
+        "bytes": 17622,
+        "requests": 3
+      },
+      {
+        "dataset": "options",
+        "status": "complete",
+        "tasks": 21,
+        "leaves": 45061,
+        "bytes": 936661,
+        "requests": 23
+      },
+      {
+        "dataset": "peers",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 12,
+        "bytes": 252,
+        "requests": 1
+      },
+      {
+        "dataset": "quote",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 92,
+        "bytes": 2655,
+        "requests": 3
+      },
+      {
+        "dataset": "screener",
+        "status": "complete",
+        "tasks": 93,
+        "leaves": 1711860,
+        "bytes": 48453285,
+        "requests": 93
+      },
+      {
+        "dataset": "search",
+        "status": "complete",
+        "tasks": 4,
+        "leaves": 2062,
+        "bytes": 82429,
+        "requests": 4
+      },
+      {
+        "dataset": "statements",
+        "status": "complete",
+        "tasks": 21,
+        "leaves": 12518,
+        "bytes": 303620,
+        "requests": 21
+      },
+      {
+        "dataset": "statements",
+        "status": "limited",
+        "tasks": 149,
+        "leaves": 447,
+        "bytes": 15943,
+        "requests": 149
+      },
+      {
+        "dataset": "stream",
+        "status": "limited",
+        "tasks": 1,
+        "leaves": 11,
+        "bytes": 268,
+        "requests": 1
+      },
+      {
+        "dataset": "summary",
+        "status": "complete",
+        "tasks": 1,
+        "leaves": 12371,
+        "bytes": 323616,
+        "requests": 1
+      },
+      {
+        "dataset": "taxonomy",
+        "status": "complete",
+        "tasks": 156,
+        "leaves": 95162,
+        "bytes": 2719529,
+        "requests": 156
+      }
+    ],
+    "blockers": [],
+    "limits": [
+      "limited tasks 165",
+      "restricted tasks 1"
+    ]
+  }
+}

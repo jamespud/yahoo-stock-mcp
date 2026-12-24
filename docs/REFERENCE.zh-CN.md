@@ -17,8 +17,16 @@ npm run test:indicators # 技术指标 fixtures 与边界情况（无需数据�
 npm run test:db         # 查询与迁移层：在一次性临时库中覆盖全部查询函数、LIMIT 绑定回归、legacy schema 重放
 npm run test:db-bootstrap # 可选缺失数据库 bootstrap 集成测试（需 YAHOO_STOCK_MCP_TEST_ADMIN_DATABASE_URL）
 npm run test:mcp        # 协议层：initialize/tools/list/tools/call 全工具端到端 + stdin 关闭退出
+npm run test:yahoo-full # 无损捕获、目录、动态发现、分页、预算续跑和存储
+npm run verify:yahoo-full -- --replay  # 离线验收器
+npm run verify:yahoo-full -- --db /path/to/archive.db --runId "$RUN_ID"
+npm run verify:yahoo-matrix -- --output matrix.json
 npm test                # 全部测试组
 ```
+
+`verify:yahoo-full -- --db` 在临时副本中从脱敏原文重新构建叶子，逐页比对 SQLite 和 stdio MCP 的原文、叶子和覆盖记录，并校验业务字段和任务计数。退出码 0 表示通过，1 表示存在阻断项，2 表示仍有明确限制。源库正在变化时会拒绝验收。运行前把 `RUN_ID` 设为目标 run 的 ID，省略 `--runId` 可检查最新一次运行。
+
+`verify:yahoo-matrix` 会访问真实上游。默认比较最近七个完整 UTC 日，也可以使用 `--from YYYY-MM-DD --to YYYY-MM-DD`。空数据或时间戳集合不同都会导致失败。
 
 测试使用独立的 `ZZTEST` 标的，跑完自动清理。`test:db` 进一步由 `scripts/test-db-isolated.ts`
 创建并删除一次性临时库，在其中运行 `scripts/test-db.ts`，因此迁移重放不会改写配置的数据库。
@@ -36,6 +44,11 @@ npm test                # 全部测试组
 | 工具 | 说明 |
 |---|---|
 | `sync_stock` | 全量/增量同步一只股票到 SQLite |
+| `sync_yahoo` | 持久化 Yahoo 全量采集，支持动态发现、预算和续跑 ID |
+| `get_yahoo_coverage` | 按 run/数据集查看任务、捕获、叶子、字节和缺口 |
+| `get_yahoo_history` | 无损 JSON Pointer 叶子游标分页查询 |
+| `get_yahoo_payload` | 分块读取脱敏原文，或读取单个精确 JSON Pointer 值 |
+| `get_yahoo_catalog` | 内置全量目录和固定覆盖下限 |
 | `search_symbol` | 搜索已入库标的 |
 | `get_quote` | 最新行情 + 关键指标 |
 | `get_bars` | 历史 K 线（1d/1wk/1mo） |
