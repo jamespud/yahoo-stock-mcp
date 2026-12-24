@@ -63,6 +63,7 @@
     "test:indicators": "tsx scripts/test-indicators.ts",
     "test:mcp": "tsx scripts/test-mcp.ts",
     "test:v6": "node --import tsx --test scripts/test-v6-*.ts",
+    "test:v6-warehouse": "node --import tsx --test scripts/test-v6-generations.ts scripts/test-v6-warehouse.ts",
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:providers": "tsx scripts/test-providers.ts && tsx scripts/test-yahoo-correctness.ts",
     "test:skills": "npm run check:skill-references && tsx scripts/test-skills.ts",
