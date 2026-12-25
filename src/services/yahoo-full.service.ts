@@ -24,7 +24,7 @@ import {
   type YahooRequestSpec,
   type YahooTask,
 } from "../providers/yahoo-contracts.js";
-import { YahooCaptureTransport, flattenResponseText, hasSensitiveText, isReadableAsset } from "../providers/yahoo-transport.js";
+import { MIN_YAHOO_RETRY_MS, YahooCaptureTransport, flattenResponseText, hasSensitiveText, isReadableAsset } from "../providers/yahoo-transport.js";
 import { captureYahooStreamWindow, streamCaptureRecord } from "../providers/yahoo-stream.js";
 import {
   acquireYahooRun, releaseYahooRun, getYahooRetryAt, setYahooRetryAt,
@@ -44,7 +44,7 @@ import {
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
-import { groupRemaining, reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
+import { cancelUnsentFallback, groupRemaining, recordReceivedBytes, reserve as reserveAttempt } from "../storage/yahoo-budget.js";
 import { claim, release, type Lease } from "../storage/yahoo-work.js";
 import { freezeMembers, saveScreenEvidence } from "../storage/yahoo-members.js";
 import { readObjectByDigest } from "../storage/yahoo-objects.js";
@@ -482,6 +482,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   if (retryAt) await setYahooRetryAt(runId, 0);
   const manifest = run.manifest;
   const transport = options.transport ?? new YahooCaptureTransport({ now });
+  const throttledHosts = new Map<string, number>();
   transport.signal = options.signal;
   const db = await sqliteDatabase();
   // A request remains spent even when staging or publication fails. Stored
@@ -492,12 +493,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       return true;
     } catch (error: any) {
       release(db, input.lease, now());
-      const last = input.attemptIds.at(-1);
-      if (last) settleAttempt(db, last, 0, input.capture.byteLength);
       if (error.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || error.code === "ENOSPC" || error.errcode === 13) {
         const disk = error.message !== "YAHOO_BYTE_BUDGET_EXHAUSTED";
         await markYahooTask(runId, input.task, "pending", disk ? "disk-space" : "byte-budget",
-          disk ? "insufficient disk space" : `increase maxBytes to at least ${run.bytesUsed + input.capture.byteLength} and check market/day limits`);
+          disk ? "insufficient disk space" : `increase maxBytes to at least ${run.bytesUsed + Buffer.byteLength(input.capture.bodyText)} and check market/day limits`);
         pausedForBudget = true;
         return false;
       }
@@ -592,7 +591,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       let streamAttempt: string;
       let window: Awaited<ReturnType<typeof captureYahooStreamWindow>>;
       try {
-        streamAttempt = reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
+        streamAttempt = reserveAttempt(db, lease, task.request.host, now, 0, task.taskKey);
         window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
       } catch (error: any) {
         release(db, lease, now());
@@ -602,6 +601,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         break;
       }
       const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
+      recordReceivedBytes(db, streamAttempt, capture.byteLength);
       // An MCP slice may end inside a longer requested stream. Preserve actual frames
       // and the gap, and schedule the remaining duration without inventing continuity.
       const elapsed = Math.max(0, Math.floor((Date.parse(window.finishedAt) - Date.parse(window.startedAt)) / 1000));
@@ -660,45 +660,73 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         error: cached.error,
       };
     } else {
+      const priorRequest = transport.beforeRequest;
+      const native = transport instanceof YahooCaptureTransport && transport.capture === YahooCaptureTransport.prototype.capture
+        ? transport : undefined;
+      const priorBytes = native?.onResponseBytes;
       transport.beforeRequest = (host = task.request.host) => {
-        const requestAt = now();
-        const retry = db.prepare("SELECT retry_at_ms FROM yahoo_host_retry_at WHERE host=?").get(host);
-        if (retry && retry.retry_at_ms > requestAt) {
-          throw Object.assign(new Error("Yahoo host cooling down"), {host, retryAfterMs:retry.retry_at_ms-requestAt});
+        // A long dispatch can outlast the cooldown. Only an explicit resume
+        // may retry a host that already returned 429 during this dispatch.
+        const until = throttledHosts.get(host);
+        if (until !== undefined) {
+          const retryAfterMs = Math.max(0, until - now());
+          const reason = retryAfterMs ? "YAHOO_HOST_COOLDOWN" : "YAHOO_DISPATCH_THROTTLED";
+          throw Object.assign(new Error(reason), {host, retryAfterMs});
         }
-        attemptIds.push(reserveAttempt(db, lease, host, requestAt, 0, task.taskKey));
+        attemptIds.push(reserveAttempt(db, lease, host, now, 0, task.taskKey));
       };
       try {
         // Native HTTP accounts at the point of I/O. Capture-only transports
         // need a reservation before dispatch, even if the call rejects.
-        if (!(transport instanceof YahooCaptureTransport)) {
+        if (native) {
+          native.onResponseBytes = bytes => recordReceivedBytes(db, attemptIds.at(-1)!, bytes);
+        } else {
           const reserve = transport.beforeRequest;
           reserve(task.request.host);
-          let first = true;
+          let fallback = true;
           transport.beforeRequest = (host) => {
-            if (!first) reserve(host);
-            first = false;
+            if (fallback) {
+              fallback = false;
+              cancelUnsentFallback(db, attemptIds.pop()!, runId, task.taskKey);
+            }
+            reserve(host);
           };
         }
         capture = await transport.capture(task);
+        if (!native) recordReceivedBytes(db, attemptIds.at(-1)!, capture.byteLength);
+        if (capture.status === 429) {
+          throw Object.assign(new Error("Yahoo HTTP 429"), { host: capture.host, retryAfterMs: MIN_YAHOO_RETRY_MS });
+        }
       } catch (err: any) {
+        if (err?.message?.startsWith("STALE_LEASE:")) {
+          release(db, lease, now());
+          throw err;
+        }
         const rateLimited = Number.isFinite(err?.retryAfterMs);
+        const repeated = err?.message === "YAHOO_DISPATCH_THROTTLED";
         if (rateLimited) {
           const host = err.host ?? task.request.host;
-          await setYahooHostRetryAt(host, now() + Math.ceil(err.retryAfterMs));
+          if (!repeated && err.message !== "YAHOO_HOST_COOLDOWN") {
+            const until = now() + Math.max(MIN_YAHOO_RETRY_MS, Math.ceil(err.retryAfterMs));
+            throttledHosts.set(host, until);
+            await setYahooHostRetryAt(host, until);
+          }
           db.prepare("UPDATE yahoo_tasks SET retry_host=? WHERE run_id=? AND task_key=?").run(host,runId,task.taskKey);
         }
         if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || err?.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || options.signal?.aborted || rateLimited) {
           const reason = options.signal?.aborted ? "interrupted" : rateLimited ? "rate-limited" : "request-budget";
           release(db, lease, now());
           await markYahooTask(runId,task,"pending",reason,reason);
-          if (rateLimited && !options.signal?.aborted) continue;
+          if (rateLimited && !repeated && !options.signal?.aborted && !options.dispatchSlice) continue;
           pausedForBudget = true;
           break;
         }
         release(db, lease, now());
         await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
         continue;
+      } finally {
+        transport.beforeRequest = priorRequest;
+        if (native) native.onResponseBytes = priorBytes;
       }
 
     }

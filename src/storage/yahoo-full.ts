@@ -271,7 +271,7 @@ export async function setYahooHostRetryAt(host: string, retryAtMs: number): Prom
   const db = await sqliteDatabase();
   db.prepare(
     `INSERT INTO yahoo_host_retry_at(host,retry_at_ms) VALUES (?,?)
-     ON CONFLICT(host) DO UPDATE SET retry_at_ms=excluded.retry_at_ms`
+     ON CONFLICT(host) DO UPDATE SET retry_at_ms=MAX(retry_at_ms,excluded.retry_at_ms)`
   ).run(host, retryAtMs);
 }
 
@@ -408,16 +408,16 @@ export async function saveYahooCapture(input: {
   const { runId, task, capture } = input;
   const leaves: Leaf[] = capture.leaves ?? [];
   const objectRoot = defaultObjectRoot();
+  const storedBytes = Buffer.byteLength(capture.bodyText, "utf8");
   withSqliteTransaction(db, () => {
     if (input.lease) {
       const attempts = input.attemptIds ?? [];
       const last = attempts.at(-1);
-      if (last && !extendInTransaction(db, last, capture.byteLength)) {
+      if (last && !extendInTransaction(db, last, storedBytes)) {
         throw new Error("YAHOO_BYTE_BUDGET_EXHAUSTED");
       }
       for (const id of attempts) {
-        const bytes = id === last ? capture.byteLength : 0;
-        settleAttemptInTransaction(db, id, bytes, bytes);
+        settleAttemptInTransaction(db, id, id === last ? storedBytes : 0);
       }
       publishInTransaction(db, input.lease, capture, (input.now ?? Date.now)());
     }
@@ -478,7 +478,7 @@ export async function saveYahooCapture(input: {
       task.taskKey
     );
     const accountedRequests = input.attemptCount ?? 1;
-    const accountedBytes = input.accountBytes === false ? 0 : capture.byteLength;
+    const accountedBytes = input.accountBytes === false ? 0 : storedBytes;
     db.prepare(
       `UPDATE yahoo_runs SET requests_used = requests_used + ?, bytes_used = bytes_used + ?,
         updated_at = CURRENT_TIMESTAMP WHERE id = ?`

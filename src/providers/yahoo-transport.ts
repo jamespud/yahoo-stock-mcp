@@ -1,9 +1,9 @@
-import type { RequestInit, Response } from "undici";
+import { fetch, ProxyAgent, type RequestInit, type Response } from "undici";
 import { createHash } from "node:crypto";
 import { unescape as decodeQueryComponent } from "node:querystring";
 import { setTimeout as delay } from "node:timers/promises";
 import { config } from "../config.js";
-import { httpFetch } from "./http.js";
+import { applyRateLimit, type httpFetch } from "./http.js";
 import { YAHOO_DISCOVERY_SEEDS } from "./yahoo-catalog.js";
 import {
   canonicalQuery,
@@ -388,10 +388,13 @@ function validateTarget(task: YahooTask, url: URL, source: "catalog" | "dynamic"
   }
 }
 
-function retryDelay(header: string | null, now: number): number {
-  if (!header) return 1000;
+export const MIN_YAHOO_RETRY_MS = 1000;
+const dispatcher = config.proxyUrl ? new ProxyAgent({ uri: config.proxyUrl, maxHeaderSize: 64 * 1024 }) : undefined;
+
+function retryDelay(header: string | null, now: number, minimum: number): number {
+  if (!header) return MIN_YAHOO_RETRY_MS;
   const ms = /^\d+(?:\.\d+)?$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
-  return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms)) : 1000;
+  return Number.isFinite(ms) ? Math.max(minimum, Math.ceil(ms)) : MIN_YAHOO_RETRY_MS;
 }
 
 class NetworkFailure extends Error {}
@@ -417,7 +420,7 @@ export interface TransportOptions {
 }
 
 export class YahooCaptureTransport {
-  private readonly fetcher: typeof httpFetch;
+  private readonly fetcher?: typeof httpFetch;
   private readonly now: () => number;
   private readonly sleep?: TransportOptions["sleep"];
   private readonly maxRetries: number;
@@ -427,10 +430,11 @@ export class YahooCaptureTransport {
   private crumbExpiresAt = 0;
   requestsUsed = 0;
   beforeRequest?: (host: string) => void;
+  onResponseBytes?: (bytes: number) => void;
   signal?: AbortSignal;
 
   constructor(options: TransportOptions = {}) {
-    this.fetcher = options.fetcher ?? httpFetch;
+    this.fetcher = options.fetcher;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep;
     this.maxRetries = options.maxRetries ?? 2;
@@ -440,6 +444,10 @@ export class YahooCaptureTransport {
   private async rawFetch(url: string, init: RequestInit): Promise<Response> {
     this.signal?.throwIfAborted();
     const host = new URL(url).hostname;
+    // The shared limiter can outlive the lease. Wait before accepting
+    // the debit so no async work separates the check from fetch().
+    if (!this.fetcher) await interruptible(applyRateLimit(), this.signal);
+    this.signal?.throwIfAborted();
     this.beforeRequest?.(host);
     this.signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -447,7 +455,8 @@ export class YahooCaptureTransport {
     this.requestsUsed++;
     let response: Response;
     try {
-      response = await interruptible(this.fetcher(url, { ...init, signal, redirect: "manual" }), signal);
+      const request: RequestInit = { ...init, signal, redirect: "manual" };
+      response = await interruptible(this.fetcher ? this.fetcher(url, request) : fetch(url, { ...request, dispatcher }), signal);
     } catch (error) {
       this.networkError(error);
     }
@@ -456,7 +465,9 @@ export class YahooCaptureTransport {
       void response.body?.cancel().catch(() => {});
       throw Object.assign(new Error("Yahoo HTTP 429"), {
         host,
-        retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now()),
+        // Standalone callers get the server's delay. Scheduled requests
+        // (including probes) must always establish a positive cooldown.
+        retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now(), this.beforeRequest ? MIN_YAHOO_RETRY_MS : 0),
       });
     }
     return response;
@@ -471,12 +482,24 @@ export class YahooCaptureTransport {
   }
 
   private async readText(response: Response): Promise<string> {
+    if (!response.body) return "";
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
     try {
-      const text = await interruptible(response.text(), this.signal);
-      this.signal?.throwIfAborted();
-      return text;
+      while (true) {
+        const { done, value } = await interruptible(reader.read(), this.signal)
+          .catch(error => this.networkError(error));
+        this.signal?.throwIfAborted();
+        if (done) return text + decoder.decode();
+        this.onResponseBytes?.(value.byteLength);
+        text += decoder.decode(value, { stream: true });
+      }
     } catch (error) {
-      this.networkError(error);
+      void reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
     }
   }
 

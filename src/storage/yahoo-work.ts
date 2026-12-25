@@ -170,12 +170,21 @@ export function publish(
   withSqliteTransaction(db, () => publishInTransaction(db, lease, capture, nowMs));
 }
 
+export function assertCurrentLease(db: any, lease: Lease, now: number): void {
+  // Select the latest generation before checking expiry, even if the clock
+  // moved backwards or a newer claimant has already released the work.
+  const row = db.prepare(
+    `SELECT generation,owner,run_id,released_at,expires_at FROM yahoo_work_claims
+     WHERE work_key=? ORDER BY generation DESC LIMIT 1`
+  ).get(lease.key);
+  if (!row || row.generation !== lease.generation || row.owner !== lease.owner ||
+      row.run_id !== lease.runId || row.released_at != null || row.expires_at <= now) {
+    throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
+  }
+}
+
 export function publishInTransaction(db: any, lease: Lease, capture: Capture, now: number): void {
-  const claimRow = db.prepare(
-    `SELECT 1 FROM yahoo_work_claims
-     WHERE work_key = ? AND generation = ? AND owner = ? AND released_at IS NULL AND expires_at > ?`
-  ).get(lease.key, lease.generation, lease.owner, now);
-  if (!claimRow) throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
+  assertCurrentLease(db, lease, now);
   db.prepare(
     `INSERT OR REPLACE INTO yahoo_work_captures
      (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at,

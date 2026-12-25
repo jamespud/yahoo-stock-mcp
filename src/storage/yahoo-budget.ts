@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { withSqliteTransaction } from "./sqlite.js";
-import type { Lease } from "./yahoo-work.js";
+import { assertCurrentLease, type Lease } from "./yahoo-work.js";
 
 export interface BudgetLimits {
   maxRequests?: number | null;
@@ -85,12 +85,22 @@ function budgetScopes(day: string, market: string): string[] {
   return [`global:day:${day}`, `market:${market}:day:${day}`, "global", `market:${market}`];
 }
 
-export function reserve(db: any, lease: Lease, host: string, nowMs: number, initialBytes = 0, taskKey?: string): string {
+export function reserve(db: any, lease: Lease, host: string, nowMs: number | (() => number), initialBytes = 0, taskKey?: string): string {
   if (!Number.isSafeInteger(initialBytes) || initialBytes < 0) throw new Error("invalid budget reservation");
   const id = randomUUID();
-  const now = nowMs;
   withSqliteTransaction(db, () => {
+    const now = typeof nowMs === "function" ? nowMs() : nowMs;
     const runId = lease.runId ?? "unknown";
+    // Probes and standalone budget reservations have no task or persisted
+    // work. A real claim is fenced even when the caller omits task counters.
+    if (taskKey != null || db.prepare(`SELECT 1 FROM yahoo_works WHERE work_key=?
+        UNION ALL SELECT 1 FROM yahoo_tasks WHERE run_id=? LIMIT 1`).get(lease.key, runId)) {
+      assertCurrentLease(db, lease, now);
+    }
+    const retry = db.prepare("SELECT retry_at_ms FROM yahoo_host_retry_at WHERE host=?").get(host);
+    if (retry && retry.retry_at_ms > now) {
+      throw Object.assign(new Error("YAHOO_HOST_COOLDOWN"), { host, retryAfterMs: retry.retry_at_ms - now });
+    }
     const market = String(lease.market ?? "GLOBAL").toUpperCase();
     const day = attemptDay(now);
     const remaining = groupRemaining(db, runId);
@@ -123,6 +133,18 @@ export function reserve(db: any, lease: Lease, host: string, nowMs: number, init
     }
   });
   return id;
+}
+
+// Only the first beforeRequest notification from a custom adapter proves
+// that its capture-only fallback reservation never went on the wire.
+export function cancelUnsentFallback(db: any, attemptId: string, runId: string, taskKey: string): void {
+  withSqliteTransaction(db, () => {
+    const removed = db.prepare(`DELETE FROM yahoo_budget_attempts
+      WHERE attempt_id=? AND run_id=? AND stored_bytes=0 AND received_bytes=0`).run(attemptId, runId);
+    if (!removed.changes) throw new Error("Invalid Yahoo fallback reservation");
+    db.prepare("UPDATE yahoo_runs SET requests_used=requests_used-1 WHERE id=?").run(runId);
+    db.prepare("UPDATE yahoo_tasks SET attempts=attempts-1 WHERE run_id=? AND task_key=?").run(runId, taskKey);
+  });
 }
 
 export function extend(db: any, attemptId: string, bytes: number): boolean {
@@ -161,22 +183,29 @@ export function extendInTransaction(db: any, attemptId: string, bytes: number): 
   return true;
 }
 
+export function recordReceivedBytes(db: any, attemptId: string, bytes: number): void {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("invalid received byte count");
+  const result = db.prepare(`UPDATE yahoo_budget_attempts SET received_bytes=received_bytes+?, updated_at=?
+    WHERE attempt_id=?`).run(bytes, new Date().toISOString(), attemptId);
+  if (!result.changes) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
+}
+
 export function settleAttempt(db: any, attemptId: string, stored: number, received: number): void {
   return withSqliteTransaction(db, () => settleAttemptInTransaction(db, attemptId, stored, received));
 }
 
-export function settleAttemptInTransaction(db: any, attemptId: string, stored: number, received: number): void {
+export function settleAttemptInTransaction(db: any, attemptId: string, stored: number, received?: number): void {
   if (!Number.isSafeInteger(stored) || stored < 0) throw new Error("invalid stored byte count");
-  if (!Number.isSafeInteger(received) || received < 0) throw new Error("invalid received byte count");
+  if (received !== undefined && (!Number.isSafeInteger(received) || received < 0)) throw new Error("invalid received byte count");
   const attempt = db.prepare("SELECT run_id, stored_bytes FROM yahoo_budget_attempts WHERE attempt_id = ?").get(attemptId);
   if (!attempt) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
   const prior = Number(attempt.stored_bytes ?? 0);
   const delta = stored - prior;
   db.prepare(
     `UPDATE yahoo_budget_attempts
-     SET stored_bytes = ?, received_bytes = ?, updated_at = ?
+     SET stored_bytes = ?, received_bytes = COALESCE(?, received_bytes), updated_at = ?
      WHERE attempt_id = ?`
-  ).run(stored, received, new Date().toISOString(), attemptId);
+  ).run(stored, received ?? null, new Date().toISOString(), attemptId);
   if (delta !== 0) {
     db.prepare(
       "UPDATE yahoo_runs SET bytes_used = MAX(0, bytes_used + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
