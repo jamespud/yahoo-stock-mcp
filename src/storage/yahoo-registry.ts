@@ -96,9 +96,9 @@ export function recordTemplate(
   evidence: TemplateEvidence,
 ) {
   const incoming: FieldCatalog = new Map();
-  const strategy = db
-    .prepare("SELECT json_extract(manifest_json,'$.strategy') AS strategy FROM yahoo_runs WHERE id=?")
-    .get(runId).strategy;
+  const run = db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId);
+  if (run.field_source || run.field_digest) throw new Error("Cannot modify a frozen Yahoo field catalog");
+  const { strategy } = JSON.parse(run.manifest_json);
   for (const f of evidence.fields) registerField(incoming, f, strategy);
   for (const k of evidence.keys) addEmbedded(incoming, k);
   const old = db.prepare("SELECT names_json,unit FROM yahoo_field_registry WHERE run_id=? AND series_key=?");
@@ -297,7 +297,7 @@ function seriesPage(db: any, filter: SeriesFilter) {
   }[view];
   const order = seriesOrder[view].map(column => "t." + column);
   const where = ["t.run_id=?", "t.rowid<=?"];
-  const params: (string | number)[] = [run.id, through[view]];
+  const params: (string | number)[] = [view === "fields" ? run.field_source ?? run.id : run.id, through[view]];
   if (symbol && (view === "observations" || view === "capabilities")) {
     where.push("t.symbol=?");
     params.push(symbol);
@@ -375,7 +375,7 @@ export function registrySummary(db: any, runId: string) {
       `SELECT count(*) AS fields,coalesce(sum(ambiguous),0) ambiguous
     FROM yahoo_field_mappings WHERE run_id=?`,
     )
-    .get(runId);
+    .get(db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId)?.field_source ?? runId);
   const counts = db
     .prepare(
       `SELECT count(*) observations,coalesce(sum(is_backfill),0) backfilled,

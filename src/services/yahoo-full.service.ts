@@ -13,6 +13,7 @@ import {
   CATALOG_VERSION,
   isDiagnostic,
   buildCatalogTasks,
+  needsSeriesPlan,
   withTradingHours,
   taskLayer,
   applyScopeFilters,
@@ -503,13 +504,15 @@ function errorFromBody(capture: Capture): { code?: string; description?: string 
   return { code: first.code ?? first.name, description: first.description ?? first.message ?? JSON.stringify(first) };
 }
 
-export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string, schedule?: Refresh, stock?: StockPlan) {
+export function prepareRun(
+  db: any, manifest: Manifest, start: number, workSnapshot?: string, schedule?: Refresh, stock?: StockPlan,
+  fields = currentCatalog(db, manifest.strategy),
+) {
   const refresh = scopeRefresh(schedule, manifest);
-  const fields = currentCatalog(db,manifest.strategy);
-  const keys = [...fields.keys()];
+  const keys = needsSeriesPlan(manifest) && !stock?.compact ? [...fields.keys()] : [];
   const plannedSeries = new Map<string, string[]>();
   for (const symbol of manifest.symbols ?? []) {
-    plannedSeries.set(symbol, manifest.strategy === "incremental"
+    plannedSeries.set(symbol, keys.length && manifest.strategy === "incremental"
       ? keysDue(db, symbol.toUpperCase(), keys, start) : keys);
   }
   const market = manifest.universe?.[0]?.toUpperCase();
@@ -596,7 +599,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   let run = await getYahooRun(runId);
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
   const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
-  const calendar = (await sqliteDatabase()).prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
+  const db = await sqliteDatabase();
+  const calendar = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
   const {refresh, stock}: {refresh?: Refresh; stock?: StockPlan} = JSON.parse(calendar?.calendar_json ?? "{}");
   const light = stock?.compact;
   const pendingWork = options.continuingSlice || await recoverYahooQueue(runId);
@@ -609,12 +613,16 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   if (retryAt > now()) return reportFor(runId, run.startedAt);
   if (retryAt) await setYahooRetryAt(runId, 0);
   const manifest = run.manifest;
+  const seriesForMember = (symbol: string, start: number) => {
+    if (!needsSeriesPlan(manifest)) return [];
+    const pinned = pinnedKeys(db, runId);
+    return manifest.strategy === "incremental" ? keysDue(db, symbol.toUpperCase(), pinned, start) : pinned;
+  };
   const streamUntil = manifest.streamSeconds ? streamDeadline(run.startedAt, manifest.streamSeconds) : undefined;
   const transport = options.transport ?? new YahooCaptureTransport({ now });
   const throttledHosts = new Map<string, number>();
   const yieldToBackground = new Error("reserved background slot");
   transport.signal = options.signal;
-  const db = await sqliteDatabase();
   // A request remains spent even when staging or publication fails. Stored
   // bytes, the lease, capture and continuation are committed together.
   async function commit(input: Parameters<typeof saveYahooCapture>[0] & {lease: Lease; attemptIds: string[]}) {
@@ -673,8 +681,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         if (queued) {
           const symbol = String(queued.symbol);
           const start = Date.parse(run.startedAt);
-          const keys = pinnedKeys(db,runId);
-          const due = manifest.strategy === "incremental" ? keysDue(db,symbol,keys,start) : keys;
+          const due = seriesForMember(symbol, start);
           const tasks = buildCatalogTasks({...manifest,universe:undefined,symbols:[symbol],includeDiscovery:discover},
             start,()=>due,String(queued.market)).filter(task=>taskLayer(task) === queued.layer);
           await addYahooTasks(runId,tasks,{symbol,keys:due});
@@ -702,10 +709,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     if (task.dataset === "symbol-seed") {
       const raw = task.variant.replace(/^symbol:/, "");
       const [symbol, seedMarket] = raw.includes("@") ? raw.split("@", 2) : [raw, ""];
-      const db = await sqliteDatabase();
-      const pinned = pinnedKeys(db, runId);
       const start = Date.parse(run.startedAt);
-      const keys = manifest.strategy === "incremental" ? keysDue(db, symbol.toUpperCase(), pinned, start) : pinned;
+      const keys = seriesForMember(symbol, start);
       const market = seedMarket || "US";
       const previous = refresh?.versions[market];
       const known = previous && db.prepare("SELECT 1 FROM yahoo_members WHERE version_id=? AND id=? AND symbol=?")

@@ -185,8 +185,9 @@ const views = {
 };
 
 async function series(db: DatabaseSync, runId: string, call: Call, stats: Stats) {
+  const source = db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId)?.field_source ?? runId;
   for (const view of Object.keys(views) as Array<keyof typeof views>) {
-    const expected = db.prepare(views[view]).all(runId).map(row => ({ ...row }));
+    const expected = db.prepare(views[view]).all(view === "fields" ? source : runId).map(row => ({ ...row }));
     if (view === "fields") for (const row of expected) row.names = JSON.parse(String(row.names));
     let cursor: string | undefined;
     let offset = 0;
@@ -273,10 +274,11 @@ async function cursorChecks(db: DatabaseSync, runId: string, call: Call, stats: 
   }
   const run = db.prepare("SELECT status,work_snapshot,owner_token FROM yahoo_runs WHERE id=?").get(runId)!;
   const legacyReplay = run.work_snapshot === "v5-sealed:" + runId || (run.status !== "running" && run.owner_token == null);
+  const source = db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId)?.field_source ?? runId;
   for (const view of Object.keys(views) as Array<keyof typeof views>) {
     const query = { runId, view, limit: 1 };
     const first = await call("series", query);
-    const secondExists = db.prepare(views[view] + " LIMIT 1 OFFSET 1").get(runId);
+    const secondExists = db.prepare(views[view] + " LIMIT 1 OFFSET 1").get(view === "fields" ? source : runId);
     if (!secondExists) continue;
     check(first.nextCursor, view + " missing second page cursor");
     const cursor = first.nextCursor;

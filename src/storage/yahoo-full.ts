@@ -1,4 +1,4 @@
-import { seriesTasks, taskLayer, applyScopeFilters } from "../providers/yahoo-catalog.js";
+import { seriesTasks, taskLayer, applyScopeFilters, needsSeriesPlan, usesSeriesCatalog } from "../providers/yahoo-catalog.js";
 import type { FieldCatalog } from "../providers/yahoo-series.js";
 import { YAHOO_ALL_FINANCIAL_KEYS } from "../providers/yahoo-financial-catalog.js";
 import { currentCatalog, keysDue, writeSnapshot, recordTemplate, type TemplateEvidence } from "./yahoo-registry.js";
@@ -122,8 +122,19 @@ export function insertYahooRun(db: any, id: string, input: NewRun) {
     input.manifest.maxBytes ?? null,
     input.workSnapshot ?? null
   );
-  if (input.fields || input.tasks.some(t=>["series","statements","discovery-page","discovery-asset","symbol-seed"].includes(t.dataset)))
-  {
+  const mutable = input.tasks.some(usesSeriesCatalog);
+  if (input.fields && !mutable && !needsSeriesPlan(input.manifest)) {
+    // Bind the historical fields view to the exact catalog, including all
+    // discovered aliases. Only the first immutable run materializes the rows.
+    const digest = createHash("sha256").update(JSON.stringify([input.catalogVersion, ...input.fields.values()])).digest("hex");
+    const source = db.prepare("SELECT id FROM yahoo_runs WHERE field_digest=?").get(digest);
+    if (source) {
+      db.prepare("UPDATE yahoo_runs SET field_source=? WHERE id=?").run(source.id, id);
+    } else {
+      writeSnapshot(db, id, input.fields);
+      db.prepare("UPDATE yahoo_runs SET field_digest=? WHERE id=?").run(digest, id);
+    }
+  } else if (input.fields || mutable || input.tasks.some(t => t.dataset === "symbol-seed")) {
     const fields = input.fields ?? currentCatalog(db, input.manifest.strategy);
     writeSnapshot(db, id, fields);
     const keys = [...fields.keys()];
@@ -188,7 +199,7 @@ export async function addYahooTasks(runId: string, tasks: YahooTask[], plan?: { 
   let inserted = 0;
   withSqliteTransaction(db, () => {
     const before = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_tasks WHERE run_id = ?").get(runId).c);
-    if (plan) pinSeriesPlan(db, runId, plan.symbol, plan.keys);
+    if (plan?.keys.length) pinSeriesPlan(db, runId, plan.symbol, plan.keys);
     insertTasks(db, runId, tasks);
     const after = Number(db.prepare("SELECT COUNT(*) c FROM yahoo_tasks WHERE run_id = ?").get(runId).c);
     inserted = after - before;

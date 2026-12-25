@@ -370,6 +370,19 @@ export function datasetMatches(selector: string, dataset: string): boolean {
   return key === "all" || key === "archive" || key === dataset || !!datasetAliases.get(key)?.includes(dataset);
 }
 
+const seriesDatasets = ["series", "statements", "discovery-page", "discovery-asset"];
+
+// Explicit selectors also constrain later member expansion. Without selectors
+// a shallow universe can still drain financial work in a subsequent turn.
+export function needsSeriesPlan(input: Manifest) {
+  return !input.datasets?.length ||
+    input.datasets.some(selector => seriesDatasets.some(dataset => datasetMatches(selector, dataset)));
+}
+
+export function usesSeriesCatalog(task: YahooTask) {
+  return seriesDatasets.includes(task.dataset);
+}
+
 export function taskLayer(task: YahooTask): 0 | 1 | 2 | 3 | 4 {
   if (["market", "screener", "taxonomy", "probe"].includes(task.dataset)) return 0;
   if (["symbol-seed", "quote", "summary"].includes(task.dataset) ||
@@ -442,7 +455,7 @@ export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   const tasks: YahooTask[] = [];
   const staticKeys = new Set(YAHOO_ALL_FINANCIAL_KEYS);
-  const fallback = !seriesFor && symbols.length ? [...seedCatalog(input.strategy).keys()] : [];
+  const fallback = !seriesFor && symbols.length && needsSeriesPlan(input) ? [...seedCatalog(input.strategy).keys()] : [];
   for (const symbol of symbols) {
     tasks.push(...symbolTasks(symbol, input, nowMs, marketOverride));
     tasks.push(...seriesTasks(symbol, (seriesFor?.(symbol) ?? fallback).filter(k=>!staticKeys.has(k)), nowMs));

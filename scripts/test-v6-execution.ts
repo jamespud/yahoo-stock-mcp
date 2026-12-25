@@ -203,6 +203,7 @@ test("universe seeds only proven equities and honors selected datasets", async (
     { transport: t },
   );
   assert.deepEqual(calls, ["universe:US", "symbol:AAPL"]);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM yahoo_series_plan").get().n, 0);
   assert.equal(report.exitCode, 2);
   assert.equal(
     db.prepare("SELECT count(*) n FROM yahoo_tasks WHERE dataset NOT IN ('screener','symbol-seed','quote')").get().n,
@@ -218,6 +219,12 @@ test("universe seeds only proven equities and honors selected datasets", async (
       .map((r: any) => [r.symbol, r.exchange]),
     [["AAPL", "NMS"]],
   );
+  // The same directory must still freeze a plan when financials are requested.
+  const mixed = await execute(
+    { universe: ["US"], datasets: ["quote", "financials"], includeDiscovery: false, maxRequests: 2 },
+    { transport: t },
+  );
+  assert.ok(db.prepare("SELECT 1 FROM yahoo_series_plan WHERE run_id=? AND symbol='AAPL'").get(mixed.id));
 });
 
 test("equivalent market and universe requests share a response but retain both scope ledgers", async () => {
@@ -506,4 +513,29 @@ test("a foreground schedule never renews a bounded subscription automatically", 
   assert.equal(windows, 1);
   assert.equal(result.exitCode, 2);
   assert.equal(db.prepare("SELECT cycles FROM yahoo_schedules").get().cycles, 1);
+});
+
+test("quote runs share a frozen fields view without planning financial probes", async () => {
+  const { queryYahooSeries } = await import("../src/storage/yahoo-registry.js");
+  const result = await execute(quotes, { transport });
+  assert.equal(result.exitCode, 0);
+  const [a, b] = result.reports!;
+  const n = db.prepare("SELECT count(*) n FROM yahoo_field_registry").get().n;
+  assert.ok(n > 0);
+  assert.equal(a.series?.fields, n);
+  assert.equal(b.series?.fields, n);
+  assert.equal(db.prepare("SELECT count(*) n FROM yahoo_series_plan").get().n, 0);
+  const first = (runId: string) => queryYahooSeries({ runId, view: "fields", limit: 2 });
+  const page = await first(b.runId);
+  assert.equal(page.runId, b.runId);
+  assert.ok(page.nextCursor);
+  assert.equal(db.prepare("SELECT field_source FROM yahoo_runs WHERE id=?").get(b.runId).field_source, a.runId);
+  assert.deepEqual(page.rows, (await first(a.runId)).rows);
+  const next = () => queryYahooSeries({ view: "fields", cursor: page.nextCursor!, limit: 2 });
+  const saved = await next();
+  db.prepare("INSERT INTO yahoo_template_versions VALUES(?, 'source','digest','x','[]','[\"newSeries\"]','parsed')").run(a.runId);
+  const other = await execute({ ...quotes, symbols: ["IBM"], strategy: "incremental" }, { transport });
+  assert.equal(other.report?.series?.fields, n + 1);
+  assert.deepEqual(await next(), saved);
+  assert.equal((await queryYahooSeries({ runId: b.runId, view: "fields", key: "newSeries" })).rows.length, 0);
 });

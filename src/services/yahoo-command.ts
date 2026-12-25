@@ -27,6 +27,7 @@ import { getYahooRun, hasRetryableYahooFailure, insertYahooRun } from "../storag
 import { finishStock } from "./yahoo-stock-refresh.js";
 import { warehouseOutput } from "./yahoo-output-job.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
+import { currentCatalog } from "../storage/yahoo-registry.js";
 import { project } from "./yahoo-project.js";
 import { type Manifest, type RunReport } from "../providers/yahoo-contracts.js";
 import { probe } from "./yahoo-probe.js";
@@ -439,13 +440,18 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
     };
   }
   const start = now();
+  // Group planning runs in one transaction, before any child can discover fields.
+  const catalogs = new Map<Manifest["strategy"], ReturnType<typeof currentCatalog>>();
   const group = await createGroup(
     scopes,
     start,
     undefined,
     undefined,
     (db, scope, groupId, runId) => {
-      insertYahooRun(db, runId, prepareRun(db, scope.manifest, start, groupId, options.refresh, stockFor(scope)));
+      const { strategy } = scope.manifest;
+      if (!catalogs.has(strategy)) catalogs.set(strategy, currentCatalog(db, strategy));
+      const plan = prepareRun(db, scope.manifest, start, groupId, options.refresh, stockFor(scope), catalogs.get(strategy));
+      insertYahooRun(db, runId, plan);
     },
     options.onPlanned,
   );

@@ -215,6 +215,7 @@ test("scheduled close reuses frozen membership, projects one quote and avoids a 
   const renewed = await schedule(manifest, opts);
   assert.deepEqual(calls, ["symbol:AAPL"]);
   assert.equal(renewed.exitCode, 0, JSON.stringify(renewed.parts));
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM yahoo_series_plan").get().n, 0);
   assert.equal(
     db.prepare("SELECT last_calendar_version FROM yahoo_scheduler_state").get().last_calendar_version,
     db.prepare("SELECT version FROM yahoo_market_sessions").get().version,
