@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { Response } from "undici";
 import { YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { execute } from "../src/services/yahoo-command.js";
-import { prepareRun } from "../src/services/yahoo-full.service.js";
+import { prepareRun, runYahooFull } from "../src/services/yahoo-full.service.js";
 import { createYahooRun } from "../src/storage/yahoo-full.js";
 import type { YahooTask } from "../src/providers/yahoo-contracts.js";
 import { calls, executionFixture, quotes, transport } from "./yahoo-execution-fixture.js";
@@ -523,4 +523,16 @@ test("native transport exhaustion on a dated option retries that expiry without 
   const recovered = await execute({ resume: result.id }, { now, transport });
   assert.deepEqual(calls, ["1704153600"]);
   assert.equal(recovered.exitCode, 0);
+});
+
+test("an internal turn checkpoints without reporting and releases the run for resume", async () => {
+  const { id } = await createYahooRun(prepareRun(db, quotes, Date.now()));
+  const turn = await runYahooFull({ runId: id }, { transport }, { rotate: true, continuing: false });
+  assert.equal(turn, null);
+  const row = db.prepare("SELECT status,owner_token,requests_used FROM yahoo_runs WHERE id=?").get(id);
+  assert.deepEqual([row.status, row.owner_token, row.requests_used], ["paused", null, 1]);
+  const resumed = await runYahooFull({ runId: id }, { transport });
+  assert.equal(resumed.status, "success");
+  assert.equal(resumed.captures, 2);
+  assert.equal(new Set(calls).size, 2);
 });

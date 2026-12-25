@@ -127,8 +127,6 @@ export interface RunYahooOptions {
   snapshotKey?: string;
   drainDepth?: boolean;
   onPlanned?: (id: string) => void;
-  dispatchSlice?: { remaining: number; yielded: boolean };
-  continuingSlice?: boolean;
 }
 
 // Use the same response-driven expansions for dispatch and the dry-run bound.
@@ -571,10 +569,14 @@ export function withYahooDeadline<T extends RunYahooOptions>(options: T): T {
   };
 }
 
+type DispatchTurn = { rotate: boolean; continuing: boolean };
+export function runYahooFull(input: Manifest | { runId: string }, options?: RunYahooOptions): Promise<RunReport>;
+export function runYahooFull(input: { runId: string }, options: RunYahooOptions, turn: DispatchTurn): Promise<RunReport | null>;
 export async function runYahooFull(
   input: Manifest | { runId: string },
-  options: RunYahooOptions = {}
-): Promise<RunReport> {
+  options: RunYahooOptions = {},
+  turn?: DispatchTurn,
+): Promise<RunReport | null> {
   const now = options.now ?? Date.now;
   options = withYahooDeadline(options);
   let runId: string;
@@ -589,13 +591,14 @@ export async function runYahooFull(
   const owner = await acquireYahooRun(runId);
   try {
     if (!("runId" in input)) await options.onCreated?.(runId, input);
-    return await executeRun(runId, owner, options, now);
+    return await executeRun(runId, owner, options, now, turn);
   } finally {
     await releaseYahooRun(runId, owner);
   }
 }
 
-async function executeRun(runId: string, owner: string, options: RunYahooOptions, now: () => number): Promise<RunReport> {
+async function executeRun(runId: string, owner: string, options: RunYahooOptions, now: () => number, turn?: DispatchTurn): Promise<RunReport | null> {
+  let dispatched = false;
   let run = await getYahooRun(runId);
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
   const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
@@ -603,7 +606,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const calendar = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
   const {refresh, stock}: {refresh?: Refresh; stock?: StockPlan} = JSON.parse(calendar?.calendar_json ?? "{}");
   const light = stock?.compact;
-  const pendingWork = options.continuingSlice || await recoverYahooQueue(runId);
+  const pendingWork = turn?.continuing || await recoverYahooQueue(runId);
   if (!drain && !pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
   if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
     await updateYahooRunLimits(runId, { maxRequests: options.maxRequests, maxBytes: options.maxBytes });
@@ -658,11 +661,12 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     const reuseOnly = remainingBudget.maxRequests === 0 || remainingBudget.maxBytes === 0 ||
       (run.maxRequests != null && run.requestsUsed >= run.maxRequests) ||
       (run.maxBytes != null && run.bytesUsed >= run.maxBytes);
-    if (options.dispatchSlice && options.dispatchSlice.remaining <= 0 &&
+    if (turn?.rotate && dispatched &&
         !reuseOnly && await countPendingYahooTasks(runId)) {
-      options.dispatchSlice.yielded = true;
-      pausedForBudget = true;
-      break;
+      // Internal rotation still persists progress and releases ownership. The
+      // caller only needs a report when it stops scheduling this run.
+      await finishYahooRun(runId, "paused");
+      return null;
     }
     const job = nextDispatch(db, now(), runId);
     const pending = job ? await listYahooTasks(runId, { statuses: ["pending"], taskKey: job.id, limit: 1, runnableAt: now() }) : [];
@@ -694,7 +698,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       break;
     }
     const task = pending[0];
-    if (options.dispatchSlice) options.dispatchSlice.remaining--;
+    dispatched = true;
     if (reuseOnly && (task.dataset === "symbol-seed" || task.dataset === "stream")) {
       pausedForBudget = true;
       break;
@@ -909,7 +913,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           const reason = options.signal?.aborted ? "interrupted" : rateLimited ? "rate-limited" : "request-budget";
           release(db, lease, now());
           await markYahooTask(runId,task,"pending",reason,reason);
-          if (rateLimited && !repeated && !options.signal?.aborted && !options.dispatchSlice) continue;
+          if (rateLimited && !repeated && !options.signal?.aborted && !turn?.rotate) continue;
           pausedForBudget = true;
           break;
         }
@@ -1172,7 +1176,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   run = await getYahooRun(runId);
   const counts = await getYahooRunCounts(runId);
   let finalStatus: "success" | "partial" | "paused" | "failed";
-  if (counts.tasks.failed && !options.dispatchSlice?.yielded && (pausedForBudget || interrupted)) finalStatus = "failed";
+  if (counts.tasks.failed && (pausedForBudget || interrupted)) finalStatus = "failed";
   else if (pausedForBudget || interrupted) finalStatus = "paused";
   else {
     // Expected restrictions remain in coverage. A transport or integrity
@@ -1186,19 +1190,20 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   }
   // Persist backoff with the scheduled run even when an explicit resume
   // fails or the remaining tasks pause for budget in this dispatch.
-  const retryAtMs = refresh && !options.dispatchSlice?.yielded && counts.tasks.failed && hasRetryableYahooFailure(db, runId)
+  const retryAtMs = refresh && counts.tasks.failed && hasRetryableYahooFailure(db, runId)
     ? now() + MIN_YAHOO_RETRY_MS : 0;
   await finishYahooRun(runId, finalStatus, null, retryAtMs);
-  return reportFor(runId, run.startedAt);
+  return reportFor(runId, run.startedAt, counts);
 }
 
 async function reportFor(
   runId: string,
-  startedAt: string
+  startedAt: string,
+  finalCounts?: Awaited<ReturnType<typeof getYahooRunCounts>>,
 ): Promise<RunReport> {
   const retryAt = await getYahooRunRetryAt(runId);
   const run = await getYahooRun(runId);
-  const counts = await getYahooRunCounts(runId);
+  const counts = finalCounts ?? await getYahooRunCounts(runId);
   const issues = await readYahooIssues(runId);
   const series = registrySummary(await sqliteDatabase(),runId);
   if (series.templates.drift) issues.push("template mapping drift: "+series.templates.drift);

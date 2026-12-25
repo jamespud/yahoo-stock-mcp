@@ -234,18 +234,15 @@ async function executeGroup(
     }
     // Yield between runs so that even a market with thousands of ready
     // pages cannot monopolize the group. The final run may drain normally.
-    const dispatchSlice = queue.length ? { remaining: 1, yielded: false } : undefined;
-    const report = scopeReport(await resumeYahooFull(entry.runId, {
-      ...options,
-      transport,
-      dispatchSlice,
-      continuingSlice: dispatched.has(entry.runId),
-    }));
+    const result = await runYahooFull({ runId: entry.runId }, { ...options, transport }, {
+      rotate: queue.length > 0, continuing: dispatched.has(entry.runId),
+    });
     dispatched.add(entry.runId);
-    if (dispatchSlice?.yielded) {
+    if (!result) {
       queue.push(entry);
       continue;
     }
+    const report = scopeReport(result);
     byId.set(entry.runId, report);
     await updateGroupResult(groupId, entry.runId, {
       status: outcomeFor(report),
