@@ -119,6 +119,13 @@ export interface RunReport {
   tasks: Record<string, number>;
   datasets: string[];
   issues: string[];
+  reusedCaptures?: number;
+  screens?: Array<{
+    scopeKey: string; versionId: string; rawUnique: number; total: number | null;
+    matched: number; memberComplete: boolean; rankComplete: boolean; gaps: string[];
+  }>;
+  depthQueue?: Array<{layer:number; queued:number; expanded:number}>;
+  layers?: Array<{layer:number; total:number; complete:number; pending:number}>;
   resumeId: string;
   retryAt?: string;
   series?: {

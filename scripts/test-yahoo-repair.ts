@@ -27,6 +27,11 @@ const now = Date.UTC(2026, 11, 24);
 const catalog = buildCatalogTasks({ symbols: ["AAPL"], regions: ["US"] }, now);
 const task = (dataset: string) => catalog.find((t) => t.dataset === dataset)!;
 const custom = catalog.find((t) => t.dataset === "screener" && t.request.method === "POST")!;
+const regionalRule = {
+  quoteType: "EQUITY", sortField: "ticker", sortType: "DESC",
+  query: { operator: "and", operands: [{ operator: "eq", operands: ["region", "us"] }] },
+};
+const regionalEquity = (symbol: string) => ({ symbol, region: "US", exchange: "NMS", quoteType: "EQUITY" });
 const series = (type: string) =>
   makeTask({ ...task("statements"), request: { ...task("statements").request, query: { type } } });
 const transport = (cb: (url: URL, body: any) => any) =>
@@ -122,7 +127,9 @@ test("short pages use actual rows not requested count, clamped repeats fail clos
           {
             total: 2,
             start: repeat ? 0 : body.offset,
-            quotes: [{ symbol: repeat ? "A" : "S" + body.offset, price: body.offset }],
+            rawCriteria: regionalRule,
+            snapshotId: "short-pages",
+            quotes: [{ ...regionalEquity(repeat ? "A" : body.offset ? "AAPL" : "MSFT"), price: body.offset }],
           },
         ],
       },
@@ -342,12 +349,22 @@ test("screener drift triggers a fresh snapshot without mixing the old generation
     if (!body.offset) generation++;
     const total = generation === 1 && !body.offset ? 3 : 2;
     return {
-      finance: { result: [{ start: body.offset, total, quotes: [{ symbol: generation + "-" + body.offset }] }] },
+      finance: { result: [{
+        start: body.offset, total, rawCriteria: regionalRule, snapshotId: "round-" + generation,
+        quotes: [regionalEquity(generation === 1 ? "NVDA" : body.offset ? "AAPL" : "MSFT")],
+      }] },
     };
   });
   assert.equal(result.status, "success");
   assert.equal(generation, 2);
   assert.equal(result.captures, 4);
+  const { sqliteDatabase } = await import("../src/storage/sqlite.js");
+  const db = await sqliteDatabase();
+  const members = db.prepare(
+    `SELECT m.symbol, m.exchange, v.member_complete FROM yahoo_members m
+     JOIN yahoo_member_versions v ON v.id=m.version_id WHERE v.run_id=? ORDER BY m.symbol`
+  ).all(result.runId);
+  assert.deepEqual(members.map((m: any) => [m.symbol,m.exchange,m.member_complete]), [["AAPL","NMS",1],["MSFT","NMS",1]]);
 });
 test("official screener redirect remains readable, consent scripts are never requested", async () => {
   const seed = catalog.find((t) => t.variant === "seed:3")!;
@@ -515,7 +532,10 @@ test("statement-only verification also requires quarterly revenue for other comp
 test("universe expansion uses the complete membership after a page boundary restart", async () => {
   const regional = makeTask({ ...custom, scopeKey: "universe:US" });
   const response = (_: URL, body: any) => ({
-    finance: { result: [{ start: body.offset, total: 2, quotes: [{ symbol: body.offset ? "BBB" : "AAA" }] }] },
+    finance: { result: [{
+      start: body.offset, total: 2, rawCriteria: regionalRule, snapshotId: "universe-v1",
+      quotes: [regionalEquity(body.offset ? "AAA" : "BBB")],
+    }] },
   });
   const first = await run([regional], response, { universe: ["US"], maxRequests: 3, includeDiscovery: false });
   assert.equal(first.status, "paused");

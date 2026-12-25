@@ -559,16 +559,24 @@ server.tool(
 
 server.tool(
   "get_yahoo_series",
-  "Read stored Yahoo series observations, fields, templates or capabilities. Pass nextOffset as offset for the next page.",
+  "Read stored Yahoo series observations, fields, templates or capabilities. Repeat the same view and filters with nextCursor as cursor to stay on the original snapshot.",
   {
     runId: z.string().trim().min(1).optional().describe("Defaults to the latest run"),
     symbol: z.string().trim().min(1).optional().describe("Yahoo symbol for observations or capabilities"),
     key: z.string().trim().min(1).optional().describe("Series key, e.g. EQT07_12M (except templates)"),
     view: z.enum(["fields", "observations", "templates", "capabilities"]).default("observations"),
-    offset: z.number().int().min(0).default(0),
+    cursor: z.string().min(1).optional().describe("Opaque nextCursor from the previous page"),
+    offset: z.number().int().min(0).optional().describe("Legacy replay only. Cannot be combined with cursor."),
     limit: z.number().int().min(1).max(500).default(100),
   },
-  async (filters) => guard(() => queryYahooSeries(filters))
+  async (filters) => guard(async () => {
+    const page = await queryYahooSeries(filters);
+    // Preserve the original empty-response shape for callers probing coverage.
+    if (!page.rows.length && !filters.cursor) {
+      return { runId: page.runId, view: page.view, rows: [], nextOffset: null };
+    }
+    return page;
+  })
 );
 
 server.tool(
@@ -585,6 +593,7 @@ server.tool(
     valueContains: z.string().optional(),
     valueType: z.enum(["null", "boolean", "number", "string", "array", "object"]).optional(),
     cursor: z.string().optional(),
+    scanBytes: z.number().int().min(1).max(16777216).optional().describe("Soft scan limit in uncompressed bytes. One whole object can exceed it. Continue even after an empty page when nextCursor is set."),
     limit: z.number().int().min(1).max(500).optional().default(100),
   },
   async (args) => guard(() => queryYahooLeaves(args))

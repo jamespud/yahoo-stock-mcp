@@ -305,8 +305,16 @@ const fakeFullFetch: any = async (url: string, init: any = {}) => {
       tag = String(u.searchParams.get("scrIds") ?? tag);
     }
     const n = Math.max(0, Math.min(pageSize, 623 - offset));
-    const quotes = Array.from({ length: n }, (_, i) => ({ symbol: `S${offset + i}`, idx: ++seq }));
-    return response(JSON.stringify({ finance: { result: [{ total: 623, start: offset, count: n, quotes }] }, tag, offset }));
+    const rawCriteria = {
+      quoteType: "EQUITY", sortField: "ticker", sortType: "DESC",
+      query: { operator: "and", operands: [{ operator: "eq", operands: ["region", "us"] }] },
+    };
+    const quotes = Array.from({ length: n }, (_, i) => ({
+      symbol: `S${String(623 - offset - i).padStart(3, "0")}`, region: "US", exchange: "NMS", quoteType: "EQUITY", idx: ++seq,
+    }));
+    return response(JSON.stringify({ finance: { result: [{
+      total: 623, start: offset, count: n, quotes, rawCriteria, snapshotId: "us-equities-v1",
+    }] }, tag, offset }));
   }
   if (u.pathname === "/v1/finance/search") {
     const start = Number(u.searchParams.get("start") ?? 0);

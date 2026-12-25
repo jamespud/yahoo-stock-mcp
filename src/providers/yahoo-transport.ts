@@ -426,7 +426,7 @@ export class YahooCaptureTransport {
   private crumb = "";
   private crumbExpiresAt = 0;
   requestsUsed = 0;
-  beforeRequest?: () => void;
+  beforeRequest?: (host: string) => void;
   signal?: AbortSignal;
 
   constructor(options: TransportOptions = {}) {
@@ -439,7 +439,8 @@ export class YahooCaptureTransport {
 
   private async rawFetch(url: string, init: RequestInit): Promise<Response> {
     this.signal?.throwIfAborted();
-    this.beforeRequest?.();
+    const host = new URL(url).hostname;
+    this.beforeRequest?.(host);
     this.signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
@@ -454,6 +455,7 @@ export class YahooCaptureTransport {
     if (response.status === 429) {
       void response.body?.cancel().catch(() => {});
       throw Object.assign(new Error("Yahoo HTTP 429"), {
+        host,
         retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now()),
       });
     }

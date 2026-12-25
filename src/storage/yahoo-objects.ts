@@ -1,9 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { randomUUID } from "node:crypto";
-import { withSqliteTransaction } from "./sqlite.js";
 import type { Capture } from "../providers/yahoo-contracts.js";
 
 export function defaultObjectRoot(): string {
@@ -21,7 +19,9 @@ export interface ObjectRef {
   kind: "body" | "empty" | "evidence" | "error";
 }
 
-export function objectKind(capture: Capture): ObjectRef["kind"] {
+type ObjectCapture = Pick<Capture, "dataset" | "bodyText" | "status">;
+
+export function objectKind(capture: ObjectCapture): ObjectRef["kind"] {
   if (capture.dataset === "discovery-page" || capture.dataset === "discovery-asset") return "evidence";
   const storedBytes = Buffer.byteLength(capture.bodyText, "utf8");
   if (capture.status === 200 && storedBytes === 0) return "empty";
@@ -29,17 +29,37 @@ export function objectKind(capture: Capture): ObjectRef["kind"] {
   return "evidence";
 }
 
-export async function stageObject(root: string, capture: Capture): Promise<ObjectRef> {
+export async function stageObject(root: string, capture: ObjectCapture): Promise<ObjectRef> {
+  return publishObject(root,capture);
+}
+
+export function publishObject(root: string, capture: ObjectCapture): ObjectRef {
   const digest = createHash("sha256").update(capture.bodyText, "utf8").digest("hex");
   const bytes = Buffer.byteLength(capture.bodyText, "utf8");
   const kind = objectKind(capture);
   const dir = resolve(root, "objects");
   mkdirSync(dir, { recursive: true });
   const finalPath = join(dir, `${digest}.gz`);
-  if (!existsSync(finalPath)) {
+  const existed = existsSync(finalPath);
+  if (!existed) {
     const tempPath = join(dir, `${digest}.gz.tmp-${randomUUID()}`);
-    writeFileSync(tempPath, gzipSync(capture.bodyText, { level: 9 }));
-    renameSync(tempPath, finalPath);
+    try {
+      writeFileSync(tempPath, gzipSync(capture.bodyText, { level: 9 }), { flag: "wx", flush: true });
+      // Publish without replacing a concurrent writer's immutable object.
+      try {
+        linkSync(tempPath, finalPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    } finally {
+      rmSync(tempPath, { force: true });
+    }
+  }
+  readVerifiedObject(root, digest, bytes);
+  // An old orphan can be claimed again before its new SQLite reference commits.
+  if (existed) {
+    const now = new Date();
+    utimesSync(finalPath, now, now);
   }
   return { digest, bytes, kind };
 }
@@ -55,7 +75,7 @@ export async function readCaptureBody(db: any, runId: string, captureId: string)
   return Buffer.from(String(row.body_text ?? ""), "utf8");
 }
 
-function objectPath(rootPath: string, digest: string): string {
+export function objectPath(rootPath: string, digest: string): string {
   if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error(`DIGEST invalid object digest: ${digest}`);
   const base = resolve(rootPath, "objects");
   const path = resolve(base, `${digest}.gz`);
@@ -63,36 +83,32 @@ function objectPath(rootPath: string, digest: string): string {
   return path;
 }
 
-export async function readObjectByDigest(db: any, digest: string): Promise<Buffer> {
-  const row = db.prepare("SELECT root_path FROM yahoo_objects WHERE digest = ?").get(digest);
-  if (!row) throw new Error(`DIGEST object not found: ${digest}`);
-  const path = objectPath(String(row.root_path), digest);
-  let text: string;
+export function readVerifiedObject(root: string, digest: string, bytes: number): Buffer {
+  const path = objectPath(root, digest);
+  let body: Buffer;
   try {
-    text = gunzipSync(readFileSync(path)).toString("utf8");
+    body = gunzipSync(readFileSync(path));
   } catch {
     throw new Error(`CORRUPT gzip object: ${digest}`);
   }
-  const actual = createHash("sha256").update(text, "utf8").digest("hex");
-  if (actual !== digest) throw new Error(`DIGEST mismatch: ${digest}`);
-  return Buffer.from(text, "utf8");
+  if (body.length !== bytes || createHash("sha256").update(body).digest("hex") !== digest) {
+    throw new Error(`DIGEST or length mismatch: ${digest}`);
+  }
+  return body;
+}
+
+export async function readObjectByDigest(db: any, digest: string): Promise<Buffer> {
+  const row = db.prepare("SELECT root_path,bytes FROM yahoo_objects WHERE digest = ?").get(digest);
+  if (!row) throw new Error(`DIGEST object not found: ${digest}`);
+  return readVerifiedObject(String(row.root_path), digest, Number(row.bytes));
 }
 
 export async function readBody(db: any, runId: string, captureId: string): Promise<Buffer> {
   const row = db.prepare(
-    `SELECT o.digest, o.root_path FROM yahoo_capture_refs r
+    `SELECT o.digest, o.root_path, o.bytes FROM yahoo_capture_refs r
      JOIN yahoo_objects o ON o.digest = r.object_digest
      WHERE r.run_id = ? AND r.capture_id = ?`
   ).get(runId, captureId);
   if (!row) throw new Error(`DIGEST missing object ref for ${runId}/${captureId}`);
-  const path = objectPath(String(row.root_path), String(row.digest));
-  let text: string;
-  try {
-    text = gunzipSync(readFileSync(path)).toString("utf8");
-  } catch {
-    throw new Error(`CORRUPT gzip object for ${runId}/${captureId}`);
-  }
-  const digest = createHash("sha256").update(text, "utf8").digest("hex");
-  if (digest !== String(row.digest)) throw new Error(`DIGEST mismatch for ${runId}/${captureId}`);
-  return Buffer.from(text, "utf8");
+  return readVerifiedObject(String(row.root_path), String(row.digest), Number(row.bytes));
 }

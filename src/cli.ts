@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 import { readFileSync } from "node:fs";
-import { planYahooFull, resumeYahooFull, runYahooFull, validateManifest } from "./services/yahoo-full.service.js";
-import { execute as executeYahooCommand, probe as probeYahoo } from "./services/yahoo-command.js";
+import { validateManifest } from "./services/yahoo-full.service.js";
+import { execute as executeYahooCommand, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
 import type { Manifest, RunReport } from "./providers/yahoo-contracts.js";
 import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
@@ -98,10 +98,10 @@ least one budget ceiling. Server startup never starts a scheduler.`;
 const PROBE_HELP = `Run bounded read-only Yahoo market diagnostics.
 
 Usage:
-  ${NAME} probe --market <REGION> [--sqlite /path/to/stocks.db]
+  ${NAME} probe --market <REGION> [--max-requests N] [--max-bytes B]
 
-The command does not write business snapshots or expand capture budgets. Live
-transport checks are performed when the library is invoked with a transport.`;
+The command does not write business snapshots or expand capture budgets. It checks live
+Yahoo responses and reports missing business values and access limits.`;
 
 const SERVER_HELP = `Start the MCP server over stdio.
 
@@ -317,6 +317,15 @@ async function main() {
     streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help,
   } = parseArgs(args);
 
+  const valueAfter = (flag: string) => {
+    const index = args.indexOf(flag);
+    if (index < 0) return undefined;
+    const value = args[index + 1];
+    if (!value || value.startsWith("--") || args.lastIndexOf(flag) !== index) {
+      throw new Error(`${flag} requires a single value`);
+    }
+    return value;
+  };
   switch (cmd) {
     case "version":
       printVersion();
@@ -385,19 +394,7 @@ async function main() {
         process.exitCode = 1;
         return;
       }
-      const loops = cycles ?? 1;
-      let last: Awaited<ReturnType<typeof executeYahooCommand>> | undefined;
-      let resumeId: string | undefined;
-      for (let cycle = 0; cycle < loops; cycle++) {
-        last = resumeId
-          ? await executeYahooCommand({ resume: resumeId }, { maxRequests, maxBytes })
-          : await executeYahooCommand(raw, { maxRequests, maxBytes });
-        if (last.exitCode !== 2) break;
-        const paused = last.status === "paused" ||
-          (Array.isArray(last.reports) && last.reports.some((report: any) => report.status === "paused"));
-        if (paused && last.id) resumeId = String(last.id);
-        else resumeId = undefined;
-      }
+      const last = await schedule(raw, {maxRequests,maxBytes}, cycles);
       console.log(JSON.stringify(last, null, 2));
       process.exitCode = last?.exitCode ?? 1;
       break;
@@ -414,7 +411,7 @@ async function main() {
         return;
       }
       if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
-      const result = await probeYahoo(market);
+      const result = await probeYahoo(market, {maxRequests, maxBytes});
       console.log(JSON.stringify(result, null, 2));
       process.exitCode = result.status === "complete" ? 0 : result.status === "failed" ? 1 : 2;
       break;
@@ -422,17 +419,15 @@ async function main() {
 
     case "analytics": {
       const operation = args[1];
-      const valueAfter = (flag: string) => {
-        const index = args.indexOf(flag);
-        return index >= 0 ? args[index + 1] : undefined;
-      };
       const { checkWarehouse, buildWarehouse, queryWarehouse } = await import("./quant/warehouse.js");
       if (operation === "check") {
         console.log(JSON.stringify({ available: await checkWarehouse() }, null, 2));
       } else if (operation === "build") {
         const inputId = valueAfter("--input-id");
         if (!inputId) throw new Error("analytics build requires --input-id");
-        console.log(JSON.stringify(await buildWarehouse(inputId, valueAfter("--job-id")), null, 2));
+        const result = await buildWarehouse(inputId, valueAfter("--job-id"));
+        console.log(JSON.stringify(result, null, 2));
+        if (result.status === "failed") process.exitCode = 1;
       } else if (operation === "query") {
         const generationId = valueAfter("--generation-id");
         const raw = valueAfter("--request");
@@ -451,8 +446,8 @@ async function main() {
         return;
       }
       {
-        const root = args[1] && args[1].startsWith("--root") ? args[2] : undefined;
-        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        const root = valueAfter("--root");
+        const target = valueAfter("--target");
         if (!root || !target) {
           console.error("db:backup-yahoo requires --root <dir> and --target <dir>");
           process.exitCode = 1;
@@ -469,8 +464,8 @@ async function main() {
         return;
       }
       {
-        const backupDir = args[1] && args[1].startsWith("--backup") ? args[2] : undefined;
-        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        const backupDir = valueAfter("--backup");
+        const target = valueAfter("--target");
         if (!backupDir || !target) {
           console.error("db:restore-yahoo requires --backup <dir> and --target <dir>");
           process.exitCode = 1;
@@ -487,8 +482,8 @@ async function main() {
         return;
       }
       {
-        const source = args[1] && args[1].startsWith("--source") ? args[2] : undefined;
-        const target = args.find((arg, i) => arg.startsWith("--target") && args[i + 1] ? args[i + 1] : undefined);
+        const source = valueAfter("--source");
+        const target = valueAfter("--target");
         if (!source || !target) {
           console.error("db:import-yahoo requires --source <file> and --target <dir>");
           process.exitCode = 1;
@@ -538,7 +533,7 @@ async function main() {
       };
       if (resume) {
         const executed = await executeYahooCommand({ resume }, { maxRequests, maxBytes });
-        if (executed.reports?.length || executed.parts.length > 1) {
+        if (!executed.report || executed.parts.length > 1) {
           console.log(JSON.stringify(executed, null, 2));
           process.exitCode = executed.exitCode;
         } else {
@@ -575,7 +570,7 @@ async function main() {
         const executed = await executeYahooCommand(validated, {
           onCreated: id => rememberSelection(targets, { id, full, intraday }),
         });
-        if (executed.reports?.length || executed.parts.length > 1) {
+        if (!executed.report || executed.parts.length > 1) {
           console.log(JSON.stringify(executed, null, 2));
           process.exitCode = executed.exitCode;
         } else {

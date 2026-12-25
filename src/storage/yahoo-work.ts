@@ -32,8 +32,8 @@ function marketForTask(task: YahooTask, manifest: Record<string, any>): string {
   const scope = task.scopeKey;
   const scoped = /^(?:market|universe|probe):([^:]+)/.exec(scope)?.[1];
   const region = task.request.query?.region ?? task.request.query?.market;
-  const explicit = manifest.regions?.[0];
-  return String(scoped ?? region ?? explicit ?? "GLOBAL").trim().toUpperCase() || "GLOBAL";
+  const explicit = manifest.universe?.[0] ?? manifest.regions?.[0];
+  return String(scoped ?? manifest.universe?.[0] ?? region ?? explicit ?? "GLOBAL").trim().toUpperCase() || "GLOBAL";
 }
 
 function workKey(db: any, runId: string, task: YahooTask): { key: string; market: string } {
@@ -48,14 +48,17 @@ function workKey(db: any, runId: string, task: YahooTask): { key: string; market
   const snapshot = String(run?.work_snapshot ?? run?.id ?? "direct");
   const query = task.request.query ?? {};
   const requestKey = stableRequestKey(task.request);
+  // A regional directory has two consumers. The scope label changes the
+  // downstream work, but the request, market and snapshot are identical.
+  const regional = /^(?:market|universe):([^:]+)/.exec(task.scopeKey);
   const identity = {
     v: 2,
     snapshot,
     source: "yahoo",
     dataset: task.dataset,
-    scopeKey: task.scopeKey,
+    scopeKey: regional ? "market:" + regional[1].toUpperCase() : task.scopeKey,
     lang: manifest.lang ?? query.lang ?? null,
-    region: manifest.regions?.[0] ?? query.region ?? query.market ?? null,
+    region: marketForTask(task, manifest),
     ruleVersion: String(run?.catalog_version ?? "unknown"),
     permissionScope: {
       outputs: manifest.outputs ?? ["archive"],
@@ -79,7 +82,7 @@ function canonicalQueryFor(task: YahooTask): Record<string, string> {
   return out;
 }
 
-export function claim(db: any, runId: string, task: YahooTask, nowMs: number): Lease | null {
+export function claim(db: any, runId: string, task: YahooTask, nowMs: number, windowMs = 0): Lease | null {
   const now = nowMs;
   return withSqliteTransaction(db, () => {
     const { key, market } = workKey(db, runId, task);
@@ -126,7 +129,7 @@ export function claim(db: any, runId: string, task: YahooTask, nowMs: number): L
       now - fetchedAtMs <= REUSE_TTL_MS;
     const generation = previous ? Number(previous.generation) + 1 : 1;
     const owner = randomUUID();
-    const expiresAt = now + 60_000;
+    const expiresAt = now + windowMs + 60_000;
     db.prepare(
       `INSERT INTO yahoo_work_claims
        (work_key,generation,owner,run_id,expires_at,claimed_at)
@@ -164,39 +167,40 @@ export function publish(
   children: YahooTask[],
   nowMs: number
 ): void {
-  const now = nowMs;
-  withSqliteTransaction(db, () => {
-    const claimRow = db.prepare(
-      `SELECT 1 FROM yahoo_work_claims
-       WHERE work_key = ? AND generation = ? AND owner = ? AND expires_at > ?`
-    ).get(lease.key, lease.generation, lease.owner, now);
-    if (!claimRow) throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
-    db.prepare(
-      `INSERT OR REPLACE INTO yahoo_work_captures
-       (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at,
-        content_type,http_status,error_text,redacted_paths_json,dynamic)
-       VALUES (?,?,?,?,?,?,?,1,1,?,?,?,?,?,?)`
-    ).run(
-      lease.key,
-      lease.generation,
-      capture.id,
-      capture.digest,
-      capture.byteLength,
-      null,
-      capture.fetchedAt,
-      new Date(now).toISOString(),
-      capture.contentType,
-      capture.status,
-      capture.error,
-      JSON.stringify(capture.redactedPaths),
-      capture.dynamic ? 1 : 0
-    );
-    db.prepare(
-      `INSERT OR REPLACE INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)
-       VALUES (?,?,?,?,?)`
-    ).run(lease.key, lease.runId ?? "unknown", capture.taskKey, lease.generation, now);
-    db.prepare(
-      "UPDATE yahoo_work_claims SET released_at = ? WHERE work_key = ? AND generation = ?"
-    ).run(now, lease.key, lease.generation);
-  });
+  withSqliteTransaction(db, () => publishInTransaction(db, lease, capture, nowMs));
+}
+
+export function publishInTransaction(db: any, lease: Lease, capture: Capture, now: number): void {
+  const claimRow = db.prepare(
+    `SELECT 1 FROM yahoo_work_claims
+     WHERE work_key = ? AND generation = ? AND owner = ? AND released_at IS NULL AND expires_at > ?`
+  ).get(lease.key, lease.generation, lease.owner, now);
+  if (!claimRow) throw new Error(`STALE_LEASE: ${lease.key}/${lease.generation}`);
+  db.prepare(
+    `INSERT OR REPLACE INTO yahoo_work_captures
+     (work_key,generation,capture_id,digest,byte_length,body_text,fetched_at,published,active_consumers,created_at,
+      content_type,http_status,error_text,redacted_paths_json,dynamic)
+     VALUES (?,?,?,?,?,?,?,1,1,?,?,?,?,?,?)`
+  ).run(
+    lease.key,
+    lease.generation,
+    capture.id,
+    capture.digest,
+    capture.byteLength,
+    null,
+    capture.fetchedAt,
+    new Date(now).toISOString(),
+    capture.contentType,
+    capture.status,
+    capture.error,
+    JSON.stringify(capture.redactedPaths),
+    capture.dynamic ? 1 : 0
+  );
+  db.prepare(
+    `INSERT OR REPLACE INTO yahoo_work_consumers (work_key,run_id,task_key,generation,published_at)
+     VALUES (?,?,?,?,?)`
+  ).run(lease.key, lease.runId ?? "unknown", capture.taskKey, lease.generation, now);
+  db.prepare(
+    "UPDATE yahoo_work_claims SET released_at = ? WHERE work_key = ? AND generation = ?"
+  ).run(now, lease.key, lease.generation);
 }

@@ -31,6 +31,22 @@ export function setBudgetLimit(db: any, scope: string, limits: BudgetLimits): vo
   ).run(scope, maxRequests, maxBytes, new Date().toISOString());
 }
 
+// Recheck under the same writer lock as reserve/extend, including a
+// concurrent resume by child ID. A child may never spend its siblings’ share.
+export function groupRemaining(db: any, runId: string): BudgetLimits {
+  const row = db.prepare(`SELECT l.max_requests, l.max_bytes,
+      COALESCE(SUM(a.requests),0) used, COALESCE(SUM(a.stored_bytes),0) bytes
+    FROM yahoo_scope_results target
+    JOIN yahoo_budget_limits l ON l.scope='group:' || target.group_id
+    JOIN yahoo_scope_results child ON child.group_id=target.group_id
+    LEFT JOIN yahoo_budget_attempts a ON a.run_id=child.run_id
+    WHERE target.run_id=? GROUP BY target.group_id`).get(runId);
+  return {
+    maxRequests: row?.max_requests == null ? null : Math.max(0, row.max_requests - row.used),
+    maxBytes: row?.max_bytes == null ? null : Math.max(0, row.max_bytes - row.bytes),
+  };
+}
+
 function scopeFilter(scope: string, day: string, market: string): { where: string; params: any[] } | null {
   if (scope === "global") return { where: "1=1", params: [] };
   if (scope === `global:day:${day}`) return { where: "attempt_day = ?", params: [day] };
@@ -77,6 +93,9 @@ export function reserve(db: any, lease: Lease, host: string, nowMs: number, init
     const runId = lease.runId ?? "unknown";
     const market = String(lease.market ?? "GLOBAL").toUpperCase();
     const day = attemptDay(now);
+    const remaining = groupRemaining(db, runId);
+    if (remaining.maxRequests === 0) throw new Error("YAHOO_REQUEST_BUDGET_EXHAUSTED");
+    if (remaining.maxBytes != null && (remaining.maxBytes === 0 || initialBytes > remaining.maxBytes)) throw new Error("YAHOO_BYTE_BUDGET_EXHAUSTED");
     const limit = runLimit(db, runId);
     const run = db.prepare("SELECT requests_used, bytes_used FROM yahoo_runs WHERE id = ?").get(runId);
     if (run) {
@@ -107,54 +126,60 @@ export function reserve(db: any, lease: Lease, host: string, nowMs: number, init
 }
 
 export function extend(db: any, attemptId: string, bytes: number): boolean {
+  return withSqliteTransaction(db, () => extendInTransaction(db, attemptId, bytes));
+}
+
+export function extendInTransaction(db: any, attemptId: string, bytes: number): boolean {
   if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("invalid budget extension");
-  return withSqliteTransaction(db, () => {
-    const attempt = db.prepare("SELECT * FROM yahoo_budget_attempts WHERE attempt_id = ?").get(attemptId);
-    if (!attempt) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
-    const run = db.prepare("SELECT max_bytes, bytes_used FROM yahoo_runs WHERE id = ?").get(attempt.run_id);
-    if (run?.max_bytes != null) {
-      const runTotal = db.prepare(
-        "SELECT COALESCE(SUM(stored_bytes),0) total FROM yahoo_budget_attempts WHERE run_id = ?"
-      ).get(attempt.run_id);
-      if (Number(runTotal.total) + bytes > Number(run.max_bytes)) return false;
-    }
-    const market = String(attempt.market ?? "GLOBAL").toUpperCase();
-    const day = String(attempt.attempt_day);
-    try {
-      assertScopeLimits(db, budgetScopes(day, market), day, market, 0, bytes);
-    } catch (error) {
-      if (error instanceof Error && /YAHOO_(REQUEST|BYTE)_BUDGET_EXHAUSTED/.test(error.message)) return false;
-      throw error;
-    }
-    db.prepare(
-      `UPDATE yahoo_budget_attempts
-       SET stored_bytes = stored_bytes + ?, bytes = bytes + ?, updated_at = ?
-       WHERE attempt_id = ?`
-    ).run(bytes, bytes, new Date().toISOString(), attemptId);
-    db.prepare(
-      "UPDATE yahoo_runs SET bytes_used = bytes_used + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    ).run(bytes, attempt.run_id);
-    return true;
-  });
+  const attempt = db.prepare("SELECT * FROM yahoo_budget_attempts WHERE attempt_id = ?").get(attemptId);
+  if (!attempt) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
+  const remaining = groupRemaining(db, attempt.run_id);
+  if (remaining.maxBytes != null && bytes > remaining.maxBytes) return false;
+  const run = db.prepare("SELECT max_bytes, bytes_used FROM yahoo_runs WHERE id = ?").get(attempt.run_id);
+  if (run?.max_bytes != null) {
+    const runTotal = db.prepare(
+      "SELECT COALESCE(SUM(stored_bytes),0) total FROM yahoo_budget_attempts WHERE run_id = ?"
+    ).get(attempt.run_id);
+    if (Number(runTotal.total) + bytes > Number(run.max_bytes)) return false;
+  }
+  const market = String(attempt.market ?? "GLOBAL").toUpperCase();
+  const day = String(attempt.attempt_day);
+  try {
+    assertScopeLimits(db, budgetScopes(day, market), day, market, 0, bytes);
+  } catch (error) {
+    if (error instanceof Error && /YAHOO_(REQUEST|BYTE)_BUDGET_EXHAUSTED/.test(error.message)) return false;
+    throw error;
+  }
+  db.prepare(
+    `UPDATE yahoo_budget_attempts
+     SET stored_bytes = stored_bytes + ?, bytes = bytes + ?, updated_at = ?
+     WHERE attempt_id = ?`
+  ).run(bytes, bytes, new Date().toISOString(), attemptId);
+  db.prepare(
+    "UPDATE yahoo_runs SET bytes_used = bytes_used + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+  ).run(bytes, attempt.run_id);
+  return true;
 }
 
 export function settleAttempt(db: any, attemptId: string, stored: number, received: number): void {
+  return withSqliteTransaction(db, () => settleAttemptInTransaction(db, attemptId, stored, received));
+}
+
+export function settleAttemptInTransaction(db: any, attemptId: string, stored: number, received: number): void {
   if (!Number.isSafeInteger(stored) || stored < 0) throw new Error("invalid stored byte count");
   if (!Number.isSafeInteger(received) || received < 0) throw new Error("invalid received byte count");
-  withSqliteTransaction(db, () => {
-    const attempt = db.prepare("SELECT run_id, stored_bytes FROM yahoo_budget_attempts WHERE attempt_id = ?").get(attemptId);
-    if (!attempt) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
-    const prior = Number(attempt.stored_bytes ?? 0);
-    const delta = stored - prior;
+  const attempt = db.prepare("SELECT run_id, stored_bytes FROM yahoo_budget_attempts WHERE attempt_id = ?").get(attemptId);
+  if (!attempt) throw new Error(`yahoo budget attempt not found: ${attemptId}`);
+  const prior = Number(attempt.stored_bytes ?? 0);
+  const delta = stored - prior;
+  db.prepare(
+    `UPDATE yahoo_budget_attempts
+     SET stored_bytes = ?, received_bytes = ?, updated_at = ?
+     WHERE attempt_id = ?`
+  ).run(stored, received, new Date().toISOString(), attemptId);
+  if (delta !== 0) {
     db.prepare(
-      `UPDATE yahoo_budget_attempts
-       SET stored_bytes = ?, received_bytes = ?, updated_at = ?
-       WHERE attempt_id = ?`
-    ).run(stored, received, new Date().toISOString(), attemptId);
-    if (delta !== 0) {
-      db.prepare(
-        "UPDATE yahoo_runs SET bytes_used = MAX(0, bytes_used + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-      ).run(delta, attempt.run_id);
-    }
-  });
+      "UPDATE yahoo_runs SET bytes_used = MAX(0, bytes_used + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+    ).run(delta, attempt.run_id);
+  }
 }

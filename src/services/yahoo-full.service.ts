@@ -3,11 +3,14 @@ import { currentCatalog, keysDue, pinnedKeys, registrySummary, type TemplateEvid
 import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-template-parser.js";
 import { readSeriesPage, retryOmissions } from "./yahoo-backfill.js";
 import { businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
+import { tick } from "./yahoo-scheduler.js";
 import { screenPage, searchPage } from "./yahoo-pages.js";
 import { createHash } from "node:crypto";
 import {
   CATALOG_VERSION,
   buildCatalogTasks,
+  taskLayer,
+  applyScopeFilters,
   batchFinancialKeys,
   describeCatalog,
 } from "../providers/yahoo-catalog.js";
@@ -41,9 +44,9 @@ import {
   yahooDigestAlreadySeen,
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
-import { extend as extendAttempt, reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
-import { claim, publish, release } from "../storage/yahoo-work.js";
-import { freezeMembers } from "../storage/yahoo-members.js";
+import { groupRemaining, reserve as reserveAttempt, settleAttempt } from "../storage/yahoo-budget.js";
+import { claim, release, type Lease } from "../storage/yahoo-work.js";
+import { freezeMembers, saveScreenEvidence } from "../storage/yahoo-members.js";
 import { readObjectByDigest } from "../storage/yahoo-objects.js";
 
 const FORBIDDEN_PATH_PART_RE = /(?:^|\/)(?:account|accounts|login|logout|signin|signout|subscribe|subscription|order|orders|trade|trading|buy|sell|watchlist|portfolio|delete|remove|update|create|save|oauth|consent|privacy|cookie|cookies|collect|telemetry|beacon|ads|ad[sd]?|pixel|track|graphql)(?:\/|$)/i;
@@ -62,7 +65,7 @@ export interface DiscoveredCandidate {
 }
 
 export interface RunYahooOptions {
-  transport?: YahooCaptureTransport;
+  transport?: Pick<YahooCaptureTransport, "capture" | "beforeRequest" | "signal">;
   onCreated?: (id: string) => Promise<void>;
   signal?: AbortSignal;
   now?: () => number;
@@ -72,6 +75,10 @@ export interface RunYahooOptions {
   maxBytes?: number | null;
   streamCapture?: typeof captureYahooStreamWindow;
   snapshotKey?: string;
+  drainDepth?: boolean;
+  onPlanned?: (id: string) => void;
+  dispatchSlice?: { remaining: number; yielded: boolean };
+  continuingSlice?: boolean;
 }
 
 export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
@@ -419,6 +426,23 @@ function errorFromBody(capture: Capture): { code?: string; description?: string 
   return { code: first.code ?? first.name, description: first.description ?? first.message ?? JSON.stringify(first) };
 }
 
+export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string) {
+  const fields = currentCatalog(db,manifest.strategy);
+  const keys = [...fields.keys()];
+  const plannedSeries = new Map<string, string[]>();
+  for (const symbol of manifest.symbols ?? []) {
+    plannedSeries.set(symbol, manifest.strategy === "incremental"
+      ? keysDue(db, symbol.toUpperCase(), keys, start) : keys);
+  }
+  const tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
+  if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
+  return {
+    manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries,
+    now: new Date(start).toISOString(),
+    workSnapshot,
+  };
+}
+
 export async function runYahooFull(
   input: Manifest | { runId: string },
   options: RunYahooOptions = {}
@@ -432,21 +456,7 @@ export async function runYahooFull(
   } else {
     const manifest = validateManifest(input);
     const db = await sqliteDatabase();
-    const fields = currentCatalog(db,manifest.strategy);
-    const start = now();
-    const keys = [...fields.keys()];
-    const plannedSeries = new Map<string, string[]>();
-    for (const symbol of manifest.symbols ?? []) {
-      plannedSeries.set(symbol, manifest.strategy === "incremental"
-        ? keysDue(db, symbol.toUpperCase(), keys, start) : keys);
-    }
-    const tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
-    if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
-    runId = (await createYahooRun({
-      manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries,
-      now: new Date(start).toISOString(),
-      workSnapshot: options.snapshotKey,
-    })).id;
+    runId = (await createYahooRun(prepareRun(db,manifest,now(),options.snapshotKey), options.onPlanned)).id;
   }
   const owner = await acquireYahooRun(runId);
   try {
@@ -460,8 +470,9 @@ export async function runYahooFull(
 async function executeRun(runId: string, owner: string, options: RunYahooOptions, now: () => number): Promise<RunReport> {
   let run = await getYahooRun(runId);
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
-  const pendingWork = await recoverYahooQueue(runId);
-  if (!pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
+  const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
+  const pendingWork = options.continuingSlice || await recoverYahooQueue(runId);
+  if (!drain && !pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
   if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
     await updateYahooRunLimits(runId, { maxRequests: options.maxRequests, maxBytes: options.maxBytes });
     run = await getYahooRun(runId);
@@ -473,19 +484,25 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const transport = options.transport ?? new YahooCaptureTransport({ now });
   transport.signal = options.signal;
   const db = await sqliteDatabase();
-  async function fits(task: YahooTask, capture: Capture, attempts: string[] = []) {
-    if (run.maxBytes != null && run.bytesUsed + capture.byteLength > run.maxBytes) {
-      await markYahooTask(runId, task, "pending", "byte-budget",
-        `increase maxBytes to at least ${run.bytesUsed + capture.byteLength} and resume`);
-      return false;
+  // A request remains spent even when staging or publication fails. Stored
+  // bytes, the lease, capture and continuation are committed together.
+  async function commit(input: Parameters<typeof saveYahooCapture>[0] & {lease: Lease; attemptIds: string[]}) {
+    try {
+      await saveYahooCapture({...input, now});
+      return true;
+    } catch (error: any) {
+      release(db, input.lease, now());
+      const last = input.attemptIds.at(-1);
+      if (last) settleAttempt(db, last, 0, input.capture.byteLength);
+      if (error.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || error.code === "ENOSPC" || error.errcode === 13) {
+        const disk = error.message !== "YAHOO_BYTE_BUDGET_EXHAUSTED";
+        await markYahooTask(runId, input.task, "pending", disk ? "disk-space" : "byte-budget",
+          disk ? "insufficient disk space" : `increase maxBytes to at least ${run.bytesUsed + input.capture.byteLength} and check market/day limits`);
+        pausedForBudget = true;
+        return false;
+      }
+      throw error;
     }
-    const attempt = attempts.at(-1);
-    if (attempt && !extendAttempt(db, attempt, capture.byteLength)) {
-      await markYahooTask(runId, task, "pending", "byte-budget",
-        "global, market or daily byte budget exhausted; resume after increasing the limit");
-      return false;
-    }
-    return true;
   }
   let interrupted = false;
   let pausedForBudget = false;
@@ -494,20 +511,47 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   while (true) {
     if (options.signal?.aborted) { interrupted = true; break; }
     run = await getYahooRun(runId);
-    if (run.maxRequests != null && run.requestsUsed >= run.maxRequests) {
-      pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
-      if (pausedForBudget) break;
+    const remainingBudget = groupRemaining(db,runId);
+    // Consumers of an already paid response can make progress even when
+    // the group's last HTTP slot has been spent.
+    const reuseOnly = remainingBudget.maxRequests === 0 || remainingBudget.maxBytes === 0 ||
+      (run.maxRequests != null && run.requestsUsed >= run.maxRequests) ||
+      (run.maxBytes != null && run.bytesUsed >= run.maxBytes);
+    if (options.dispatchSlice && options.dispatchSlice.remaining <= 0 &&
+        !reuseOnly && await countPendingYahooTasks(runId)) {
+      options.dispatchSlice.yielded = true;
+      pausedForBudget = true;
+      break;
     }
-    if (run.maxBytes != null && run.bytesUsed >= run.maxBytes) {
-      pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
-      if (pausedForBudget) break;
-    }
-    const pending = await listYahooTasks(runId, { statuses: ["pending"], limit: 1, runnableAt: now() });
+    const taskKey = await tick(now(), options.signal, runId);
+    const pending = taskKey ? await listYahooTasks(runId, { statuses: ["pending"], taskKey, limit: 1, runnableAt: now() }) : [];
     if (!pending.length) {
       pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
+      if (drain && !pausedForBudget && !options.signal?.aborted) {
+        const queued = db.prepare(`SELECT symbol,market,layer FROM yahoo_depth_queue
+          WHERE run_id=? AND expanded=0 ORDER BY layer,symbol LIMIT 1`).get(runId);
+        if (queued) {
+          const symbol = String(queued.symbol);
+          const start = Date.parse(run.startedAt);
+          const keys = pinnedKeys(db,runId);
+          const due = manifest.strategy === "incremental" ? keysDue(db,symbol,keys,start) : keys;
+          const tasks = buildCatalogTasks({...manifest,universe:undefined,symbols:[symbol],includeDiscovery:discover},
+            start,()=>due,String(queued.market)).filter(task=>taskLayer(task) === queued.layer);
+          await addYahooTasks(runId,tasks,{symbol,keys:due});
+          db.prepare("UPDATE yahoo_depth_queue SET expanded=1 WHERE run_id=? AND symbol=? AND market=? AND layer=?")
+            .run(runId,symbol,queued.market,queued.layer);
+          db.prepare("UPDATE yahoo_runs SET status='running', finished_at=NULL WHERE id=?").run(runId);
+          continue;
+        }
+      }
       break;
     }
     const task = pending[0];
+    if (options.dispatchSlice) options.dispatchSlice.remaining--;
+    if (reuseOnly && (task.dataset === "symbol-seed" || task.dataset === "stream")) {
+      pausedForBudget = true;
+      break;
+    }
     const scopeRegion = /^(?:market|universe|query):([^:]+)/.exec(task.scopeKey)?.[1];
     const inferredRegion = String(task.request.query?.region ?? scopeRegion ?? manifest.regions?.[0] ?? "US");
     const discoverySymbol = rootSymbolFromTask(task);
@@ -524,31 +568,40 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const keys = manifest.strategy === "incremental" ? keysDue(db, symbol.toUpperCase(), pinned, start) : pinned;
       const expanded = buildCatalogTasks({
         symbols: [symbol], lang: manifest.lang, streamSeconds: manifest.streamSeconds,
+        depth: manifest.depth ?? (manifest.streamSeconds ? 4 : manifest.datasets?.length ? 3 : 1),
+        datasets: manifest.datasets, from: manifest.from, to: manifest.to,
         strategy: manifest.strategy, includeDiscovery: discover,
       }, start, () => keys, seedMarket || undefined);
+      if (manifest.depth == null && !manifest.datasets?.length && !manifest.streamSeconds) {
+        const enqueue = db.prepare("INSERT OR IGNORE INTO yahoo_depth_queue(run_id,symbol,market,layer) VALUES (?,?,?,?)");
+        for (const layer of [2,3]) enqueue.run(runId,symbol,seedMarket || "US",layer);
+      }
       await addYahooTasks(runId, expanded, { symbol, keys });
       await markYahooTask(runId, task, "complete", "expanded", null);
       continue;
     }
     if (task.dataset === "stream") {
-      const lease = claim(db, runId, task, now());
+      const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
+      const lease = claim(db, runId, task, now(), seconds * 1000);
       if (!lease) {
         await markYahooTask(runId, task, "pending", "shared-work-in-progress", "another run is capturing the same request");
         pausedForBudget = true;
         break;
       }
-      const streamAttempt = reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
       const symbol = rootSymbolFromTask(task) ?? manifest.symbols?.[0] ?? "";
-      const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
-      const window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
-      const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
-      if (!await fits(task,capture,[streamAttempt])) {
-        settleAttempt(db, streamAttempt, 0, capture.byteLength);
+      let streamAttempt: string;
+      let window: Awaited<ReturnType<typeof captureYahooStreamWindow>>;
+      try {
+        streamAttempt = reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey);
+        window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
+      } catch (error: any) {
         release(db, lease, now());
+        if (!/YAHOO_(REQUEST|BYTE)_BUDGET_EXHAUSTED/.test(error.message)) throw error;
+        await markYahooTask(runId, task, "pending", "stream-budget", error.message);
         pausedForBudget = true;
         break;
       }
-      settleAttempt(db, streamAttempt, capture.byteLength, capture.byteLength);
+      const capture = await streamCaptureRecord(symbol, window, task.taskKey, task.scopeKey, task.variant);
       // An MCP slice may end inside a longer requested stream. Preserve actual frames
       // and the gap, and schedule the remaining duration without inventing continuity.
       const elapsed = Math.max(0, Math.floor((Date.parse(window.finishedAt) - Date.parse(window.startedAt)) / 1000));
@@ -558,12 +611,12 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         : null;
       const status: TaskStatus = capture.status === 200 ? "complete" : window.connected || continuation ? "limited" : "failed";
       const terminal = status === "complete" ? "stream-complete" : window.connected ? "stream-no-business-message-or-gap" : "stream-connect-failed";
-      publish(db, lease, capture, continuation ? [continuation] : [], now());
-      await saveYahooCapture({
+      if (!await commit({
+        attemptIds: [streamAttempt],
         runId, task, capture, status, terminal,
         issue: status === "complete" ? null : (window.errors[0] ?? (window.gaps[0]?.reason ?? "no pricing messages received")),
         attemptCount: 0, accountBytes: false, lease, children: continuation ? [continuation] : [],
-      });
+      })) break;
       continue;
     }
     const lease = claim(db, runId, task, now());
@@ -574,6 +627,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
     const attemptIds: string[] = [];
     const cached = lease.reuse;
+    if (reuseOnly && !cached) {
+      release(db, lease, now());
+      pausedForBudget = true;
+      break;
+    }
     let capture: Capture;
     if (cached) {
       const body = await readObjectByDigest(db, cached.digest);
@@ -602,15 +660,34 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         error: cached.error,
       };
     } else {
-      transport.beforeRequest = () => {
-        attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
+      transport.beforeRequest = (host = task.request.host) => {
+        const requestAt = now();
+        const retry = db.prepare("SELECT retry_at_ms FROM yahoo_host_retry_at WHERE host=?").get(host);
+        if (retry && retry.retry_at_ms > requestAt) {
+          throw Object.assign(new Error("Yahoo host cooling down"), {host, retryAfterMs:retry.retry_at_ms-requestAt});
+        }
+        attemptIds.push(reserveAttempt(db, lease, host, requestAt, 0, task.taskKey));
       };
       try {
+        // Native HTTP accounts at the point of I/O. Capture-only transports
+        // need a reservation before dispatch, even if the call rejects.
+        if (!(transport instanceof YahooCaptureTransport)) {
+          const reserve = transport.beforeRequest;
+          reserve(task.request.host);
+          let first = true;
+          transport.beforeRequest = (host) => {
+            if (!first) reserve(host);
+            first = false;
+          };
+        }
         capture = await transport.capture(task);
-        if (!attemptIds.length) attemptIds.push(reserveAttempt(db, lease, task.request.host, now(), 0, task.taskKey));
       } catch (err: any) {
         const rateLimited = Number.isFinite(err?.retryAfterMs);
-        if (rateLimited) await setYahooHostRetryAt(task.request.host, now() + Math.ceil(err.retryAfterMs));
+        if (rateLimited) {
+          const host = err.host ?? task.request.host;
+          await setYahooHostRetryAt(host, now() + Math.ceil(err.retryAfterMs));
+          db.prepare("UPDATE yahoo_tasks SET retry_host=? WHERE run_id=? AND task_key=?").run(host,runId,task.taskKey);
+        }
         if (err?.message === "YAHOO_REQUEST_BUDGET_EXHAUSTED" || err?.message === "YAHOO_BYTE_BUDGET_EXHAUSTED" || options.signal?.aborted || rateLimited) {
           const reason = options.signal?.aborted ? "interrupted" : rateLimited ? "rate-limited" : "request-budget";
           release(db, lease, now());
@@ -623,12 +700,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         await markYahooTask(runId, task, "failed", "transport-rejected", String(err?.message ?? err));
         continue;
       }
-      if (!await fits(task,capture,attemptIds)) {
-        for (const attemptId of attemptIds) settleAttempt(db, attemptId, 0, 0);
-        release(db, lease, now());
-        pausedForBudget = true;
-        break;
-      }
+
     }
 
     const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
@@ -694,17 +766,14 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         byteLength: capture.byteLength,
         digest: capture.digest,
       };
-      publish(db, lease, stripped, newTasks, now());
-      for (let index = 0; index < attemptIds.length; index++) {
-        settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
-      }
-      await saveYahooCapture({
+      if (!await commit({
+        attemptIds,
         runId, task, capture: stripped, status: discoveryStatus,
         terminal: discoveryStatus === "complete" ? "discovery-source" : "discovery-source-failed",
         issue: discoveryStatus === "complete" ? null : (capture.error ?? `HTTP ${capture.status}`),
         attemptCount: 0, accountBytes: false, lease,
-        children: newTasks, template,
-      });
+        children: applyScopeFilters(newTasks, manifest), template,
+      })) break;
       continue;
     }
 
@@ -805,12 +874,20 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         issue = "upstream returned the same page again";
       }
     }
+    let onCommit: (() => void) | undefined;
     if (status === "complete") {
       if (task.dataset === "options" && task.variant === "root") children.push(...optionExpiryChildren(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = task.dataset === "screener"
           ? await screenPage(runId, task, jsonOf(capture), capture.digest)
           : await searchPage(runId, task, jsonOf(capture));
+        const directory = /^(retry:)?custom:region:/.test(task.variant);
+        if (task.dataset === "screener") {
+          onCommit = () => {
+            if (page.evidence) saveScreenEvidence(db, runId, task.taskKey, page.evidence);
+            if (page.proof) freezeMembers(db, runId, page.proof, page.memberRows ?? []);
+          };
+        }
         if (page.failure) {
           status = "failed";
           terminal = "incomplete-page";
@@ -822,25 +899,12 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
             status = "limited";
             issue = "empty initial search result";
           }
-          if (page.members) {
-            const members = [...new Set(page.members.map((symbol) => symbol.trim()).filter(Boolean))];
-            const market = (/^universe:([^:]+)/.exec(task.scopeKey)?.[1] ?? inferredRegion).toUpperCase();
-            const frozenRows = members.map((symbol) => ({
-              id: `${market}:${symbol}`,
-              symbol,
-              market,
-              exchange: "",
-              asset: "EQUITY",
-              firstSeen: now(),
-              validUntil: null,
-            }));
-            freezeMembers(
-              db,
-              runId,
-              { round: 1, rawUnique: members.length, total: members.length, matched: members.length, memberComplete: true, rankComplete: false, gaps: [] },
-              frozenRows
-            );
-            if (manifest.depth !== 0) children.push(...universeSeedChildren(task, frozenRows));
+          if (terminal === "limited") {
+            status = "limited";
+            issue = page.proof?.gaps.join(", ") || "incomplete screen";
+          }
+          if (directory && page.memberRows && manifest.depth !== 0) {
+            children.push(...universeSeedChildren(task, page.memberRows));
           }
         }
       }
@@ -860,15 +924,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       }
     }
 
-    publish(db, lease, capture, children, now());
-    if (!cached) {
-      for (let index = 0; index < attemptIds.length; index++) {
-        settleAttempt(db, attemptIds[index], index === attemptIds.length - 1 ? capture.byteLength : 0, capture.byteLength);
-      }
-    }
-    await saveYahooCapture({
-      runId, task, capture, status, terminal, issue, attemptCount: 0, accountBytes: false, lease, children, seriesPage,
-    });
+    if (!await commit({
+      attemptIds, onCommit,
+      runId, task, capture, status, terminal, issue, attemptCount: 0, accountBytes: false, lease,
+      children: applyScopeFilters(children, manifest), seriesPage,
+    })) break;
 
   }
 
@@ -901,6 +961,22 @@ async function reportFor(
   if (series.conflicts) issues.push("conflicting observations: "+series.conflicts);
   if (series.capabilities.degraded) issues.push("degraded series: "+series.capabilities.degraded);
   const datasets = await listYahooDatasets(runId);
+  const db = await sqliteDatabase();
+  const depthQueue = db.prepare(`SELECT layer, SUM(1-expanded) queued, SUM(expanded) expanded
+    FROM yahoo_depth_queue WHERE run_id=? GROUP BY layer ORDER BY layer`).all(runId) as NonNullable<RunReport["depthQueue"]>;
+  const layers = db.prepare(`SELECT layer, COUNT(*) total, SUM(status='complete') complete,
+    SUM(status='pending') pending FROM yahoo_tasks WHERE run_id=? GROUP BY layer ORDER BY layer`)
+    .all(runId) as RunReport["layers"];
+  const reusedCaptures = Number(db.prepare(`SELECT COUNT(*) n FROM yahoo_work_consumers c
+      WHERE c.run_id=? AND NOT EXISTS (SELECT 1 FROM yahoo_budget_attempts a WHERE a.run_id=c.run_id
+        AND a.work_key=c.work_key AND a.generation=c.generation)`).get(runId).n);
+  const screens = db.prepare(`SELECT * FROM yahoo_member_versions WHERE run_id=? ORDER BY scope_key,created_at,rowid`)
+    .all(runId).map((v:any) => ({
+      scopeKey: String(v.scope_key), versionId: String(v.id), rawUnique: Number(v.raw_unique),
+      total: v.total == null ? null : Number(v.total), matched: Number(v.matched),
+      memberComplete: Boolean(v.member_complete), rankComplete: Boolean(v.rank_complete),
+      gaps: JSON.parse(v.gaps_json) as string[],
+    }));
   let status: RunReport["status"] =
     run.status === "success" || run.status === "partial" || run.status === "paused" || run.status === "failed"
       ? run.status
@@ -925,6 +1001,10 @@ async function reportFor(
     issues,
     series,
     resumeId: runId,
+    reusedCaptures,
+    layers,
+    ...(screens.length ? { screens } : {}),
+    ...(depthQueue.length ? { depthQueue } : {}),
     ...(retryAt ? { retryAt: new Date(retryAt).toISOString() } : {}),
   };
 }

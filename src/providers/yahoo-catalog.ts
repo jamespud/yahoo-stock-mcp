@@ -352,12 +352,23 @@ function datasetMatches(requested: readonly string[], dataset: string): boolean 
   return false;
 }
 
-function applyScopeFilters(tasks: YahooTask[], input: Manifest): YahooTask[] {
+export function taskLayer(task: YahooTask): 0 | 1 | 2 | 3 | 4 {
+  if (["market", "screener", "taxonomy", "probe"].includes(task.dataset)) return 0;
+  if (["symbol-seed", "quote", "summary"].includes(task.dataset) ||
+      (task.dataset === "chart" && task.request.query?.interval === "1d")) return 1;
+  if (["series", "statements", "discovery-page", "discovery-asset", "dynamic"].includes(task.dataset)) return 2;
+  return task.dataset === "stream" ? 4 : 3;
+}
+
+export function applyScopeFilters(tasks: YahooTask[], input: Manifest): YahooTask[] {
   const fromSec = input.from ? Math.floor(Date.parse(input.from) / 1000) : null;
   const toSec = input.to ? Math.floor(Date.parse(input.to) / 1000) : null;
-  const filtered = input.datasets?.length
-    ? tasks.filter((task) => datasetMatches(input.datasets!, task.dataset))
-    : tasks;
+  const filtered = tasks.filter(task => {
+    if (input.depth !== undefined && taskLayer(task) > input.depth) return false;
+    if (task.dataset === "symbol-seed") return true;
+    if (task.scopeKey.startsWith("universe:") && task.dataset === "screener" && task.request.method === "POST") return true;
+    return !input.datasets?.length || datasetMatches(input.datasets, task.dataset);
+  });
   if (fromSec == null && toSec == null) return filtered;
   const out: YahooTask[] = [];
   for (const task of filtered) {

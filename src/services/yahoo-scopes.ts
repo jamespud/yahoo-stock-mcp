@@ -46,7 +46,8 @@ export function planScopes(manifest: Manifest, nowMs: number): ScopePlan[] {
   const plans: ScopePlan[] = [];
   const seen = new Set<string>();
   const push = (kind: ScopeKind, key: string, scopeManifest: Manifest, tasks: YahooTask[]) => {
-    if (seen.has(key) || !tasks.length) return;
+    if (seen.has(key)) return;
+    if (!tasks.length) throw new Error(`required Yahoo scope ${key} has no tasks after filtering`);
     seen.add(key);
     plans.push({ kind, key, manifest: scopeManifest, tasks });
   };
