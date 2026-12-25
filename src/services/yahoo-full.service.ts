@@ -8,6 +8,7 @@ import { screenPage, searchPage } from "./yahoo-pages.js";
 import { createHash } from "node:crypto";
 import {
   CATALOG_VERSION,
+  isDiagnostic,
   buildCatalogTasks,
   taskLayer,
   applyScopeFilters,
@@ -81,14 +82,14 @@ export interface RunYahooOptions {
   continuingSlice?: boolean;
 }
 
-export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
-  const tasks = buildCatalogTasks(manifest, nowMs);
+export function planYahooFull(manifest: Manifest, nowMs = Date.now(), tasks = buildCatalogTasks(manifest, nowMs)) {
   const byDataset: Record<string, number> = {};
   for (const task of tasks) byDataset[task.dataset] = (byDataset[task.dataset] ?? 0) + 1;
   const knownRequests = tasks.length;
   const uniqueRequests = new Set(tasks.map((task) => stableRequestKey(task.request))).size;
-  const diagnostic = tasks.filter((task) => task.dataset === "probe" || task.dynamic).length;
-  const required = tasks.filter((task) => task.dataset !== "probe" && !task.dynamic).length;
+  const diagnostic = tasks.filter(task => isDiagnostic(manifest, task.dataset, task.variant, task.request.query?.type)).length;
+  const required = knownRequests - diagnostic;
+  const expandable = tasks.some(t => ["options","screener","search","series","statements","chart","discovery-page","taxonomy"].includes(t.dataset));
   return {
     catalogVersion: CATALOG_VERSION,
     manifest,
@@ -98,11 +99,11 @@ export function planYahooFull(manifest: Manifest, nowMs = Date.now()) {
     required,
     diagnostic,
     byDataset,
-    dynamicRequests: manifest.includeDiscovery === false ? 0 : "unknown until discovery",
+    dynamicRequests: expandable ? "unknown until pagination or discovery" : 0,
     estimation: {
       basis: "built-in catalog after frozen scope, dataset and time-window filters",
       knownRequests,
-      dynamicUpperBound: manifest.includeDiscovery === false ? 0 : null,
+      dynamicUpperBound: expandable ? null : 0,
     },
     templateKeys: describeCatalog(false).templateKeys,
     history: manifest.fullHistory ?? manifest.strategy !== "incremental",
@@ -965,11 +966,14 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   let finalStatus: "success" | "partial" | "paused" | "failed";
   if (pausedForBudget || interrupted) finalStatus = "paused";
   else {
-    const nonComplete = Object.entries(counts.tasks)
-      .filter(([state]) => state !== "complete")
-      .reduce((n, [, c]) => n + c, 0);
-    if (nonComplete === 0) finalStatus = counts.tasks.complete ? "success" : "failed";
-    else finalStatus = "partial";
+    // Expected restrictions remain in coverage. A transport or integrity
+    // failure still prevents success even for an optional probe.
+    const unsettled = db.prepare(`SELECT dataset,variant,query_json,status
+      FROM yahoo_tasks WHERE run_id=? AND status<>'complete'`).all(runId);
+    const blocking = unsettled.some((row: {status: string; dataset: string; variant: string; query_json: string}) =>
+      !["restricted", "limited"].includes(row.status) ||
+      !isDiagnostic(manifest, row.dataset, row.variant, JSON.parse(row.query_json).type));
+    finalStatus = blocking || (!counts.tasks.complete && unsettled.length) ? "partial" : counts.tasks.complete ? "success" : "failed";
   }
   await finishYahooRun(runId, finalStatus);
   return reportFor(runId, run.startedAt);

@@ -23,7 +23,9 @@ const base = { symbols: ["ABC", "FUND"], regions: ["US"], includeDiscovery: fals
 const first = Date.UTC(2030, 0, 18) / 1000;
 const next = first + 7 * 86400;
 // After 18 batches of 55, the first seven keys of batch 19 complete the 997 core series.
-const remainingCore = 7;
+// Batches 1–19 now contain only required keys. Retain seven results in
+// the first speculative batch and individually probe the omitted 48.
+const retainedProbes = 7;
 
 function response(t: YahooTask, fault: string) {
   const symbol = t.scopeKey.slice(7);
@@ -104,9 +106,9 @@ async function verify(fault: string) {
   }
   const retained = find("1m:regular:w1");
   if (partial) {
-    for (const parent of [find("series:19"), find("series:20")]) {
+    for (const parent of [find("series:20"), find("series:21")]) {
       const keys = String(parent.request.query!.type).split(",");
-      for (const key of keys.slice(parent.variant === "series:19" ? remainingCore : 0)) {
+      for (const key of keys.slice(parent.variant === "series:20" ? retainedProbes : 0)) {
         tasks.push(makeTask({ ...parent, parentKey: parent.taskKey, variant: "single:" + key,
           request: { ...parent.request, query: { ...parent.request.query, type: key } } }));
       }
@@ -136,10 +138,10 @@ async function verify(fault: string) {
     let http = 200;
     let terminal = task === screen ? "partitioned" : "complete";
     if (partial && task.scopeKey === "symbol:ABC") {
-      if (task.variant === "series:19") {
-        payload.timeseries.result = payload.timeseries.result.slice(0, remainingCore);
+      if (task.variant === "series:20") {
+        payload.timeseries.result = payload.timeseries.result.slice(0, retainedProbes);
         terminal = "split-into-children";
-      } else if (task.variant === "series:20" || task === retained || task.variant.startsWith("single:")) {
+      } else if (task.variant === "series:21" || task === retained || task.variant.startsWith("single:")) {
         http = task === retained ? 422 : 404;
         terminal = task === retained ? "retry-retained-window" : task.variant.startsWith("single:") ? "unsupported" : "split-into-children";
         payload = { error: "unavailable" };

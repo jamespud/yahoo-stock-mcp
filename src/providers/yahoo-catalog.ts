@@ -153,10 +153,29 @@ function summaryTasks(symbol: string, lang: string, region: string): YahooTask[]
   }));
 }
 
+const standardSeries = new Set<string>(YAHOO_SERIES_SPECS.map(field => field.key));
+function speculativeKey(key: string) {
+  return /_(6|9)M$/.test(key) || (key.startsWith("trailing") && !standardSeries.has(key));
+}
+
+// Split requests up front. A retry or a history continuation must never
+// downgrade a required key just because a speculative key shared its batch.
+function financialBatches(symbol: string, keys: readonly string[], now: number) {
+  return [false, true].flatMap(optional =>
+    batchFinancialKeys(symbol, keys.filter(key => speculativeKey(key) === optional), now));
+}
+
+export function isDiagnostic(manifest: Manifest, dataset: string, variant: string, types?: unknown) {
+  if (manifest.datasets?.length) return false;
+  if (dataset === "dynamic" || (dataset === "extensions" && variant === "download")) return true;
+  return (dataset === "series" || dataset === "statements") &&
+    typeof types === "string" && types.split(",").every(speculativeKey);
+}
+
 function financialTasks(symbol: string, nowMs: number, strategy: Manifest["strategy"]): YahooTask[] {
   const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
   const selected = strategy === "incremental" ? YAHOO_SERIES_SPECS.map(s=>s.key) : YAHOO_ALL_FINANCIAL_KEYS;
-  return batchFinancialKeys(symbol, selected, nowMs).map((keys, i) => makeTask({
+  return financialBatches(symbol, selected, nowMs).map((keys, i) => makeTask({
     dataset: "statements",
     scopeKey: `symbol:${symbol}`,
     variant: `series:${i + 1}`,
@@ -167,7 +186,7 @@ function financialTasks(symbol: string, nowMs: number, strategy: Manifest["strat
 export function seriesTasks(symbol: string, keys: string[], endMs: number, variant = "template", parentKey?: string) {
   const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
   const regular = keys.filter(k => k !== "shares_out");
-  const batches = batchFinancialKeys(symbol,regular,endMs);
+  const batches = financialBatches(symbol,regular,endMs);
   if (keys.includes("shares_out")) batches.push(["shares_out"]);
   return batches.map((batch,i) => makeTask({
     dataset: "series", scopeKey: "symbol:" + symbol, variant: variant + ":" + i, parentKey,

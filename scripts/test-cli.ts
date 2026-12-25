@@ -110,7 +110,7 @@ async function testYahooSync() {
   try {
     writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], includeDiscovery: false }));
     const plan = await report("--manifest", manifest, "--dry-run");
-    assert.equal(plan.dynamicRequests, 0, "implicit discovery must preserve manifest false");
+    assert.equal(plan.manifest.includeDiscovery, false, "implicit discovery must preserve manifest false");
     const exhaustive = await report("--symbol", "LOCAL", "--yahoo", "all", "--strategy", "exhaustive", "--no-discover", "--dry-run");
     assert.equal(exhaustive.manifest.strategy, "exhaustive");
     assert.equal(plan.manifest.strategy, "full", "new Yahoo all plans default to full");
@@ -360,9 +360,9 @@ async function main() {
   const dryPlan = JSON.parse(dryRun.stdout);
   assert.equal(dryPlan.manifest.strategy, "full");
   assert.ok(dryPlan.knownRequests > 100, "dry-run must expose the exhaustive task floor");
-  assert.equal(dryPlan.byDataset.statements, 21);
+  assert.equal(dryPlan.byDataset.statements, 22);
   assert.ok(dryPlan.byDataset.series > 0, "full plans include series even without discovery");
-  assert.equal(dryPlan.dynamicRequests, 0);
+  assert.equal(dryPlan.manifest.includeDiscovery, false);
 
   // unknown command -> error on stderr + exit 1.
   const bad = await runCli(["frobnicate"]);
