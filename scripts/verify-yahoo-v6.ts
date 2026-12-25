@@ -31,7 +31,47 @@ function directoryBytes(root: string): number {
   return total;
 }
 
-export async function verifyV6(args: string[]): Promise<VerifyResult> {
+async function verifyMarkets(args: string[], transport = new YahooCaptureTransport()): Promise<VerifyResult> {
+  const requests = Number(flag(args, "--max-requests"));
+  const bytes = Number(flag(args, "--max-bytes"));
+  const valid = Number.isSafeInteger(requests) && requests >= 2 && Number.isSafeInteger(bytes) && bytes > 0;
+  const gaps: string[] = [];
+  if (!valid) gaps.push("live probe requires --max-requests >= 2 and --max-bytes >= 1");
+  const markets: Record<string, Awaited<ReturnType<typeof probe>>> = {};
+  let requestsUsed = 0;
+  let receivedBytes = 0;
+  let throttled = false;
+  for (const market of ["US","HK","JP"]) {
+    if (!valid || requestsUsed >= requests || receivedBytes >= bytes || throttled) {
+      gaps.push(market + ": unverified");
+      continue;
+    }
+    const result = await probe(market, {
+      transport, maxRequests: requests - requestsUsed, maxBytes: bytes - receivedBytes,
+    });
+    markets[market] = result;
+    requestsUsed += result.requestsUsed;
+    receivedBytes += result.bytes;
+    throttled = result.checks.some(check => check.status === 429);
+    gaps.push(...result.diagnostics.map(item => market + ": " + item));
+  }
+  const checks = Object.values(markets);
+  const failed = checks.some(r => r.status === "failed");
+  const complete = checks.length === 3 && checks.every(r => r.status === "complete");
+  return {
+    exitCode: failed ? 1 : complete ? 0 : 2,
+    results: { live: failed ? "failed" : complete ? "complete" : valid ? "limited" : "unverified",
+      liveScope: "market controls", markets, requestsUsed, receivedBytes },
+    gaps,
+  };
+}
+
+export async function verifyV6(args: string[], transport?: YahooCaptureTransport): Promise<VerifyResult> {
+  const output = flag(args, "--output");
+  const done = (result: VerifyResult) => {
+    if (output) writeFileSync(resolve(output), JSON.stringify(result, null, 2) + "\n", "utf8");
+    return result;
+  };
   let dbFlag = flag(args, "--db") ?? flag(args, "--target");
   const sourceFlag = flag(args, "--source");
   let imported: Record<string, unknown> | undefined;
@@ -49,6 +89,10 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
       };
     }
   }
+  if (args.includes("--live") && !args.includes("--packed") && !sourceFlag && !flag(args, "--db") &&
+      (!dbFlag || !existsSync(dbFlag) || (statSync(dbFlag).isDirectory() && !readdirSync(dbFlag).length))) {
+    return done(await verifyMarkets(args, transport));
+  }
   let dbPath = dbFlag;
   if (dbFlag && statSync(dbFlag, { throwIfNoEntry: false })?.isDirectory()) {
     const databases = readdirSync(dbFlag, { recursive: true })
@@ -56,8 +100,8 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
       .filter((name) => name.endsWith(".db") || name.endsWith(".sqlite"));
     dbPath = databases.length === 1 ? join(resolve(dbFlag), databases[0]) : join(resolve(dbFlag), "stocks.db");
   }
-  let live = "unverified";
-  let liveProbe: Record<string, unknown> | undefined;
+  const live = "unverified";
+
   if (!dbPath) return { exitCode: 1, results: { live }, gaps: ["missing --db or --target"] };
   if (!statSync(dbPath, { throwIfNoEntry: false })?.isFile()) {
     return { exitCode: 1, results: { live }, gaps: [`missing database: ${dbPath}`] };
@@ -89,10 +133,15 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
        LEFT JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
        WHERE c.id IS NULL`
     ).get() as any).c);
+    const missingCaptureRefs = Number(conn.db.prepare(
+      `SELECT COUNT(*) c FROM yahoo_captures c LEFT JOIN yahoo_capture_refs r
+       ON c.run_id=r.run_id AND c.id=r.capture_id WHERE r.capture_id IS NULL`
+    ).get()!.c);
     const objectRows = conn.db.prepare("SELECT digest,bytes,kind,root_path FROM yahoo_objects ORDER BY digest").all() as any[];
     let storedBytes = 0;
     let missingFiles = 0;
     let corruptObjects = 0;
+    const empty = new Set<string>();
     const leafCounts = new Map<string, number>();
     for (const row of objectRows) {
       const path = objectPath(String(row.root_path), String(row.digest));
@@ -109,6 +158,7 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
         if (digest !== String(row.digest) || body.byteLength !== Number(row.bytes)) {
           corruptObjects++;
         } else {
+          if (!body.length) empty.add(String(row.digest));
           const flattened = flattenResponseText(body.toString("utf8"), "application/json");
           leafCounts.set(String(row.digest), flattened.leaves.length);
         }
@@ -117,26 +167,36 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
       }
     }
     let leafMismatch = 0;
-    for (const ref of conn.db.prepare("SELECT run_id,capture_id,object_digest,leaf_count FROM yahoo_capture_refs").all() as any[]) {
-      const actualLeaves = leafCounts.get(String(ref.object_digest));
+    let evidenceOnly = 0;
+    let leaves = 0;
+    for (const ref of conn.db.prepare(
+      `SELECT r.object_digest,r.leaf_count,c.dataset,c.error,c.http_status
+       FROM yahoo_capture_refs r JOIN yahoo_captures c ON c.run_id=r.run_id AND c.id=r.capture_id`
+    ).iterate()) {
+      const digest = String(ref.object_digest);
+      const stripped = empty.has(digest) && (ref.dataset === "discovery-page" || ref.dataset === "discovery-asset" ||
+        (ref.error != null && ref.http_status === 0));
+      if (stripped) evidenceOnly++;
+      const actualLeaves = stripped ? 0 : leafCounts.get(digest);
       if (actualLeaves === undefined) continue;
+      leaves += actualLeaves;
       if (actualLeaves !== Number(ref.leaf_count)) leafMismatch++;
     }
     const repeated = Number((conn.db.prepare(
       `SELECT COUNT(*) c FROM (
-         SELECT dataset,scope_key,variant,COUNT(DISTINCT object_digest) n
+         SELECT c.run_id,c.task_key,COUNT(DISTINCT object_digest) n
          FROM yahoo_capture_refs r JOIN yahoo_captures c ON c.run_id=r.run_id AND c.id=r.capture_id
-         GROUP BY dataset,scope_key,variant HAVING n > 1
+         GROUP BY c.run_id,c.task_key HAVING n > 1
        )`
     ).get() as any).c);
     const dbBytes = statSync(dbPath).size;
     const walBytes = existsSync(dbPath + "-wal") ? statSync(dbPath + "-wal").size : 0;
     const totalBytes = dbBytes + walBytes + storedBytes;
-    const maxBytes = flag(args, "--max-bytes") == null ? null : Number(flag(args, "--max-bytes"));
+    const maxBytes = args.includes("--live") || flag(args, "--max-bytes") == null ? null : Number(flag(args, "--max-bytes"));
     const baselineBytes = flag(args, "--baseline-bytes") == null ? null : Number(flag(args, "--baseline-bytes"));
     const oversize = (maxBytes != null && Number.isFinite(maxBytes) && totalBytes > maxBytes) ||
       (baselineBytes != null && Number.isFinite(baselineBytes) && totalBytes > Math.floor(baselineBytes * 0.25));
-    results.archive = missingRefs || missingCaptureMetadata || missingFiles || corruptObjects || leafMismatch ? "failed" : "complete";
+    results.archive = missingCaptureRefs || repeated || missingRefs || missingCaptureMetadata || missingFiles || corruptObjects || leafMismatch ? "failed" : "complete";
     results.space = oversize ? "failed" : "complete";
     results.captures = String(captures);
     results.objects = String(objects);
@@ -147,7 +207,17 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
     results.missingFiles = missingFiles;
     results.corruptObjects = corruptObjects;
     results.leafMismatch = leafMismatch;
-    results.rankComplete = repeated === 0;
+    results.missingCaptureRefs = missingCaptureRefs;
+    results.evidenceOnly = evidenceOnly;
+    results.leaves = leaves;
+    results.rankComplete = repeated === 0 && !conn.db.prepare(
+      `SELECT 1 FROM yahoo_tasks t WHERE t.dataset='screener' AND
+        (t.status <> 'complete' OR NOT EXISTS (
+          SELECT 1 FROM yahoo_member_versions v WHERE v.run_id=t.run_id
+            AND (v.scope_key=t.scope_key OR substr(v.scope_key,1,length(t.scope_key)+1)=t.scope_key||':')
+            AND v.member_complete=1 AND v.rank_complete=1
+        )) LIMIT 1`
+    ).get();
     const warehouseBytes = directoryBytes(dbPath + "-warehouse");
     const stagingBytes = directoryBytes(join(dbPath + "-warehouse", ".staging"));
     results.storedBytes = totalBytes;
@@ -158,6 +228,7 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
     results.stagingBytes = stagingBytes;
     results.totalWithWarehouseBytes = totalBytes + warehouseBytes;
     if (!runs) gaps.push("no yahoo runs");
+    if (missingCaptureRefs) gaps.push(`missing capture refs: ${missingCaptureRefs}`);
     if (missingRefs) gaps.push(`missing object refs: ${missingRefs}`);
     if (missingCaptureMetadata) gaps.push(`missing capture metadata: ${missingCaptureMetadata}`);
     if (missingFiles) gaps.push(`missing object files: ${missingFiles}`);
@@ -165,31 +236,33 @@ export async function verifyV6(args: string[]): Promise<VerifyResult> {
     if (leafMismatch) gaps.push(`leaf count mismatches: ${leafMismatch}`);
     if (repeated) gaps.push(`repeated capture keys with conflicting snapshots: ${repeated}`);
     if (oversize) gaps.push(`archive bytes exceed limit: ${totalBytes}`);
-    const output = flag(args, "--output");
-    let liveExit = 0;
-    if (args.includes("--live")) {
-      const maxRequests = Number(flag(args, "--max-requests") ?? 0);
-      const maxBytes = Number(flag(args, "--max-bytes") ?? 0);
-      if (!Number.isInteger(maxRequests) || maxRequests < 2 || !Number.isInteger(maxBytes) || maxBytes < 1) {
-        live = "unverified";
-        gaps.push("live probe requires --max-requests >= 2 and --max-bytes >= 1");
-        liveExit = 2;
+    if (args.includes("--packed")) {
+      if (!runs || results.archive !== "complete") {
+        results.packed = "unverified";
+        gaps.push("packed replay requires a valid archive");
       } else {
-        const probeResult = await probe("US", { transport: new YahooCaptureTransport(), maxRequests, maxBytes });
-        live = probeResult.status;
-        liveProbe = probeResult as unknown as Record<string, unknown>;
-        if (probeResult.status === "failed") liveExit = 1;
-        else if (probeResult.status !== "complete") liveExit = 2;
-        gaps.push(...probeResult.diagnostics.map((item) => `live: ${item}`));
+        try {
+          const { verifyPacked } = await import("./yahoo-v6-packed.js");
+          const audit = await verifyPacked(conn.db);
+          if (audit.captures !== captures || audit.leaves !== leaves) throw new Error("archive totals changed");
+          results.packedAudit = audit;
+          results.packed = "complete";
+        } catch (error) {
+          results.packed = "failed";
+          gaps.push(`packed MCP: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     }
-    results.live = live;
-    if (liveProbe) results.liveProbe = liveProbe;
-    const failed = !runs || missingRefs > 0 || missingCaptureMetadata > 0 || missingFiles > 0 || corruptObjects > 0 || leafMismatch > 0 || repeated > 0 || oversize;
-    const exitCode = failed ? 1 : liveExit;
-    const result: VerifyResult = { exitCode, results, gaps };
-    if (output) writeFileSync(resolve(output), JSON.stringify(result, null, 2) + "\n", "utf8");
-    return result;
+    let liveExit = 0;
+    if (args.includes("--live")) {
+      const controls = await verifyMarkets(args, transport);
+      Object.assign(results, controls.results);
+      gaps.push(...controls.gaps);
+      liveExit = controls.exitCode;
+    }
+    const failed = !runs || missingCaptureRefs > 0 || missingRefs > 0 || missingCaptureMetadata > 0 || missingFiles > 0 || corruptObjects > 0 || leafMismatch > 0 || repeated > 0 || oversize;
+    const exitCode = failed || results.packed === "failed" ? 1 : liveExit;
+    return done({ exitCode, results, gaps });
   } finally {
     conn.close();
   }

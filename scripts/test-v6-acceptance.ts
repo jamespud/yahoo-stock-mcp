@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,10 +22,7 @@ test("no_false_green", async () => {
     ).run();
     const bodyText = '{"quoteResponse":{"result":[{"symbol":"AAPL"}]}}';
     const ref = await stageObject(resolve(tmp, "objects"), {
-      id: "c1", taskKey: "task", dataset: "quote", scopeKey: "symbol:AAPL", variant: "quote",
-      method: "GET", host: "query1.finance.yahoo.com", path: "/v7/finance/quote", query: { symbols: "AAPL" },
-      body: null, fetchedAt: "2026-01-01T00:00:00Z", status: 200, contentType: "application/json",
-      byteLength: Buffer.byteLength(bodyText), digest: "fixture", bodyText, redactedPaths: [], leaves: [], dynamic: false, error: null,
+      dataset: "quote", status: 200, bodyText,
     });
     conn.db.prepare(
       `INSERT INTO yahoo_objects
@@ -57,10 +55,7 @@ test("no_false_green", async () => {
     assert.equal(corrupt.results.corruptObjects, 1);
     writeFileSync(objectFile, original);
     const second = await stageObject(resolve(tmp, "objects"), {
-      id: "c2", taskKey: "task", dataset: "quote", scopeKey: "symbol:AAPL", variant: "quote",
-      method: "GET", host: "query1.finance.yahoo.com", path: "/v7/finance/quote", query: { symbols: "AAPL" },
-      body: null, fetchedAt: "2026-01-01T00:00:00Z", status: 200, contentType: "application/json",
-      byteLength: 19, digest: "fixture2", bodyText: '{"quoteResponse":{}}', redactedPaths: [], leaves: [], dynamic: false, error: null,
+      dataset: "quote", status: 200, bodyText: '{"quoteResponse":{}}',
     });
     const db = openDatabase(dbPath);
     db.db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
@@ -70,11 +65,20 @@ test("no_false_green", async () => {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run("run", "c2", "task", "quote", "symbol:AAPL", "quote", "GET", "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null, "2026-01-01T00:00:00Z", 200, "application/json", 19, "fixture2", "", "[]", 0, null);
     db.db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
-      .run("run", "c2", second.digest, 0, 2, new Date().toISOString());
+      .run("run", "c2", second.digest, 1, 2, new Date().toISOString());
+    db.db.prepare("UPDATE yahoo_captures SET task_key='other' WHERE id='c2'").run();
     db.close();
+    assert.equal((await verifyV6(["--db", dbPath])).exitCode, 0, "different tasks can share a variant");
+    const update = openDatabase(dbPath);
+    update.db.prepare("UPDATE yahoo_captures SET task_key='task' WHERE id='c2'").run();
+    update.close();
     const repeated = await verifyV6(["--db", dbPath]);
     assert.equal(repeated.results.rankComplete, false);
     assert.equal(repeated.exitCode, 1);
+    const incomplete = openDatabase(dbPath);
+    incomplete.db.prepare("DELETE FROM yahoo_capture_refs WHERE capture_id='c2'").run();
+    incomplete.close();
+    assert.equal((await verifyV6(["--db", dbPath])).results.missingCaptureRefs, 1);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -99,10 +103,10 @@ test("verify_v6_imports_v5_source_before_archive_checks", async () => {
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run("run", "c1", "task", "quote", "symbol:AAPL", "quote", "GET",
       "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null, "2026-01-01T00:00:00Z",
-      200, "application/json", Buffer.byteLength(body), "d1", body, "[]", 0, null);
+      200, "application/json", Buffer.byteLength(body), createHash("sha256").update(body).digest("hex"), body, "[]", 0, null);
     legacy.db.prepare(
       `INSERT INTO yahoo_leaves(run_id,capture_id,task_key,dataset,scope_key,variant,pointer,value_type,value_text)
-       VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','"AAPL"')`
+       VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','AAPL')`
     ).run();
     legacy.close();
     const result = await verifyV6(["--source", source, "--target", target]);
@@ -112,4 +116,99 @@ test("verify_v6_imports_v5_source_before_archive_checks", async () => {
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("live verification can run before initialization with one shared explicit budget",async()=>{
+  const dir=mkdtempSync(resolve(tmpdir(),"yahoo-live-empty-"));
+  try {
+    const calls:string[]=[];
+    const mock={capture:async(task:any)=>{
+      calls.push(task.scopeKey);
+      return {status:403,byteLength:10};
+    }};
+    const args=["--live","--target",resolve(dir,"fresh"),"--output",resolve(dir,"report.json")];
+    assert.equal((await verifyV6(args,mock as any)).exitCode,2);
+    assert.deepEqual(calls,[]);
+    const result=await verifyV6([...args,"--max-requests","7","--max-bytes","1000"],mock as any);
+    assert.equal(result.exitCode,2);
+    assert.equal(result.results.requestsUsed,7);
+    assert.deepEqual(calls,[...new Array(6).fill("probe:US"),"probe:HK"]);
+    assert.deepEqual(JSON.parse(readFileSync(resolve(dir,"report.json"),"utf8")),result);
+  } finally {
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test("--packed replays the tarball over stdio, including empty scans and exact numeric leaves", async t => {
+  const dir = mkdtempSync(resolve(tmpdir(), "v6-packed-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = resolve(dir, "archive.db");
+  const root = resolve(dir, "objects");
+  const conn = openDatabase(path);
+  applySqliteMigrations(conn, loadSqliteMigrations().slice(0, 24));
+  conn.db.exec(`
+    INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+    VALUES ('r','{}','test','partial','2026-01-01','2026-01-01');
+  `);
+  const stamp = "2026-01-01";
+  const bodies = [
+    '{"large":9007199254740993,"~a/b":1.50e+4,"null":null,"empty":{},"flag":false}',
+    JSON.stringify({ values: Array.from({ length: 501 }, (_, i) => i), text: "查".repeat(90000) }),
+    "",
+  ];
+  for (const [i, bodyText] of bodies.entries()) {
+    const dataset = bodyText ? "quote" : "discovery-page";
+    const ref = await stageObject(root, { dataset, bodyText, status: 200 });
+    conn.db.prepare("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)").run(ref.digest, ref.bytes, ref.kind, root, stamp);
+    conn.db.prepare(`INSERT INTO yahoo_captures
+      (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,fetched_at,http_status,
+       content_type,byte_length,digest,body_text,redacted_paths_json)
+      VALUES ('r',?,?,?,'symbol:AAPL','test','GET','fixture','/','{}',?,200,'application/json',?,?,'','[]')`)
+      .run("c" + i, "task" + i, dataset, stamp, bodyText ? ref.bytes : 400, bodyText ? ref.digest : "evidence");
+    conn.db.prepare("INSERT INTO yahoo_capture_refs VALUES ('r',?,?,?,?,?)")
+      .run("c" + i, ref.digest, [5, 502, 0][i], i + 1, stamp);
+  }
+  for (const key of ["B", "D"]) {
+    conn.db.prepare(`INSERT INTO yahoo_field_registry VALUES ('r',?,'12M','USD','{"field":"Revenue"}','test')`).run(key);
+    conn.db.prepare("INSERT INTO yahoo_field_mappings VALUES ('r',?,'Revenue',0)").run(key);
+    conn.db.prepare("INSERT INTO yahoo_template_versions VALUES ('r','layout',?,?,'[]','[]','parsed')").run(key, stamp);
+    conn.db.prepare("INSERT INTO yahoo_field_capabilities VALUES ('r','AAPL',?,'verified',?,200,NULL)").run(key, stamp);
+    conn.db.prepare("INSERT INTO yahoo_observations VALUES ('r','c0','AAPL',?,?,NULL,'12M','USD','reported',10,?,0,?)")
+      .run(key, stamp, key, stamp);
+  }
+  conn.close();
+  const output = resolve(dir, "evidence.json");
+  const result = await verifyV6(["--db", path, "--packed", "--output", output]);
+  assert.equal(result.exitCode, 0, result.gaps.join("\n"));
+  assert.equal(result.results.packed, "complete");
+  assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), result);
+  const audit = result.results.packedAudit as any;
+  assert.equal(audit.captures, 3);
+  assert.equal(audit.leaves, 507);
+  assert.equal(audit.historyPages, 4);
+  assert.equal(audit.payloadPages, 4);
+  assert.deepEqual(audit.seriesRows, { fields: 2, observations: 2, capabilities: 2, templates: 2 });
+  assert.equal(audit.legacyOffsetChecks, 4);
+  assert.ok(audit.emptyContinuations > 0);
+  assert.equal(audit.matchAfterEmpty, true);
+  assert.equal(audit.schemaVersion, loadSqliteMigrations().at(-1)!.version);
+  assert.ok(audit.rejectedCursors >= 4);
+  assert.equal(audit.snapshotChecks, 5);
+  const original = openDatabase(path);
+  assert.equal(original.db.prepare("SELECT count(*) AS n FROM schema_migrations").get()!.n, 24);
+  assert.equal(original.db.prepare("SELECT count(*) AS n FROM yahoo_captures").get()!.n, 3);
+  assert.equal(original.db.prepare("SELECT count(*) AS n FROM yahoo_series_revisions").get()!.n, 0);
+  original.close();
+  assert.equal(result.results.live, "unverified");
+
+  // The object and its ref still agree. Only the original capture metadata is wrong.
+  const edit = openDatabase(path);
+  edit.db.exec("UPDATE yahoo_captures SET digest = 'wrong' WHERE id = 'c0'");
+  edit.close();
+  const plain = await verifyV6(["--db", path]);
+  assert.equal(plain.results.packed, undefined);
+  const failed = await verifyV6(["--db", path, "--packed"]);
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.results.packed, "failed");
+  assert.match(failed.gaps.join(" "), /c0.*digest/i);
 });
