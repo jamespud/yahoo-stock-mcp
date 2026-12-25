@@ -23,9 +23,9 @@ const capture: Capture = {
   fetchedAt: "2026-12-23T00:00:00.000Z",
   status: 200,
   contentType: "application/json",
-  byteLength: 106,
+  byteLength: 143,
   digest: "digest",
-  bodyText: '{"quoteResponse":{"result":[{"symbol":"AAPL","longName":"Apple Inc.","currency":"USD","fullExchangeName":"NasdaqGS"}]}}',
+  bodyText: '{"quoteResponse":{"result":[{"symbol":"AAPL","regularMarketPrice":42,"longName":"Apple Inc.","currency":"USD","fullExchangeName":"NasdaqGS"}]}}',
   redactedPaths: [],
   leaves: [],
   dynamic: false,
@@ -93,12 +93,12 @@ test("summary_chart_series_replay_is_deterministic", async () => {
         calendarEvents: { earnings: { earningsDate: [1800000000], earningsCallDate: [1800003600], isEarningsDateEstimate: true }, exDividendDate: 1800086400, dividendDate: 1800172800 },
       }] },
     };
-    const chartBody = { chart: { result: [{ meta: { symbol: "AAPL", currency: "USD" }, timestamp: [1704153600, 1704240000], indicators: { quote: [{ open: [10, 11], high: [12, 13], low: [9, 10], close: [11, 12], volume: [100, 200] }] } }] } };
-    const seriesBody = { timeseries: { result: [{ meta: { symbol: ["AAPL"], currencyCode: ["USD"] }, EQT07_12M: [{ asOfDate: "2024-09-30", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 100 }, restatedValue: { raw: 101 } }] }] } };
+    const chartBody = { chart: { result: [{ meta: { symbol: "AAPL", currency: "USD", dataGranularity: "1d" }, timestamp: [1704153600, 1704240000], indicators: { quote: [{ open: [10, 11], high: [12, 13], low: [9, 10], close: [11, 12], volume: [100, 200] }] } }] } };
+    const seriesBody = { timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["EQT07_12M"], currencyCode: ["USD"] }, EQT07_12M: [{ asOfDate: "2024-09-30", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 100 }, restatedValue: { raw: 101 } }] }] } };
     const rows = [
-      ["c-summary", "summary", "symbol:AAPL", "modules:1", summaryBody, {}],
-      ["c-chart", "chart", "symbol:AAPL", "history:1d", chartBody, { interval: "1d" }],
-      ["c-series", "series", "symbol:AAPL", "history:EQT07_12M", seriesBody, { type: "EQT07_12M" }],
+      ["c-summary", "summary", "symbol:AAPL", "modules:1", summaryBody, { modules: Object.keys(summaryBody.quoteSummary.result[0]).join(",") }],
+      ["c-chart", "chart", "symbol:AAPL", "history:1d", chartBody, { interval: "1d", period1: "0", period2: "1797984000" }],
+      ["c-series", "series", "symbol:AAPL", "history:EQT07_12M", seriesBody, { type: "EQT07_12M", period1: "0", period2: "1797984000" }],
     ] as const;
     for (const [index, [id, dataset, scopeKey, variant, body, query]] of rows.entries()) {
       const text = JSON.stringify(body);

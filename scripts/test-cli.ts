@@ -77,12 +77,20 @@ async function testYahooSync() {
       if (url.hostname === "fc.yahoo.com") return new Response("", { headers: { "set-cookie": "test=1" } });
       if (url.pathname.endsWith("getcrumb")) return new Response("test");
       if (url.pathname.includes("/chart/")) {
-        return Response.json({ chart: { result: [{ timestamp: [Number(url.searchParams.get("period1"))],
+        return Response.json({ chart: { result: [{
+          meta: { symbol: decodeURIComponent(url.pathname.split("/").pop()), dataGranularity: url.searchParams.get("interval") },
+          timestamp: [Number(url.searchParams.get("period1"))],
           indicators: { quote: [{ close: [42], volume: [100] }] } }] } });
       }
-      if (url.pathname.includes("timeseries/") && url.searchParams.get("type")?.includes("annualNetIncome")) {
-        const obs = [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 123 } }];
-        return Response.json({ timeseries: { result: [{ annualTotalRevenue: obs, EQT07_12M: obs }] } });
+      if (url.pathname.includes("timeseries/") && /(?:annualTotalRevenue|EQT07_3M|EQT07_12M)/.test(url.searchParams.get("type"))) {
+        const symbol = decodeURIComponent(url.pathname.split("/").pop());
+        const obs = [{ asOfDate: "2025-12-31", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 123 } }];
+        const result = url.searchParams.get("type").split(",").map(type => ({
+          meta: { symbol: [symbol], type: [type] },
+          [type]: type === "annualTotalRevenue" ? obs : /^EQT07_(3M|12M)$/.test(type) ?
+            [{ ...obs[0], periodType: type.split("_")[1], restatedValue: { raw: 123 } }] : [],
+        }));
+        return Response.json({ timeseries: { result } });
       }
       return new Response("restricted", { status: 403 });
     };
