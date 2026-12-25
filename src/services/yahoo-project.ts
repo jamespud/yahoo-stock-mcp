@@ -751,7 +751,7 @@ async function projectCapture(
       dataset: capture.dataset, scopeKey: capture.scopeKey, variant: capture.variant,
       request: { method: capture.method, host: capture.host, path: capture.path, query: capture.query },
     });
-    const reason = businessError(task, capture);
+    const reason = businessError(task, capture, data);
     if (reason) throw new Error(reason);
   }
   if (financial) return collectFinancials(db, runId, data, capture, ambiguous, groups);

@@ -3,7 +3,8 @@ import { sqliteDatabase } from "../storage/sqlite.js";
 import { currentCatalog, keysDue, pinnedKeys, registrySummary, type TemplateEvidence } from "../storage/yahoo-registry.js";
 import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-template-parser.js";
 import { readSeriesPage, retryOmissions } from "./yahoo-backfill.js";
-import { businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
+import { decodeScreenJson } from "../providers/yahoo-criteria.js";
+import { readJson, businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
 import { marketSessions, recordSessions, scopeRefresh, sessionAt, type Refresh } from "./yahoo-refresh-clock.js";
 import { backgroundTurn, nextDispatch, recordDispatch, streamDeadline } from "./yahoo-scheduler.js";
 import { listingMarket, screenPage, searchPage } from "./yahoo-pages.js";
@@ -130,7 +131,7 @@ export interface RunYahooOptions {
 }
 
 // Use the same response-driven expansions for dispatch and the dry-run bound.
-const responseChildren = new Map<string, (task: YahooTask, capture: Capture) => YahooTask[]>([
+const responseChildren = new Map<string, (task: YahooTask, data: any) => YahooTask[]>([
   ["calendar", calendarChildren],
   ["taxonomy", taxonomyChildren],
   ["options", optionExpiryChildren],
@@ -325,15 +326,6 @@ function taskFromCandidate(
   });
 }
 
-function jsonOf(capture: Capture): any | null {
-  if (!capture.bodyText) return null;
-  try {
-    return JSON.parse(capture.bodyText);
-  } catch {
-    return null;
-  }
-}
-
 function findIndustryKeys(value: unknown, out = new Set<string>()): Set<string> {
   if (!value || typeof value !== "object") return out;
   if (Array.isArray(value)) {
@@ -361,9 +353,8 @@ function rootSymbolFromTask(task: YahooTask): string | null {
   return m ? m[1] : null;
 }
 
-function optionExpiryChildren(task: YahooTask, capture: Capture): YahooTask[] {
+function optionExpiryChildren(task: YahooTask, data: any): YahooTask[] {
   if (task.variant !== "root") return [];
-  const data = jsonOf(capture);
   const result = data?.optionChain?.result?.[0];
   if (!result) return [];
   const listed = new Set<number>((result.options ?? []).map((o: any) => Number(o.expirationDate)).filter(Number.isFinite));
@@ -387,8 +378,7 @@ function optionExpiryChildren(task: YahooTask, capture: Capture): YahooTask[] {
   return out;
 }
 
-function calendarChildren(task: YahooTask, capture: Capture): YahooTask[] {
-  const data = jsonOf(capture);
+function calendarChildren(task: YahooTask, data: any): YahooTask[] {
   const rows = data?.finance?.result?.[0]?.documents?.[0]?.rows ?? data?.finance?.result?.[0]?.rows ?? [];
   const body = (task.request.body ?? {}) as any;
   const offset = Number(body.offset ?? 0);
@@ -439,8 +429,8 @@ function universeSeedChildren(
 
 // An L1 quote addresses a symbol, not a listing. Resolve against this run's
 // frozen directory (or its pinned close-refresh version), never today's head.
-function universeQuoteError(db: any, runId: string, market: string, prior: string | undefined, capture: Capture) {
-  const row = jsonOf(capture)?.quoteResponse?.result?.[0];
+function universeQuoteError(db: any, runId: string, market: string, prior: string | undefined, capture: Capture, data: any) {
+  const row = data?.quoteResponse?.result?.[0];
   const symbol = capture.scopeKey.slice(7).toUpperCase();
   const members = db.prepare(`SELECT market,exchange,asset FROM yahoo_members
     WHERE version_id=COALESCE((SELECT id FROM yahoo_member_versions
@@ -456,9 +446,8 @@ function universeQuoteError(db: any, runId: string, market: string, prior: strin
   return null;
 }
 
-function taxonomyChildren(task: YahooTask, capture: Capture): YahooTask[] {
+function taxonomyChildren(task: YahooTask, data: any): YahooTask[] {
   if (!task.request.path.startsWith("/v1/finance/sectors/")) return [];
-  const data = jsonOf(capture);
   const keys = findIndustryKeys(data);
   const out: YahooTask[] = [];
   for (const key of keys) {
@@ -486,8 +475,7 @@ function transportStatus(capture: Capture): TaskStatus {
   return "failed";
 }
 
-function errorFromBody(capture: Capture): { code?: string; description?: string } | null {
-  const data = jsonOf(capture);
+function errorFromBody(data: any): { code?: string; description?: string } | null {
   if (!data || typeof data !== "object") return null;
   const candidates = [
     data.chart?.error,
@@ -1003,7 +991,9 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     const captureStatus: number = capture.status;
-    const apiError = captureStatus === 200 ? errorFromBody(capture) : null;
+    const data = captureStatus < 200 || captureStatus >= 300 ? null :
+      task.dataset === "screener" ? decodeScreenJson(capture.bodyText) : readJson(capture.bodyText);
+    const apiError = captureStatus === 200 ? errorFromBody(data) : null;
     let status: TaskStatus;
     let terminal: string;
     let issue: string | null = null;
@@ -1067,8 +1057,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       }
     } else if (status === "complete") {
       const market = manifest.universe?.[0];
-      const reason = businessError(task,capture) ?? (task.dataset === "quote" && market
-        ? universeQuoteError(db, runId, market, refresh?.versions[market], capture) : null);
+      const reason = businessError(task, capture, data) ?? (task.dataset === "quote" && market
+        ? universeQuoteError(db, runId, market, refresh?.versions[market], capture, data) : null);
       if (reason) {
         status = reason === "no in-window bars" || task.dataset === "dynamic" ? "limited" : "failed";
         terminal = "invalid-business-data";
@@ -1104,7 +1094,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     let onCommit: (() => void) | undefined;
     if (status === "complete") {
       if (task.dataset === "market" && task.variant === "time") {
-        const sessions = marketSessions(inferredRegion.toUpperCase(), jsonOf(capture));
+        const sessions = marketSessions(inferredRegion.toUpperCase(), data);
         if (!sessions.length && refresh) {
           status = "limited";
           issue = "missing verified market session, close refresh unavailable";
@@ -1113,17 +1103,17 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           onCommit = () => recordSessions(db, sessions, now());
         }
       }
-      if (light && task.dataset === "options" && !jsonOf(capture)?.optionChain?.result?.[0]?.options?.length) {
+      if (light && task.dataset === "options" && !data?.optionChain?.result?.[0]?.options?.length) {
         status = "limited";
         terminal = "missing-expiry";
         issue = "missing near-term option chain";
       }
       const expand = responseChildren.get(task.dataset);
-      if (expand && !(light && task.dataset === "options")) children.push(...expand(task, capture));
+      if (expand && !(light && task.dataset === "options")) children.push(...expand(task, data));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = task.dataset === "screener"
-          ? await screenPage(runId, task, capture.bodyText, capture.digest, capture.fetchedAt)
-          : await searchPage(runId, task, jsonOf(capture));
+          ? await screenPage(runId, task, data, capture.digest, capture.fetchedAt)
+          : await searchPage(runId, task, data);
         const directory = /^(retry:)?custom:region:/.test(task.variant);
         if (task.dataset === "screener") {
           onCommit = () => {

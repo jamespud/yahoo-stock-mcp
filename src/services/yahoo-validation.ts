@@ -96,10 +96,7 @@ export async function revenueGap(runId: string, task: YahooTask, page: SeriesPag
   return missing.length ? symbol + " missing revenue: " + missing.join(", ") : null;
 }
 
-function parse(capture: Capture) {
-  return readJson(capture.bodyText);
-}
-function readJson(text: string) {
+export function readJson(text: string) {
   try {
     return JSON.parse(text);
   } catch {
@@ -199,8 +196,7 @@ function hasBusinessValue(value: unknown): boolean {
   );
 }
 
-export function businessError(task: YahooTask, capture: Capture): string | null {
-  const data = parse(capture);
+export function businessError(task: YahooTask, capture: Capture, data = readJson(capture.bodyText)): string | null {
   const symbol = task.scopeKey.slice(7).toUpperCase();
   const matches = (row: any) => typeof row?.symbol === "string" && row.symbol.toUpperCase() === symbol;
   const invalid = `empty, malformed or mismatched ${task.dataset} response for ${task.scopeKey} ${task.variant}`;
