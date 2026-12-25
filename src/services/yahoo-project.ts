@@ -4,12 +4,13 @@ import type { SqliteConnection } from "../storage/database.js";
 import { withSqliteTransaction } from "../storage/sqlite.js";
 import { freezeInput, type InputManifest } from "../storage/yahoo-input.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
-import { YAHOO_CHART_INTERVALS } from "../providers/yahoo-catalog.js";
+import { isDiagnostic, YAHOO_CHART_INTERVALS } from "../providers/yahoo-catalog.js";
 import { makeTask, type Capture } from "../providers/yahoo-contracts.js";
 import { matchesDataId, seriesIdentity } from "../providers/yahoo-observations.js";
 import { isValidIsoDate } from "../validation.js";
 import { businessError } from "./yahoo-validation.js";
-import { readVersions, recordVersion } from "./yahoo-quality.js";
+import { parseSeriesBody, seriesEntityKey, seriesValueText } from "./yahoo-backfill.js";
+import { captureSource, readVersions, recordVersion } from "./yahoo-quality.js";
 import {
   classifyYahooFinancialStatement,
   parseYahooFundamentalsResponse,
@@ -38,46 +39,76 @@ function numericText(value: unknown): string | null {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : null;
 }
 
-function ensureInstrument(db: SqliteConnection["db"], symbol: string, profile: Record<string, any> = {}): number {
-  const normalized = symbol.trim().toUpperCase();
-  const existing = db.prepare(
-    "SELECT id FROM instruments WHERE symbol = ? OR yahoo_symbol = ? ORDER BY CASE WHEN symbol = ? THEN 0 ELSE 1 END LIMIT 1"
-  ).get(normalized, normalized, normalized) as any;
-  if (existing) {
-    if (profile.longName || profile.shortName || profile.currency || profile.fullExchangeName) {
-      db.prepare(
-        `UPDATE instruments SET
-           name = COALESCE(?, name), currency = COALESCE(?, currency),
-           exchange = COALESCE(?, exchange), yahoo_symbol = COALESCE(?, yahoo_symbol),
-           updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`
-      ).run(
-        profile.longName ?? profile.shortName ?? profile.name ?? null,
-        profile.currency ?? null,
-        profile.fullExchangeName ?? profile.exchange ?? null,
-        normalized,
-        existing.id
-      );
+type InstrumentWriter = (symbol: string, profile?: Record<string, any>) => number;
+
+function bindInstruments(
+  db: SqliteConnection["db"], scopes: Set<string>, expectedInstrumentId?: number
+): InstrumentWriter {
+  // A local ticker is a Yahoo identifier only when it has no override.
+  // Keep both indexed lookups and the columns' NOCASE comparison.
+  const lookup = db.prepare(`
+    SELECT id FROM instruments
+    WHERE yahoo_symbol = ? OR (symbol = ? AND (yahoo_symbol IS NULL OR yahoo_symbol = ''))
+    LIMIT 2`);
+  const occupied = db.prepare("SELECT 1 FROM instruments WHERE symbol = ?");
+  function resolve(symbol: string, expected?: number) {
+    const matches = lookup.all(symbol, symbol);
+    if (matches.length > 1) throw new Error(`ambiguous Yahoo mapping for ${symbol}`);
+    const id = matches.length ? Number(matches[0].id) : undefined;
+    if (expected !== undefined && id !== expected) {
+      throw new Error(`Yahoo mapping mismatch for ${symbol}: expected instrument ${expected}, found ${id ?? "none"}`);
     }
-    return Number(existing.id);
+    if (id === undefined && occupied.get(symbol)) {
+      throw new Error(`Yahoo mapping conflict: local symbol ${symbol} tracks a different Yahoo symbol`);
+    }
+    return id;
   }
-  const inserted = db.prepare(
-    `INSERT INTO instruments(symbol,name,exchange,currency,yahoo_symbol)
-     VALUES (?,?,?,?,?)`
-  ).run(
-    normalized,
-    profile.longName ?? profile.shortName ?? profile.name ?? normalized,
-    profile.fullExchangeName ?? profile.exchange ?? null,
-    profile.currency ?? null,
-    normalized
-  );
-  return Number(inserted.lastInsertRowid);
+
+  // Check the whole selection before writing, then recheck inside each
+  // transaction after asynchronous body reads, including deferred statements.
+  const targets = new Map<string, number | undefined>();
+  for (const scope of scopes) {
+    if (!scope.startsWith("symbol:")) {
+      if (expectedInstrumentId !== undefined) throw new Error(`Yahoo mapping mismatch for ${scope}`);
+      continue;
+    }
+    const symbol = scope.slice(7).toUpperCase();
+    targets.set(symbol, resolve(symbol, expectedInstrumentId));
+  }
+
+  return (symbol, profile = {}) => {
+    const normalized = symbol.trim().toUpperCase();
+    if (!targets.has(normalized)) throw new Error(`unexpected Yahoo symbol ${normalized}`);
+    const id = resolve(normalized, targets.get(normalized));
+    const name = profile.longName ?? profile.shortName ?? profile.name ?? null;
+    const exchange = profile.fullExchangeName ?? profile.exchange ?? null;
+    const currency = profile.currency ?? null;
+    if (id !== undefined) {
+      if (name || currency || exchange) {
+        db.prepare(
+          `UPDATE instruments SET
+             name = COALESCE(?, name), currency = COALESCE(?, currency),
+             exchange = COALESCE(?, exchange), updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        ).run(name, currency, exchange, id);
+      }
+      targets.set(normalized, id);
+      return id;
+    }
+    const inserted = db.prepare(
+      `INSERT INTO instruments(symbol,name,exchange,currency,yahoo_symbol)
+       VALUES (?,?,?,?,?)`
+    ).run(normalized, name ?? normalized, exchange, currency, normalized);
+    const created = Number(inserted.lastInsertRowid);
+    targets.set(normalized, created);
+    return created;
+  };
 }
 
-function projectQuote(db: SqliteConnection["db"], data: any): boolean {
+function projectQuote(db: SqliteConnection["db"], data: any, instrument: InstrumentWriter): boolean {
   const quote = data?.quoteResponse?.result?.[0];
   if (!quote || typeof quote.symbol !== "string" || !quote.symbol.trim()) return false;
-  const id = ensureInstrument(db, quote.symbol, {
+  const id = instrument(quote.symbol, {
     longName: quote.longName,
     shortName: quote.shortName,
     currency: quote.currency,
@@ -91,14 +122,14 @@ function projectQuote(db: SqliteConnection["db"], data: any): boolean {
   return true;
 }
 
-function projectSummary(db: SqliteConnection["db"], data: any, capture: Capture): boolean {
+function projectSummary(db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter): boolean {
   const result = data?.quoteSummary?.result?.[0];
   const symbol = result?.price?.symbol ?? result?.quoteType?.symbol;
   if (typeof symbol !== "string" || !symbol.trim()) return false;
   if (symbol.toUpperCase() !== capture.scopeKey.slice(7).toUpperCase()) return false;
   if (result.quoteType?.symbol != null && result.quoteType.symbol.toUpperCase() !== symbol.toUpperCase()) return false;
   const profile = result?.assetProfile ?? {};
-  const id = ensureInstrument(db, symbol, {
+  const id = instrument(symbol, {
     longName: result?.price?.longName,
     shortName: result?.price?.shortName,
     currency: result?.price?.currency,
@@ -284,8 +315,20 @@ function timeWindow(query: Capture["query"]) {
   return { start, end };
 }
 
-function projectFinancials(
-  db: SqliteConnection["db"], data: any, capture: Capture, ambiguous: ReadonlySet<string>
+interface StatementObservation {
+  field: ReturnType<typeof parseYahooFundamentalsResponse>[number];
+  symbol: string;
+  observedAt: number;
+  value: string;
+  source: ReturnType<typeof captureSource>;
+  seriesKey: string;
+}
+
+type StatementGroups = Map<string, StatementObservation[]>;
+
+function collectFinancials(
+  db: SqliteConnection["db"], runId: string, data: any, capture: Capture,
+  ambiguous: ReadonlySet<string>, groups: StatementGroups
 ): boolean | null {
   const { start, end } = timeWindow(capture.query);
   const types = String(capture.query.type ?? "").split(",").filter(Boolean);
@@ -294,7 +337,10 @@ function projectFinancials(
   const supported = types.filter(type => !ambiguous.has(type) && classifyYahooFinancialStatement(type));
   if (!supported.length) return null;
   const symbol = capture.scopeKey.slice(7).toUpperCase();
-  const results = [];
+  const source = captureSource(db, runId, capture.id);
+  const observedAt = Date.parse(capture.fetchedAt);
+  let matched = false;
+  const candidates: StatementObservation[] = [];
   for (const row of data.timeseries.result) {
     for (const type of supported) {
       if (!seriesIdentity(row, symbol, type) || !Array.isArray(row[type])) continue;
@@ -308,14 +354,35 @@ function projectFinancials(
         const time = Date.parse(item.asOfDate) / 1000;
         return time >= start && time < end;
       });
-      results.push({ meta: row.meta, [type]: items });
+      matched = true;
+      // Parse separately so conflicting totals are retained for audit,
+      // and precision comes from the very item that produced this field.
+      for (const item of items) {
+        const single = { timeseries: { result: [{ meta: row.meta, [type]: [item] }] } };
+        for (const field of parseYahooFundamentalsResponse(single, [type], end)) {
+          if (!Number.isFinite(field.value) || field.currency === "UNKNOWN") continue;
+          const raw = field.valueBasis === "restated" ? item.restatedValue : item.reportedValue;
+          const period = item.periodType ?? (type.startsWith("annual") ? "12M" : "3M");
+          const seriesKey = seriesEntityKey(symbol, capture.path, type, item.asOfDate, period,
+            field.currency, field.valueBasis ?? "reported", item.unit);
+          candidates.push({ field, symbol, observedAt, value: seriesValueText(raw), source, seriesKey });
+        }
+      }
     }
   }
-  if (!results.length) return false;
-  const fields = parseYahooFundamentalsResponse({ timeseries: { result: results } }, supported, end)
-    .filter(field => Number.isFinite(field.value) && field.currency !== "UNKNOWN");
-  if (!fields.length) return null;
-  const instrumentId = ensureInstrument(db, symbol);
+  if (!matched) return false;
+  for (const candidate of candidates) {
+    const { field } = candidate;
+    const key = [symbol, field.statementType, field.periodType, field.periodEnd, field.fieldName,
+      field.valueBasis ?? "reported", field.currency].join("|");
+    const group = groups.get(key) ?? [];
+    group.push(candidate);
+    groups.set(key, group);
+  }
+  return candidates.length ? true : null;
+}
+
+function writeFinancials(db: SqliteConnection["db"], groups: StatementGroups, gaps: string[], instrument: InstrumentWriter) {
   const keep = priorityReplaceClause(config.primaryProvider, "financial_statements", ["value", "currency", "value_basis"]);
   const stmt = db.prepare(
     `INSERT INTO financial_statements
@@ -323,40 +390,48 @@ function projectFinancials(
      VALUES (?,?,?,?,?,?,?,?,?)
      ON CONFLICT(instrument_id,statement_type,period_type,period_end,field_name) DO UPDATE SET ${keep.sql}`
   );
-  const observedAt = Date.parse(capture.fetchedAt);
-  for (const field of fields) {
-    const valueText = String(field.value);
-    // Legacy statement keys only read reportedValue.raw.
-    const basis = field.valueBasis ?? "reported";
-    const entityKey = [symbol, field.statementType, field.periodType, field.periodEnd, field.fieldName, basis, field.currency].join("|");
-    const existing = readVersions(db, entityKey);
-    const sameTime = existing.some((version) => version.observedAt === observedAt && version.value !== valueText);
-    recordVersion(db, {
-      entityKey,
-      observedAt,
-      availableAt: observedAt,
-      revision: capture.digest,
-      value: valueText,
-      flags: field.valueBasis === "unknown" ? ["unverified"] : [],
-    });
-    if (sameTime || existing.some(version => version.observedAt > observedAt)) continue;
-    stmt.run(
-      instrumentId,
-      field.statementType,
-      field.periodType,
-      field.periodEnd,
-      field.fieldName,
-      valueText,
-      field.currency,
-      "yahoo",
-      basis,
-      ...keep.params
-    );
+  // Finish the ledger for the entire run before any standard value is
+  // written. Overlapping pages may disagree even at different fetch times.
+  const accepted: StatementObservation[] = [];
+  for (const [entityKey, group] of groups) {
+    for (const { field, observedAt, value, source, seriesKey } of group) {
+      // A single-capture replay may only see one side of a known conflict,
+      // and earlier archive-only runs need not have a standard projection.
+      const history = readVersions(db, seriesKey);
+      const evidence = history.find(v => v.observedAt === observedAt && v.value === value &&
+        v.source?.runId === source.runId && v.source.captureId === source.captureId &&
+        v.source.digest === source.digest && v.source.seq === source.seq);
+      const flags = [...(evidence?.flags ?? [])];
+      if (field.valueBasis === "unknown" || (!evidence && history.length)) flags.push("unverified");
+      recordVersion(db, {
+        entityKey, source, projection: true, observedAt, value, flags,
+        availableAt: evidence ? evidence.availableAt : observedAt,
+        revision: evidence?.revision,
+      });
+    }
+    const versions = readVersions(db, entityKey);
+    const current = versions.filter(v => v.source?.runId === group[0].source.runId);
+    if (current.some(v => v.flags.includes("conflict"))) {
+      gaps.push("financial conflict: " + entityKey);
+      continue;
+    }
+    const latest = group.reduce((a, b) => a.observedAt >= b.observedAt ? a : b);
+    if (versions.some(v => v.observedAt > latest.observedAt)) continue;
+    if (current.some(v => v.availableAt === null || v.flags.includes("unconfirmed") || v.flags.includes("unverified"))) {
+      gaps.push("unconfirmed financial observation: " + entityKey);
+      continue;
+    }
+    accepted.push(latest);
   }
-  return true;
+  // Preserve the standard parser's preference for reported revenue.
+  accepted.sort((a, b) => Number(a.field.valueBasis === "reported") - Number(b.field.valueBasis === "reported"));
+  for (const { field, symbol, value } of accepted) {
+    stmt.run(instrument(symbol), field.statementType, field.periodType, field.periodEnd,
+      field.fieldName, value, field.currency, "yahoo", field.valueBasis ?? "reported", ...keep.params);
+  }
 }
 
-function projectChart(db: SqliteConnection["db"], data: any, capture: Capture): boolean | null {
+function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter): boolean | null {
   const { interval } = capture.query;
   if (!YAHOO_CHART_INTERVALS.some(value => value === interval)) return false;
   // Multi-day aggregates have no interval key in daily_bars. Keep them in the archive.
@@ -387,7 +462,7 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture): 
     const high = numericText(quotes.high?.[i]);
     const low = numericText(quotes.low?.[i]);
     const volume = Number.isSafeInteger(quotes.volume?.[i]) && quotes.volume[i] >= 0 ? quotes.volume[i] : null;
-    instrumentId ??= ensureInstrument(db, result.meta.symbol, { currency: result.meta.currency });
+    instrumentId ??= instrument(result.meta.symbol, { currency: result.meta.currency });
     if (daily) {
       insert.run(instrumentId, iso.slice(0, 10), open, high, low, close, numericText(adj?.[i]), volume);
     } else {
@@ -406,11 +481,11 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture): 
   return true;
 }
 
-function projectOptions(db: SqliteConnection["db"], data: any): boolean | null {
+function projectOptions(db: SqliteConnection["db"], data: any, instrument: InstrumentWriter): boolean | null {
   const result = data.optionChain.result[0];
   if (!result.options.length) return null;
   const symbol = result.underlyingSymbol;
-  const instrumentId = ensureInstrument(db, symbol);
+  const instrumentId = instrument(symbol);
   for (const chain of result.options) {
     const expiration = new Date(Number(chain.expirationDate) * 1000).toISOString().slice(0, 10);
     for (const [optionType, legs] of [["CALL", chain.calls], ["PUT", chain.puts]] as const) {
@@ -447,12 +522,12 @@ function projectOptions(db: SqliteConnection["db"], data: any): boolean | null {
   return true;
 }
 
-function projectNews(db: SqliteConnection["db"], data: any, capture: Capture): boolean | null {
+function projectNews(db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter): boolean | null {
   if (!Array.isArray(data?.news) || !data.news.length) return null;
   const news = data.news.filter((item: any) => typeof item?.title === "string" && item.title.trim());
   if (!news.length) return false;
   const symbol = capture.scopeKey.startsWith("symbol:") ? capture.scopeKey.slice(7).toUpperCase() : null;
-  const instrumentId = symbol ? ensureInstrument(db, symbol) : null;
+  const instrumentId = symbol ? instrument(symbol) : null;
   for (const item of news) {
     const title = item.title.trim();
     const link = typeof item?.link === "string" ? item.link : null;
@@ -473,11 +548,13 @@ function projectNews(db: SqliteConnection["db"], data: any, capture: Capture): b
 
 // A null result means this archive item has no representation in the standard tables.
 async function projectCapture(
-  db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>
+  db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>,
+  groups: StatementGroups, instrument: InstrumentWriter
 ): Promise<boolean | null> {
   if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete")) return false;
   const bodyText = (await readCaptureBody(db, runId, row.id)).toString("utf8");
-  const data = JSON.parse(bodyText);
+  const financial = row.dataset === "series" || row.dataset === "statements";
+  const data = financial ? parseSeriesBody(bodyText) : JSON.parse(bodyText);
   if (!data || data.error || data.finance?.error || data.chart?.error || data.quoteResponse?.error ||
       data.quoteSummary?.error || data.optionChain?.error || data.timeseries?.error) return false;
   const capture: Capture = {
@@ -498,15 +575,14 @@ async function projectCapture(
     const reason = businessError(task, capture);
     if (reason) throw new Error(reason);
   }
+  if (financial) return collectFinancials(db, runId, data, capture, ambiguous, groups);
   return withSqliteTransaction(db, () => {
     switch (capture.dataset) {
-      case "quote": return projectQuote(db, data);
-      case "summary": return projectSummary(db, data, capture);
-      case "chart": return projectChart(db, data, capture);
-      case "options": return projectOptions(db, data);
-      case "search": return projectNews(db, data, capture);
-      case "series":
-      case "statements": return projectFinancials(db, data, capture, ambiguous);
+      case "quote": return projectQuote(db, data, instrument);
+      case "summary": return projectSummary(db, data, capture, instrument);
+      case "chart": return projectChart(db, data, capture, instrument);
+      case "options": return projectOptions(db, data, instrument);
+      case "search": return projectNews(db, data, capture, instrument);
       default: return null;
     }
   });
@@ -538,10 +614,12 @@ function projectionInputs(db: SqliteConnection["db"], runId: string, scopeId: st
       `SELECT id FROM yahoo_member_versions WHERE run_id=? AND (scope_key=? OR (scope_key='members' AND matched>0))
        ORDER BY scope_key=? DESC, created_at DESC, rowid DESC LIMIT 1`
     ).get(runId, scopeId, scopeId);
-    if (version) {
+    const clock = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
+    const pinned = JSON.parse(String(clock?.calendar_json ?? "{}")).refresh?.versions?.[market];
+    if (version || pinned) {
       return db.prepare(select + ` AND c.scope_key IN (
         SELECT 'symbol:' || symbol FROM yahoo_members WHERE version_id=? AND market=? AND asset='EQUITY'
-      ) ORDER BY c.rowid`).all(runId, version.id, market);
+      ) ORDER BY c.rowid`).all(runId, version?.id ?? pinned, market);
     }
     // Older directories may only have the explicit symbol-seed task lineage.
     return db.prepare(select + ` AND c.scope_key IN (
@@ -554,29 +632,47 @@ function projectionInputs(db: SqliteConnection["db"], runId: string, scopeId: st
   return db.prepare(select + " AND c.scope_key=? ORDER BY c.rowid").all(runId, scopeId);
 }
 
-export async function project(db: SqliteConnection["db"], runId: string, scopeId: string): Promise<ProjectionResult> {
+export async function project(
+  db: SqliteConnection["db"], runId: string, scopeId: string, expectedInstrumentId?: number
+): Promise<ProjectionResult> {
   const captures = projectionInputs(db, runId, scopeId);
   if (!captures.length) {
     return { id: scopeId, status: "failed", required: true, reasons: [`missing Yahoo input object: ${runId}/${scopeId}`] };
+  }
+  let instrument: InstrumentWriter;
+  try {
+    instrument = bindInstruments(db, new Set(captures.map(row => String(row.scope_key))), expectedInstrumentId);
+  } catch (error) {
+    return { id: scopeId, status: "failed", required: true, reasons: [error instanceof Error ? error.message : String(error)] };
   }
   const ambiguous = new Set(db.prepare(
     "SELECT series_key FROM yahoo_field_mappings WHERE run_id=? AND ambiguous=1"
   ).all(runId).map(row => String(row.series_key)));
   const failures: string[] = [];
+  const manifest = JSON.parse(String(db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(runId)?.manifest_json ?? "{}"));
   const gaps: string[] = [];
+  const groups: StatementGroups = new Map();
   let projected = false;
   for (const capture of captures) {
     const label = `${capture.dataset} capture ${capture.id}`;
     if (capture.task_status === "restricted" || capture.task_status === "limited") {
-      gaps.push(`${capture.task_status} ${label}`);
+      if (!isDiagnostic(manifest, String(capture.dataset), String(capture.variant), JSON.parse(String(capture.query_json)).type))
+        gaps.push(`${capture.task_status} ${label}`);
       continue;
     }
     try {
-      const result = await projectCapture(db, runId, capture, ambiguous);
+      const result = await projectCapture(db, runId, capture, ambiguous, groups, instrument);
       if (result === false) failures.push(`invalid ${label}`);
       if (result === true) projected = true;
     } catch (error: any) {
       failures.push(`${label}: ${error?.message ?? error}`);
+    }
+  }
+  if (groups.size) {
+    try {
+      withSqliteTransaction(db, () => writeFinancials(db, groups, gaps, instrument));
+    } catch (error: any) {
+      failures.push("financial projection: " + (error?.message ?? error));
     }
   }
   if (!projected && !failures.length && !gaps.length) gaps.push("no standard business data to project");

@@ -8,6 +8,16 @@ export interface InputObjectRef {
   digest: string;
   seq: number;
   dataset: string;
+  metadata?: {
+    scopeKey: string;
+    variant: string;
+    httpStatus: number;
+    fetchedAt: string;
+    queryJson: string;
+    path: string;
+    taskStatus: string | null;
+    error: string | null;
+  };
 }
 
 export interface InputMemberRef {
@@ -34,6 +44,10 @@ export interface InputQualityRef {
 }
 
 export interface InputVersionRef {
+  runId: string;
+  captureId: string;
+  digest: string;
+  seq: number;
   id: string;
   entityKey: string;
   observedAt: number;
@@ -113,13 +127,20 @@ function libraryIdFor(db: SqliteConnection["db"]): string {
 
 export function freezeInput(db: SqliteConnection["db"], runIds: string[]): InputManifest {
   if (!runIds.length) throw new Error("cannot freeze an empty Yahoo input manifest");
+  // Read the capture, ledger, and watermarks in the same snapshot we publish.
+  return withSqliteTransaction(db, () => freezeSnapshot(db, [...new Set(runIds)]));
+}
+
+function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputManifest {
   const objects: InputObjectRef[] = [];
   const watermarks = new Map<string, { scopeKey: string; dataset: string; through: number }>();
   for (const runId of runIds) {
     const rows = db.prepare(
-      `SELECT r.capture_id,r.object_digest,r.commit_index,c.dataset
+      `SELECT r.capture_id,r.object_digest,r.commit_index,c.dataset,c.scope_key,c.variant,c.http_status,
+              c.fetched_at,c.query_json,c.path,c.error,t.status AS task_status
        FROM yahoo_capture_refs r
        JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
+       LEFT JOIN yahoo_tasks t ON t.run_id = c.run_id AND t.task_key = c.task_key
        JOIN yahoo_objects o ON o.digest = r.object_digest
        WHERE r.run_id = ? AND c.http_status >= 200 AND c.http_status < 300 AND o.kind IN ('body','empty')
        ORDER BY r.commit_index`
@@ -127,15 +148,24 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     for (const row of rows) {
       const dataset = String(row.dataset ?? "unknown");
       const seq = Number(row.commit_index);
+      const scopeKey = String(row.scope_key);
       objects.push({
         captureId: String(row.capture_id),
         runId,
         digest: String(row.object_digest),
         seq,
         dataset,
+        metadata: {
+          scopeKey,
+          variant: String(row.variant),
+          httpStatus: Number(row.http_status),
+          fetchedAt: String(row.fetched_at),
+          queryJson: String(row.query_json),
+          path: String(row.path),
+          taskStatus: row.task_status == null ? null : String(row.task_status),
+          error: row.error == null ? null : String(row.error),
+        },
       });
-      const capture = db.prepare("SELECT scope_key FROM yahoo_captures WHERE run_id = ? AND id = ?").get(runId, row.capture_id) as any;
-      const scopeKey = String(capture?.scope_key ?? "unknown");
       const key = `${scopeKey}\u0000${dataset}`;
       const prior = watermarks.get(key);
       if (!prior || prior.through < seq) watermarks.set(key, { scopeKey, dataset, through: seq });
@@ -148,8 +178,11 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
       `SELECT m.version_id,m.id,m.symbol,m.market,m.exchange,m.asset,m.first_seen,m.valid_until,v.created_at
        FROM yahoo_members m JOIN yahoo_member_versions v ON v.id = m.version_id
        WHERE v.run_id IN (${placeholders})
+          OR v.id IN (SELECT j.value FROM yahoo_runs r, json_each(r.calendar_json,'$.refresh.versions') j
+            WHERE r.id IN (${placeholders}) AND NOT EXISTS (
+              SELECT 1 FROM yahoo_member_versions cur WHERE cur.run_id=r.id AND cur.scope_key='universe:'||j.key))
        ORDER BY m.market,m.id`
-    ).all(...runIds);
+    ).all(...runIds,...runIds);
     for (const row of memberRows as any[]) {
       const firstSeen = Number(row.first_seen);
       const observedAt = Date.parse(String(row.created_at));
@@ -183,28 +216,28 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
         historyEnd: row.history_end == null ? null : Number(row.history_end),
       }))
     : [];
-  const versions: InputVersionRef[] = runIds.length
-    ? (db.prepare(
-        `SELECT DISTINCT v.id,v.entity_key,v.observed_at,v.available_at,v.revision,v.value_text,v.flags_json
-         FROM yahoo_versions v
-         JOIN (
-           SELECT DISTINCT o.symbol || '|' || c.path || '|' || o.series_key || '|' || o.as_of_date || '|' ||
-                           o.period || '|' || o.currency || '|' || o.basis AS entity_key
-           FROM yahoo_observations o
-           JOIN yahoo_captures c ON c.run_id = o.run_id AND c.id = o.capture_id
-           WHERE o.run_id IN (${placeholders})
-         ) k ON k.entity_key = v.entity_key
-         ORDER BY v.id`
-      ).all(...runIds) as any[]).map((row) => ({
-        id: String(row.id),
-        entityKey: String(row.entity_key),
-        observedAt: Number(row.observed_at),
-        availableAt: row.available_at == null ? null : Number(row.available_at),
-        revision: row.revision == null ? null : String(row.revision),
-        valueText: row.value_text == null ? null : String(row.value_text),
-        flags: JSON.parse(String(row.flags_json ?? "[]")),
-      }))
-    : [];
+  const versions: InputVersionRef[] = db.prepare(
+    `SELECT v.*,c.fetched_at FROM yahoo_versions v
+     JOIN yahoo_capture_refs r ON r.run_id = v.run_id AND r.capture_id = v.capture_id
+       AND r.object_digest = v.object_digest AND r.commit_index = v.commit_index
+     JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
+     JOIN yahoo_objects o ON o.digest = r.object_digest
+     WHERE r.run_id IN (${placeholders}) AND c.http_status BETWEEN 200 AND 299
+       AND v.is_projection = 0 AND c.dataset IN ('series','statements') AND o.kind IN ('body','empty')
+     ORDER BY v.id`
+  ).all(...runIds).filter(row => Date.parse(String(row.fetched_at)) === Number(row.observed_at)).map(row => ({
+    id: String(row.id),
+    runId: String(row.run_id),
+    captureId: String(row.capture_id),
+    digest: String(row.object_digest),
+    seq: Number(row.commit_index),
+    entityKey: String(row.entity_key),
+    observedAt: Number(row.observed_at),
+    availableAt: row.available_at == null ? null : Number(row.available_at),
+    revision: row.revision == null ? null : String(row.revision),
+    valueText: row.value_text == null ? null : String(row.value_text),
+    flags: JSON.parse(String(row.flags_json)),
+  }));
   const standard: InputStandardRef[] = runIds.length
     ? (db.prepare(
         `SELECT run_id,instrument_id,symbol,full_sync,intraday,status
@@ -238,40 +271,39 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     standard,
     watermarks: [...watermarks.values()].sort((a, b) => compareText(a.scopeKey, b.scopeKey) || compareText(a.dataset, b.dataset)),
   };
-  withSqliteTransaction(db, () => {
+  db.prepare(
+    `INSERT OR IGNORE INTO yahoo_inputs
+     (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,
+      members_json,quality_json,versions_json,standard_json)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+  ).run(
+    id,
+    libraryId,
+    through,
+    manifest.schema,
+    JSON.stringify(manifest.runIds),
+    manifest.calendarVersion,
+    manifest.parserVersion,
+    manifest.mappingVersion,
+    new Date().toISOString(),
+    JSON.stringify(manifest.members),
+    JSON.stringify(manifest.quality),
+    JSON.stringify(manifest.versions),
+    JSON.stringify(manifest.standard)
+  );
+  for (const watermark of manifest.watermarks ?? []) {
     db.prepare(
-      `INSERT OR IGNORE INTO yahoo_inputs
-       (id,library_id,through,schema,run_ids_json,calendar_version,parser_version,mapping_version,created_at,
-        members_json,quality_json,versions_json,standard_json)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
-    ).run(
-      id,
-      libraryId,
-      through,
-      manifest.schema,
-      JSON.stringify(manifest.runIds),
-      manifest.calendarVersion,
-      manifest.parserVersion,
-      manifest.mappingVersion,
-      new Date().toISOString(),
-      JSON.stringify(manifest.members),
-      JSON.stringify(manifest.quality),
-      JSON.stringify(manifest.versions),
-      JSON.stringify(manifest.standard)
-    );
-    for (const watermark of manifest.watermarks ?? []) {
-      db.prepare(
-        `INSERT OR IGNORE INTO yahoo_input_watermarks(input_id,library_id,scope_key,dataset,through)
-         VALUES (?,?,?,?,?)`
-      ).run(id, libraryId, watermark.scopeKey, watermark.dataset, watermark.through);
-    }
-    for (const object of objects) {
-      db.prepare(
-        `INSERT OR IGNORE INTO yahoo_input_objects
-         (input_id,run_id,capture_id,digest,seq,dataset,created_at)
-         VALUES (?,?,?,?,?,?,?)`
-      ).run(id, object.runId, object.captureId, object.digest, object.seq, object.dataset, new Date().toISOString());
-    }
-  });
+      `INSERT OR IGNORE INTO yahoo_input_watermarks(input_id,library_id,scope_key,dataset,through)
+       VALUES (?,?,?,?,?)`
+    ).run(id, libraryId, watermark.scopeKey, watermark.dataset, watermark.through);
+  }
+  for (const object of objects) {
+    db.prepare(
+      `INSERT OR IGNORE INTO yahoo_input_objects
+       (input_id,run_id,capture_id,digest,seq,dataset,created_at,metadata_json)
+       VALUES (?,?,?,?,?,?,?,?)`
+    ).run(id, object.runId, object.captureId, object.digest, object.seq, object.dataset, new Date().toISOString(),
+      JSON.stringify(object.metadata));
+  }
   return manifest;
 }

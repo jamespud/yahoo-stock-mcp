@@ -285,9 +285,16 @@ test("financial replay keeps newer observations and quarantines ambiguous mappin
     meta: { symbol: ["AAPL"], type: ["EQT07_12M"] },
     EQT07_12M: [{ asOfDate: "2024-01-02", currencyCode: "USD", periodType: "12M", restatedValue: { raw: value } }],
   }] } }, { ...window, type: "EQT07_12M" }, { fetchedAt: date });
+  // Different values within a single run are a conflict. Exercise an
+  // out-of-order replay across two independent runs instead.
   await financial(100, "2026-01-02T00:00:00Z");
-  await financial(50, "2026-01-01T00:00:00Z");
   assert.equal((await replay()).status, "complete");
+  const older = await financial(50, "2026-01-01T00:00:00Z");
+  db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+    VALUES ('old','{}','test','success',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`);
+  db.prepare("UPDATE yahoo_captures SET run_id='old' WHERE id=?").run(older);
+  db.prepare("UPDATE yahoo_capture_refs SET run_id='old' WHERE capture_id=?").run(older);
+  await project(db, "old", scope);
   const revenue = () => db.prepare("SELECT value FROM financial_statements").get()?.value;
   assert.equal(revenue(), "100");
   db.exec(`INSERT INTO yahoo_field_registry VALUES ('run','EQT07_12M','12M','currency','[]','fixture');

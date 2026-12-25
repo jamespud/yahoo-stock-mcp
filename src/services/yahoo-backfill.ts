@@ -1,6 +1,6 @@
 import { seriesTasks } from "../providers/yahoo-catalog.js";
 import type { Capture, Manifest, YahooTask } from "../providers/yahoo-contracts.js";
-import { recordVersion } from "./yahoo-quality.js";
+import { captureSource, recordVersion } from "./yahoo-quality.js";
 import {
   observationKey,
   readObservations,
@@ -8,11 +8,61 @@ import {
   type YahooObservation,
 } from "../providers/yahoo-observations.js";
 
+// Keep the exact numeric token alongside the provider parser's Number.
+// JSON.parse reviver context is available on all supported Node versions.
+const rawText = Symbol("Yahoo raw number");
+export function parseSeriesBody(text: string) {
+  return JSON.parse(text, function (this: any, key, value, context?: { source?: string }) {
+    if (key === "raw" && typeof value === "number") this[rawText] = context?.source;
+    return value;
+  });
+}
+
+export function seriesValueText(raw: any): string {
+  return raw[rawText] ?? String(raw.raw);
+}
+
+export function seriesEntityKey(
+  symbol: string, path: string, key: string, date: string, period: string,
+  currency: string, basis: string, unit?: string
+) {
+  const identity = [symbol, path, key, date, period, currency.trim().toUpperCase(), basis];
+  if (unit) identity.push(unit);
+  return identity.join("|");
+}
+
+interface SeriesObservation extends YahooObservation {
+  valueText?: string;
+  unit?: string;
+}
+
+function seriesObservations(symbol: string, results: any[], keys: string[], invalid: Set<string>) {
+  const observations: SeriesObservation[] = [];
+  for (const row of results) {
+    if (!Array.isArray(row?.meta?.type)) continue;
+    for (const key of row.meta.type) {
+      if (!keys.includes(key)) continue;
+      if (key === "shares_out" || !Array.isArray(row[key])) {
+        observations.push(...readObservations(symbol, [row], [key], invalid));
+        continue;
+      }
+      for (const item of row[key]) {
+        const single = { meta: row.meta, [key]: [item] };
+        for (const obs of readObservations(symbol, [single], [key], invalid)) {
+          observations.push({ ...obs, unit: String(item.unit ?? ""),
+            valueText: seriesValueText(item[obs.basis + "Value"]) });
+        }
+      }
+    }
+  }
+  return observations;
+}
+
 export interface SeriesPage {
   symbol: string;
   keys: string[];
   missing: string[];
-  observations: YahooObservation[];
+  observations: SeriesObservation[];
   history: boolean;
   end: number;
   hasError: boolean;
@@ -28,7 +78,7 @@ export function readSeriesPage(task: YahooTask, capture: Capture): SeriesPage {
   let hasError = true;
   if (capture.status === 200) {
     try {
-      const body = JSON.parse(capture.bodyText);
+      const body = parseSeriesBody(capture.bodyText);
       if (!body.timeseries?.error && Array.isArray(body.timeseries?.result)) {
         results = body.timeseries.result;
         hasError = false;
@@ -42,7 +92,7 @@ export function readSeriesPage(task: YahooTask, capture: Capture): SeriesPage {
   const missing = keys.filter((k) => !results.some((row) => seriesIdentity(row, symbol, k)));
   const invalid = new Set<string>();
   const start = Number(task.request.query?.period1 ?? 0);
-  const observations = readObservations(symbol, results, keys, invalid).filter((row) => {
+  const observations = seriesObservations(symbol, results, keys, invalid).filter((row) => {
     const time = row.timestamp ?? Date.parse(row.date) / 1000;
     // Yahoo may include the exact historical cutoff. That row was already saved.
     if (time < start || (end && time >= end)) {
@@ -83,16 +133,18 @@ export function recordSeries(
   const valued = new Set<string>();
   const earliest = new Map<string, number>();
   const observedAt = Date.parse(capture.fetchedAt);
+  const source = captureSource(db, runId, capture.id);
   for (const r of page.observations) {
     valued.add(r.key);
     if (Number.isFinite(observedAt)) {
+      let entityKey = seriesEntityKey(r.symbol, capture.path, r.key, r.date, r.period, r.currency, r.basis, r.unit);
+      if (r.basis === "shares") entityKey += "|" + r.timestamp + "|" + r.value;
+      const valid = !page.hasError && !capture.error && (r.basis === "shares" || !!r.currency);
       recordVersion(db, {
-        entityKey: [r.symbol, capture.path, r.key, r.date, r.period, r.currency, r.basis].join("|"),
-        observedAt,
-        availableAt: observedAt,
-        revision: String(capture.digest ?? capture.id),
-        value: String(r.value),
-        flags: [],
+        source, entityKey, observedAt,
+        availableAt: valid ? observedAt : null,
+        value: r.valueText ?? String(r.value),
+        flags: valid ? [] : ["unverified"],
       });
     }
     const saved = insert.run(
