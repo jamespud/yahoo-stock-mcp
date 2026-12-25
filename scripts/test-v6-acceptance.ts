@@ -6,8 +6,45 @@ import { stageObject } from "../src/storage/yahoo-objects.js";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { openDatabase } from "../src/storage/database.js";
+import { freezeMembers } from "../src/storage/yahoo-members.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
 import { verifyV6 } from "./verify-yahoo-v6.js";
+
+test("rank verification binds each preset to its active round and latest frozen version", async t => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-ranks-"));
+  const path = resolve(tmp, "archive.db");
+  const conn = openDatabase(path);
+  t.after(() => {
+    conn.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  applySqliteMigrations(conn);
+  const db = conn.db;
+  db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+    VALUES ('run','{}','test','success','2026-01-01','2026-01-01')`);
+  const task = db.prepare(`INSERT INTO yahoo_tasks(run_id,task_key,dataset,scope_key,variant,method,host,path,query_json,status)
+    VALUES ('run',?,'screener','market:US:en-US',?,?,'fixture','/','{}','complete')`);
+  const freeze = (name: string, round: number, ranked: boolean) => freezeMembers(db, "run", {
+    scopeKey: "market:US:en-US:predefined:" + name, round, rawUnique: 1, matched: 1, total: 1,
+    memberComplete: true, rankComplete: ranked, gaps: [],
+  }, [{ id: "US:A", symbol: "A", market: "US", exchange: "NMS", asset: "EQUITY", firstSeen: 1, validUntil: null }]);
+  const verified = async () => (await verifyV6(["--db", path])).results.rankComplete;
+  task.run("a", "predefined:actives:0", "GET");
+  freeze("actives", 1, true);
+  assert.equal(await verified(), true);
+  task.run("b", "predefined:gainers:0", "GET");
+  task.run("probe", "predefined:gainers:probe:0", "POST");
+  freeze("gainers", 1, false);
+  assert.equal(await verified(), false, "another ranked preset cannot cover gainers");
+  freeze("gainers", 1, true);
+  assert.equal(await verified(), true);
+  task.run("retry", "retry:predefined:gainers:0", "GET");
+  assert.equal(await verified(), false, "round one cannot certify the retry");
+  freeze("gainers", 2, true);
+  assert.equal(await verified(), true);
+  freeze("gainers", 2, false);
+  assert.equal(await verified(), false, "a superseded version cannot certify the active round");
+});
 
 test("no_false_green", async () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-acceptance-"));

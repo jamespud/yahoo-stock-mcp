@@ -8,12 +8,13 @@ import {
   ruleFromRequest,
   ruleQuery,
   sameFilters,
+  type Filter,
   type Rule,
 } from "../providers/yahoo-criteria.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
-import type { Member, ScreenEvidence } from "../storage/yahoo-members.js";
+import { directorySeedRows, type Member, type ScreenEvidence } from "../storage/yahoo-members.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
-import { partitionRules, proveScreen, type ScreenProof } from "./yahoo-partitions.js";
+import { partitionIndex, partitionRules, proveScreen, type ScreenProof } from "./yahoo-partitions.js";
 
 export interface Continuation {
   children: YahooTask[];
@@ -21,6 +22,7 @@ export interface Continuation {
   failure?: string;
   members?: string[];
   memberRows?: Member[];
+  seedRows?: Member[];
   proof?: ScreenProof;
   evidence?: ScreenEvidence;
   rule?: Rule;
@@ -163,14 +165,21 @@ function ordered(rows: any[], rule: Rule): boolean {
   );
 }
 
-function sameSegment(a: Segment, b: Segment, rule: Rule, inOrder = true): boolean {
+function sameSegment(a: Segment, b: Segment, rule: Rule, inOrder = true, predicates: Filter[] = []): boolean {
   if (a.result.total !== b.result.total || a.result.start !== b.result.start) return false;
   const left = identities(a, rule);
   const right = identities(b, rule);
   if (!compareMembers(left, right, inOrder)) return false;
   const byId = new Map(right.map((id, i) => [id, b.rows[i]]));
   const fields = [rule.sortField, ...rule.filters.map(([field]) => field)];
-  return a.rows.every((row, i) => fields.every((field) => fieldValue(row, field) === fieldValue(byId.get(left[i]), field)));
+  return a.rows.every((row, i) => {
+    const other = byId.get(left[i]);
+    if (predicates.length) {
+      const before = partitionIndex(row, predicates);
+      if (before === undefined || before !== partitionIndex(other, predicates)) return false;
+    }
+    return fields.every((field) => fieldValue(row, field) === fieldValue(other, field));
+  });
 }
 
 // Only the current response is in memory before saveYahooCapture commits.
@@ -307,7 +316,23 @@ async function traverse(runId: string, current: Segment, evidence: ScreenEvidenc
   const unverified = probe && (!evidence.ruleEquivalent || !evidence.sortEquivalent);
   if (checking) {
     const original = await load(originalPrefix + start);
-    if (!rule || !original || !sameSegment(original, current, rule)) return drift("member-moved-or-missing");
+    if (!rule || !original) return drift("member-moved-or-missing");
+    const predicates: Filter[] = [];
+    if (original.task.terminal === "partitioned") {
+      // Each saved child request ends with its own split predicate. A parent
+      // check can arrive before its siblings, including after a restart.
+      const children = db.prepare(`SELECT body_text FROM yahoo_tasks
+        WHERE run_id=? AND parent_key=? AND scope_key=? AND dataset='screener'
+        AND variant IN (?,?,?)`).all(runId, original.task.taskKey, task.scopeKey,
+        originalPrefix + "lo:0", originalPrefix + "hi:0", originalPrefix + "missing:0");
+      for (const child of children) {
+        const predicate = ruleFromRequest(JSON.parse(child.body_text))?.filters.at(-1);
+        if (!predicate) return invalid("missing partition predicate");
+        predicates.push(predicate);
+      }
+      if (predicates.length < 2) return invalid("missing partition predicate");
+    }
+    if (!sameSegment(original, current, rule, true, predicates)) return drift("member-moved-or-missing");
   } else if (!unverified && post && start === 0 && total > MAX_WINDOW) {
     const children = partitions(task, rule!, rows);
     if (children.length) return { terminal: "partitioned", children };
@@ -391,7 +416,12 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
     const members: Member[] = [];
     if (isPost && !parseRule(head.result)) gaps.add("unverified-rule");
     if (isPost && size > MAX_WINDOW) {
-      const parts = partitions(head.task, expected!, head.rows);
+      const requested = ruleFromRequest(head.task.request.body);
+      if (!requested || !expected || !sameFilters(requested, expected)) {
+        gaps.add("rule-drift");
+        return [];
+      }
+      const parts = partitions(head.task, requested, head.rows);
       if (!parts.length) {
         gaps.add("no-separating-dimension-or-depth-limit");
         for (const row of head.rows) {
@@ -400,22 +430,27 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
         }
         return members;
       }
-      // Comparing only the union misses two identities trading places across
-      // the pivot. Check the parent sample against each child's predicate.
-      const sample = identities(head, expected);
+      // Replay the original split at each level, never resample its pivot
+      // from the check page. The child requests persist the tightened bounds.
+      const predicates: Filter[] = [];
       const branchById = new Map<string, number>();
       for (const [index, part] of parts.entries()) {
         const childRule = ruleFromRequest(part.request.body)!;
+        predicates.push(childRule.filters.at(-1)!);
         const begin = observedLeaves.length;
         const branch = await collect(prefixOf(part.variant), childRule);
-        const condition = childRule.filters.at(-1)!;
         for (let j = begin; j < observedLeaves.length; j++) branchById.set(observedLeaves[j], index);
         for (const member of branch) members.push(member);
-        for (const [i, id] of sample.entries()) {
-          if (matchesFilter(head.rows[i], condition) && branchById.get(id) !== index) moved = true;
+      }
+      const check = await load(path + "check:0");
+      for (const sample of check ? [head, check] : [head]) {
+        for (const [i, id] of identities(sample, expected).entries()) {
+          const index = partitionIndex(sample.rows[i], predicates);
+          if (index === undefined) gaps.add("unverified-" + predicates[0][0]);
+          if (!branchById.has(id) || (index !== undefined && branchById.get(id) !== index)) moved = true;
         }
       }
-      if (branchById.size !== size || sample.some((id) => !branchById.has(id))) moved = true;
+      if (branchById.size !== size) moved = true;
       boundary.push(head);
       return members;
     }
@@ -541,6 +576,7 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
   }
 
   for (const [asset, count] of excludedAssets) gaps.add(`excluded-asset:${asset}:${count}`);
+  const seedRows = preset ? undefined : directorySeedRows(members, gaps);
   const sameSnapshot = snapshots.size === 1 && !!root.result.snapshotId;
   const proof = proveScreen(
     {
@@ -558,6 +594,7 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
     children: [],
     terminal: proof.memberComplete ? (members.length ? "verified-members" : "empty") : "limited",
     memberRows: members,
+    seedRows,
     members: [...new Set([...members.map((m) => m.symbol), ...candidates])],
     proof,
     rule: rootRule ?? undefined,

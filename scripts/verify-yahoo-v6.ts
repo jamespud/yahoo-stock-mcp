@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { flattenResponseText, YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { probe } from "../src/services/yahoo-command.js";
+import { versionPrefix } from "../src/services/yahoo-partitions.js";
 import { importV5 } from "../src/storage/yahoo-import.js";
 
 export interface VerifyResult {
@@ -29,6 +30,46 @@ function directoryBytes(root: string): number {
     if (item.isFile()) total += statSync(join(item.parentPath, item.name)).size;
   }
   return total;
+}
+
+function verifyRanks(db: DatabaseSync): boolean {
+  // Pages, probes and boundary checks belong to the same preset. Once a
+  // retry starts, none of the first round can certify the new observation.
+  const boards = new Map<string, { run: string; scope: string; round: number; root: boolean; complete: boolean }>();
+  let hasScreens = false;
+  for (const row of db.prepare(`SELECT run_id,scope_key,variant,status,terminal,method
+    FROM yahoo_tasks WHERE dataset='screener'`).iterate()) {
+    hasScreens = true;
+    const variant = String(row.variant);
+    if (/^(?:retry:)?custom:region:/.test(variant)) continue; // Directory membership has no original rank.
+    const match = /^(retry:)?(predefined:[^:]+):(.+)$/.exec(variant);
+    if (!match) return false;
+    const run = String(row.run_id);
+    const scope = row.scope_key + ":" + match[2];
+    const key = JSON.stringify([run, scope]);
+    const round = match[1] ? 2 : 1;
+    let board = boards.get(key);
+    if (!board || board.round < round) {
+      board = { run, scope, round, root: false, complete: true };
+      boards.set(key, board);
+    }
+    if (board.round !== round) continue;
+    if (match[3] === "0" && row.method === "GET") board.root = true;
+    if (row.status !== "complete" || row.terminal === "snapshot-retry" || row.terminal === "superseded")
+      board.complete = false;
+  }
+  if (!boards.size) return !hasScreens;
+  const latest = db.prepare(`SELECT id,member_complete,rank_complete,total,matched,raw_unique,gaps_json
+    FROM yahoo_member_versions WHERE run_id=? AND scope_key=? AND id GLOB ?
+    ORDER BY created_at DESC,rowid DESC LIMIT 1`);
+  const count = db.prepare("SELECT count(*) n FROM yahoo_members WHERE version_id=? AND exchange<>''");
+  for (const board of boards.values()) {
+    if (!board.root || !board.complete) return false;
+    const v = latest.get(board.run, board.scope, versionPrefix(board.round) + "*");
+    if (!v || v.member_complete !== 1 || v.rank_complete !== 1 || v.gaps_json !== "[]" ||
+        v.total !== v.matched || v.raw_unique !== v.matched || count.get(v.id)!.n !== v.matched) return false;
+  }
+  return true;
 }
 
 async function verifyMarkets(args: string[], transport = new YahooCaptureTransport()): Promise<VerifyResult> {
@@ -210,14 +251,7 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     results.missingCaptureRefs = missingCaptureRefs;
     results.evidenceOnly = evidenceOnly;
     results.leaves = leaves;
-    results.rankComplete = repeated === 0 && !conn.db.prepare(
-      `SELECT 1 FROM yahoo_tasks t WHERE t.dataset='screener' AND
-        (t.status <> 'complete' OR NOT EXISTS (
-          SELECT 1 FROM yahoo_member_versions v WHERE v.run_id=t.run_id
-            AND (v.scope_key=t.scope_key OR substr(v.scope_key,1,length(t.scope_key)+1)=t.scope_key||':')
-            AND v.member_complete=1 AND v.rank_complete=1
-        )) LIMIT 1`
-    ).get();
+    results.rankComplete = repeated === 0 && verifyRanks(conn.db);
     const warehouseBytes = directoryBytes(dbPath + "-warehouse");
     const stagingBytes = directoryBytes(join(dbPath + "-warehouse", ".staging"));
     results.storedBytes = totalBytes;

@@ -522,6 +522,58 @@ test("the same ID crossing its sampled partition boundary triggers a new round",
   assert.equal(last.memberRows, undefined);
 });
 
+test("parent boundary rereads detect a pivot crossing even with stable IDs and ticker order", async () => {
+  const { id, send } = await replay();
+  const quote = (symbol: string, cap: number) => ({ ...equity(symbol), intradaymarketcap: cap });
+  const high = Array.from({ length: 10000 }, (_, i) => quote(i ? "A" + String(10000 - i).padStart(5, "0") : "Y", 20));
+  async function round(root: YahooTask) {
+    const first = await send(root, [quote("Z", 10), high[0]], { total: 10001, rawCriteria: body });
+    const queue = [...first.children];
+    let last = first;
+    while (queue.length) {
+      const task = queue.shift()!;
+      const op = ruleFromRequest(task.request.body)!.filters.at(-1)![1];
+      const parent = op === "eq";
+      const rows = parent ? [quote("Z", 20), high[0]] : op === "lt" ? [quote("Z", 10)] : op === "gte" ? high : [];
+      last = await send(task, rows, { total: parent ? 10001 : rows.length, rawCriteria: task.request.body });
+      if (last.terminal === "snapshot-retry" || last.failure) break;
+      queue.push(...last.children);
+    }
+    return last;
+  }
+  const retry = await round(region);
+  assert.equal(retry.terminal, "snapshot-retry");
+  assert.equal(retry.children[0].variant, "retry:custom:region:0");
+  const limited = await round(retry.children[0]);
+  assert.equal(limited.terminal, "limited");
+  assert.deepEqual(limited.children, []);
+  const proof = proveScreen(db, id, region.scopeKey, 2);
+  assert.equal(proof.memberComplete, false);
+  assert.ok(proof.gaps.includes("member-moved-or-missing"));
+});
+
+test("a nested dayvolume crossing opens a retry before outstanding sibling checks", async () => {
+  const { send } = await replay();
+  const quote = (symbol: string, cap: number, volume: number) =>
+    ({ ...equity(symbol), intradaymarketcap: cap, regularMarketVolume: volume });
+  const low = quote("Z", 10, 1);
+  const middle = quote("Y", 20, 10);
+  const high = Array.from({ length: 10000 }, (_, i) => quote("X" + String(10000 - i).padStart(5, "0"), 20, 20));
+  const first = await send(region, [low, middle], { total: 10002, rawCriteria: body });
+  const [lo, hi, missing] = first.children;
+  await send(lo, [low], { rawCriteria: lo.request.body });
+  await send(missing, [], { rawCriteria: missing.request.body });
+  const inner = await send(hi, [middle, high[0]], { total: 10001, rawCriteria: hi.request.body });
+  const [small, large, empty] = inner.children;
+  await send(small, [middle], { rawCriteria: small.request.body });
+  await send(large, high, { rawCriteria: large.request.body });
+  const checks = await send(empty, [], { rawCriteria: empty.request.body });
+  const check = checks.children.find(t => t.variant === "custom:region:hi:check:0")!;
+  const retry = await send(check, [quote("Y", 20, 20), high[0]], { total: 10001, rawCriteria: hi.request.body });
+  assert.equal(retry.terminal, "snapshot-retry");
+  assert.equal(retry.children[0].variant, "retry:custom:region:0");
+});
+
 test("a stale page from a partitioned generation cannot open another retry", async () => {
   const { send } = await replay();
   const first = await send(region, [equity("B", 10), equity("A", 20)], { total: 10001, rawCriteria: body });

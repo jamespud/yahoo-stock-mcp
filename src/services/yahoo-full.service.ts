@@ -360,8 +360,8 @@ function universeSeedChildren(
     const symbol = member.symbol.trim();
     if (!symbol) continue;
     const variant = market && market !== "US" ? `symbol:${symbol}@${market}` : `symbol:${symbol}`;
-    if (seen.has(variant)) continue;
-    seen.add(variant);
+    if (seen.has(member.id)) continue;
+    seen.add(member.id);
     out.push(makeTask({
       dataset: "symbol-seed",
       scopeKey: "global:universe",
@@ -372,7 +372,7 @@ function universeSeedChildren(
         host: "query1.finance.yahoo.com",
         method: "GET",
         path: `/__symbol_seed__/${encodeURIComponent(symbol)}`,
-        query: market ? { region: market } : {},
+        query: { region: market, memberId: member.id },
         purpose: "business",
       },
     }));
@@ -903,8 +903,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
             status = "limited";
             issue = page.proof?.gaps.join(", ") || "incomplete screen";
           }
-          if (directory && page.memberRows && manifest.depth !== 0) {
-            children.push(...universeSeedChildren(task, page.memberRows));
+          if (directory && page.seedRows && manifest.depth !== 0) {
+            children.push(...universeSeedChildren(task, page.seedRows));
           }
         }
       }

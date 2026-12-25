@@ -84,6 +84,18 @@ export function partitionRules(rule: Rule, rows: any[], depth: number): Rule[] {
   return [];
 }
 
+// The branch predicates must prove one and only one destination. An absent
+// intradaymarketcap cannot be resolved from the quote's marketCap.
+export function partitionIndex(row: unknown, predicates: Filter[]): number | undefined {
+  let index: number | undefined;
+  for (const [i, predicate] of predicates.entries()) {
+    const match = matchesFilter(row, predicate);
+    if (match === undefined || (match && index !== undefined)) return undefined;
+    if (match) index = i;
+  }
+  return index;
+}
+
 interface Observations {
   members: string[];
   rawMembers?: string[];

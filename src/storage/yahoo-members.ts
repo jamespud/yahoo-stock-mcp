@@ -12,6 +12,23 @@ export interface Member {
   validUntil: number | null;
 }
 
+// Downstream requests can address a market and symbol, but cannot select
+// between two listings there. Keep both IDs in the frozen evidence.
+export function directorySeedRows(members: Member[], gaps: Set<string>): Member[] {
+  const listings = new Map<string, string | null>();
+  const key = (member: Member) => JSON.stringify([member.market, member.symbol]);
+  for (const member of members) {
+    const address = key(member);
+    const prior = listings.get(address);
+    listings.set(address, prior === undefined || prior === member.id ? member.id : null);
+  }
+  return members.filter((member) => {
+    if (listings.get(key(member)) === member.id) return true;
+    gaps.add("ambiguous-member-identity:" + member.id);
+    return false;
+  });
+}
+
 export interface ScreenEvidence {
   source: string;
   sourceVersion: string;
@@ -90,6 +107,7 @@ export function freezeMembers(db: any, runId: string, proof: ScreenProof, rows: 
     unique.set(key, row);
   }
   const members = [...unique.values()].sort((a, b) => a.market.localeCompare(b.market) || a.id.localeCompare(b.id));
+  if (!preset) directorySeedRows(members, gaps);
   if (members.length !== proof.matched) gaps.add("version-count-mismatch");
   if (proof.memberComplete && members.length !== proof.total) gaps.add("incomplete partition");
   if (
