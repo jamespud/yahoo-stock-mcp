@@ -201,6 +201,7 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
         if (granularity !== q.interval && !(q.interval === "60m" && granularity === "1h")) fail("wrong chart granularity");
         const window = chartWindowStatus(r, q, c.fetched_at);
         if (window === "valid") s.chart.add(q.interval);
+        else if (typeof window === "object") fail(window.issue);
         else if (window === "malformed") fail("malformed chart window");
         else if (!empty) fail("empty chart window");
         break;
