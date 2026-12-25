@@ -67,8 +67,8 @@ function response(t: YahooTask, fault: string) {
       const date = q.date && fault !== "expiry" ? next : first;
       const code = new Date(date * 1000).toISOString().slice(2, 10).replaceAll("-", "");
       return { optionChain: { result: equity ? [{ underlyingSymbol: symbol, expirationDates: [first, next],
-        options: [{ expirationDate: date, calls: [{ contractSymbol: symbol + code + "C00042000", expiration: date }],
-          puts: [{ contractSymbol: symbol + code + "P00042000", expiration: date }] }] }] : [] } };
+        options: [{ expirationDate: date, calls: [{ contractSymbol: symbol + code + "C00042000", strike: 42, expiration: date }],
+          puts: [{ contractSymbol: symbol + code + "P00042000", strike: 42, expiration: date }] }] }] : [] } };
     }
     case "screener": {
       const parent = t.variant === "custom:region:0";
@@ -160,6 +160,13 @@ async function verify(fault: string) {
       status: http, fetchedAt: new Date(now).toISOString(), error: null, dynamic: false,
       byteLength: Buffer.byteLength(body.bodyText), digest: createHash("sha256").update(body.bodyText).digest("hex") };
     const seriesPage = ["series", "statements"].includes(task.dataset) ? readSeriesPage(task, capture) : undefined;
+    if (fault === "historyValid" && task.dataset === "quote" && task.scopeKey === "symbol:ABC") {
+      // A successful retry must verify with the original failed attempt still archived.
+      const error = "Yahoo network request failed";
+      await saveYahooCapture({ runId, task, status: "failed", terminal: "transport-failure", issue: error,
+        capture: { ...capture, id: "failed-quote", status: 0, error, contentType: null, byteLength: 0,
+          bodyText: "", leaves: [], digest: createHash("sha256").update("ERROR:" + error).digest("hex") } });
+    }
     await saveYahooCapture({ runId, task, capture, seriesPage,
       status: ["unsupported", "metadata-only"].includes(terminal) ? "limited" : "complete",
       terminal: empty ? "empty" : terminal });

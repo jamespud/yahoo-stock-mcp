@@ -1,4 +1,6 @@
 import { missingCoreValues } from "./yahoo-coverage-baseline.js";
+import { matchesOptionRoot } from "../src/providers/yahoo-contracts.js";
+import { chartWindowStatus } from "../src/services/yahoo-validation.js";
 import { matchesDataId, readObservations, seriesIdentity } from "../src/providers/yahoo-observations.js";
 import { buildCatalogTasks, YAHOO_CHART_INTERVALS } from "../src/providers/yahoo-catalog.js";
 import { isValidIsoDate } from "../src/validation.js";
@@ -41,7 +43,8 @@ function options(s: State, c: any, data: any, symbol: string, fail: (msg: string
   const result = data?.optionChain?.result?.[0];
   const root = c.variant === "root";
   if (root && !result && data?.optionChain?.result?.length === 0) return;
-  if (result?.underlyingSymbol !== symbol) return fail("wrong option underlying");
+  if (data?.optionChain?.result?.length !== 1 || result?.underlyingSymbol !== symbol ||
+      (result.quote?.symbol !== undefined && result.quote.symbol !== symbol)) return fail("wrong option underlying");
   const requested = Number(JSON.parse(c.query_json).date);
   if (root) for (const d of result.expirationDates ?? []) s.expectedDates.add(d);
   if (!root && (!result.options?.length || c.variant !== "expiry:" + requested)) fail("missing or wrong expiry");
@@ -59,8 +62,11 @@ function options(s: State, c: any, data: any, symbol: string, fail: (msg: string
       const suffix = new RegExp("^.+" + code + (side === "calls" ? "C" : "P") + "[0-9]{8}$");
       for (const contract of chain[side]) {
         const id = contract?.contractSymbol;
-        if (contract?.expiration !== date || !suffix.test(id) || s.contracts.has(id))
+        if (contract?.expiration !== date || typeof id !== "string" || !suffix.test(id) ||
+            !matchesOptionRoot(symbol, id.slice(0, -15)) || s.contracts.has(id))
           return fail("invalid expiry, side or contract ID");
+        if (!Number.isFinite(contract.strike) || contract.strike <= 0 || contract.strike !== Number(id.slice(-8)) / 1000)
+          return fail("invalid or mismatched option contract strike");
         s.contracts.add(id);
       }
     }
@@ -193,9 +199,9 @@ export function businessAudit(manifest: any, now: number, tasks: any[], blockers
         if (data?.chart?.error || r?.meta?.symbol?.toUpperCase() !== symbol.toUpperCase()) return fail("wrong chart symbol or error");
         const granularity = r?.meta?.dataGranularity;
         if (granularity !== q.interval && !(q.interval === "60m" && granularity === "1h")) fail("wrong chart granularity");
-        const prices = r?.indicators?.quote?.[0]?.close;
-        if (r?.timestamp?.some((ts: number, i: number) => ts >= Number(q.period1) && ts < Number(q.period2) &&
-            Number.isFinite(prices?.[i]))) s.chart.add(q.interval);
+        const window = chartWindowStatus(r, q, c.fetched_at);
+        if (window === "valid") s.chart.add(q.interval);
+        else if (window === "malformed") fail("malformed chart window");
         else if (!empty) fail("empty chart window");
         break;
       }

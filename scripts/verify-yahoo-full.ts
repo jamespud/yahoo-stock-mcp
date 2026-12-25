@@ -86,6 +86,10 @@ async function verify(copy: ReturnType<typeof snapshot>) {
   const coverage: any[] = db.prepare("SELECT * FROM yahoo_coverage WHERE run_id=? ORDER BY scope_key,dataset,variant").all(id);
   const captures = db.prepare("SELECT id FROM yahoo_captures WHERE run_id=? ORDER BY rowid").all(id);
   const get = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
+  const laterResponse = db.prepare(`SELECT 1 FROM yahoo_captures c
+    JOIN yahoo_capture_refs r ON r.run_id=c.run_id AND r.capture_id=c.id
+    WHERE c.run_id=? AND c.task_key=? AND c.http_status>0
+      AND r.commit_index>(SELECT commit_index FROM yahoo_capture_refs WHERE run_id=? AND capture_id=?) LIMIT 1`);
   const blockers: string[] = [];
   const limits: string[] = [];
   const manifest = JSON.parse(run.manifest_json);
@@ -130,8 +134,9 @@ async function verify(copy: ReturnType<typeof snapshot>) {
         fail("leaf mismatch: " + (error?.message ?? String(error)));
       }
       const verifiedCapture = { ...c, body_text: bodyText };
-      const flattened = flattenResponseText(bodyText, String(c.content_type ?? ""));
-      const rows = [...flattened.leaves].sort((a, b) => Buffer.compare(Buffer.from(a.pointer), Buffer.from(b.pointer))).map((leaf) => ({
+      const noResponse = c.http_status === 0 && !bodyText;
+      const leaves = noResponse ? [] : flattenResponseText(bodyText, String(c.content_type ?? "")).leaves;
+      const rows = [...leaves].sort((a, b) => Buffer.compare(Buffer.from(a.pointer), Buffer.from(b.pointer))).map((leaf) => ({
         run_id: id,
         capture_id: String(c.id),
         task_key: String(c.task_key),
@@ -163,6 +168,9 @@ async function verify(copy: ReturnType<typeof snapshot>) {
       if (q.crumb === "[REDACTED]") delete q.crumb;
       if (!c.dataset.startsWith("discovery-") && (t.method !== c.method || t.path !== c.path ||
           t.body_text !== c.request_body || t.query_json !== JSON.stringify(q))) fail("capture request mismatch");
+      // The transport error counts toward the archive and MCP totals above.
+      // Only the replacement response describes business coverage.
+      if (noResponse && laterResponse.get(id, c.task_key, id, c.id)) continue;
       audit.observe(t, verifiedCapture, fail);
       normalized.observe(t, verifiedCapture, fail);
     }

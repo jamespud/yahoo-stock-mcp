@@ -69,6 +69,8 @@ const required = new Set([
   "db/sqlite/migrations/0006_yahoo_registry.sql",
   "db/sqlite/migrations/0007_yahoo_series_plan.sql",
   "db/sqlite/migrations/0017_yahoo_warehouse.sql",
+  "db/sqlite/migrations/0031_yahoo_projection_order.sql",
+  "db/sqlite/migrations/0032_yahoo_projection_evidence.sql",
   "dist/services/yahoo-command.js",
   "dist/quant/warehouse.js",
   "dist/providers/yahoo-stream.js",

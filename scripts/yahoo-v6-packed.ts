@@ -130,12 +130,23 @@ async function capture(call: Call, c: Capture, body: Buffer, stats: Stats) {
   check(expected.length === c.leaf_count, id + " stored leaf count mismatch");
   let cursor: string | undefined;
   let pos = 0;
+  let scanned = 0;
   do {
     const page = await call("history", { ...query, cursor, limit });
+    check(Array.isArray(page.rows) && Number.isSafeInteger(page.scannedBytes) && page.scannedBytes >= 0,
+      id + " invalid history page");
+    scanned += page.scannedBytes;
+    stats.scannedBytes += page.scannedBytes;
+    if (scanned < body.length && !page.rows.length) {
+      check(page.scannedBytes > 0 && page.nextCursor && page.nextCursor !== cursor, id + " stalled object scan");
+      cursor = page.nextCursor;
+      stats.historyPages++;
+      continue;
+    }
     check(Array.isArray(page.rows) && page.rows.length === Math.min(limit, expected.length - pos),
       id + " history page length mismatch at " + pos);
-    check(page.scannedBytes === body.length, id + " scan byte mismatch");
-    stats.scannedBytes += page.scannedBytes;
+    check(scanned === body.length, id + " scan byte mismatch");
+    scanned = 0;
     for (const row of page.rows) {
       const x = expected[pos++];
       check(row.runId === c.run_id && row.captureId === id && row.dataset === c.dataset &&
@@ -224,9 +235,8 @@ async function rejectCursor(call: Call, tool: string, query: Query, stats: Stats
 async function cursorChecks(db: DatabaseSync, runId: string, call: Call, stats: Stats) {
   for (const tool of ["history", "series"]) await rejectCursor(call, tool, { runId, cursor: "invalid!" }, stats);
 
-  // Prefer a small multi-object dataset. A one-byte budget must advance one whole object,
-  // including when no leaves match. Empty pages must not terminate the scan early.
-  const groups = db.prepare(`SELECT c.dataset,count(*) n,sum(o.bytes) bytes,sum(o.bytes>0) bodies
+  // Exercise empty pages without forcing a separate MCP roundtrip for every byte of a large object.
+  const groups = db.prepare(`SELECT c.dataset,count(*) n,sum(o.bytes) bytes,sum(o.bytes>0) bodies,max(o.bytes) largest
     FROM yahoo_captures c JOIN yahoo_capture_refs r ON c.run_id=r.run_id AND c.id=r.capture_id
     JOIN yahoo_objects o ON o.digest=r.object_digest WHERE c.run_id=?
     GROUP BY c.dataset ORDER BY bytes`).all(runId);
@@ -234,15 +244,18 @@ async function cursorChecks(db: DatabaseSync, runId: string, call: Call, stats: 
   const scan = group ? [group] : groups;
   const bodies = scan.reduce((sum, g) => sum + Number(g.bodies), 0);
   if (bodies >= 2) {
-    const filter = { runId, dataset: group?.dataset, scanBytes: 1, pathContains: "/__absent_c16_" + runId, limit: 1 };
+    const largest = Math.max(...scan.map(g => Number(g.largest)));
+    const scanBytes = largest <= 4096 ? 1 : Math.min(65536, Math.floor(largest / 3));
+    const filter = { runId, dataset: group?.dataset, scanBytes, pathContains: "/__absent_c16_" + runId, limit: 1 };
     let cursor: string | undefined;
     let bytes = 0;
     const seen = new Set<string>();
-    const maxPages = scan.reduce((sum, g) => sum + Number(g.n), 0);
+    const total = scan.reduce((sum, g) => sum + Number(g.bytes), 0);
+    const maxPages = scan.reduce((sum, g) => sum + Number(g.n), 0) + Math.ceil(total / scanBytes);
     do {
       const page = await call("history", { ...filter, cursor });
       check(Array.isArray(page.rows) && !page.rows.length && Number.isSafeInteger(page.scannedBytes) &&
-        page.scannedBytes >= 0, "invalid empty scan page");
+        page.scannedBytes >= 0 && page.scannedBytes < scanBytes + 4096, "invalid empty scan page");
       bytes += page.scannedBytes;
       if (page.nextCursor === null) break;
       check(typeof page.nextCursor === "string" && page.nextCursor && !seen.has(page.nextCursor) &&
@@ -254,7 +267,7 @@ async function cursorChecks(db: DatabaseSync, runId: string, call: Call, stats: 
       cursor = page.nextCursor;
       seen.add(page.nextCursor);
     } while (cursor);
-    check(seen.size >= bodies - 1 && bytes === scan.reduce((sum, g) => sum + Number(g.bytes), 0),
+    check(seen.size > 0 && bytes === total,
       "empty scan lost continuation or ignored scanBytes");
     stats.emptyContinuations += seen.size;
   }

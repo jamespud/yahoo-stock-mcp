@@ -101,17 +101,25 @@ Exit code `0` means all required work completed, `2` means an upstream limitatio
 
 Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice. Shared fetch work is bound to the frozen snapshot, scope, language, region, dataset, rule version, canonical request and fixed window; it is reused only inside the 5-minute freshness window and never for real-time streams. Frozen inputs also bind member versions and scoped watermarks, and incremental warehouse generations carry forward unaffected parent partitions.
 
-Run `db:init` for a fresh database or `db:migrate` for an existing v6 database. Scopes in a group share request and archive byte ceilings. Resume with the group ID and use a higher cumulative ceiling to extend a budget. Foreground scheduling persists the run ID and next due time. It stops at the budget and respects per-host cooldowns. Use `--cycles 1` for one pass. A completed stream window ends the schedule even when cycles remain. Start another window explicitly.
+Run `db:init` for a fresh database or `db:migrate` for an existing v6 database. Scopes in a group share request and archive byte ceilings. Resume with the group ID and use a higher cumulative ceiling to extend a budget. Foreground scheduling persists the run ID and next due time. It stops at the budget and respects per-host cooldowns. If a request fails before a response arrives and can be retried, the scheduler keeps the run ID and spent budget. Run the same manifest again at or after `retryAt` to fetch only unfinished tasks. Use `--cycles 1` for one pass. A completed stream window ends the schedule even when cycles remain. Start another window explicitly.
 
-Use `schedule --dry-run` with the same manifest and ceiling to inspect the initial scopes without network or database writes. The estimate counts logical tasks. Authentication and redirects can spend additional requests. Pagination, history, option expiries and member expansion can leave the upper bound unknown. Scheduled quote collection includes a budgeted market-time check. The directory runs daily, while close refreshes require a matching session with explicit UTC offsets. Earnings and template changes trigger financial work, with a weekly recheck. Short-window data refreshes every five minutes in an observed session and every six hours outside it.
+Use `schedule --dry-run` with the same manifest and ceiling to inspect the initial scopes without network or database writes. The estimate counts logical tasks. Authentication and redirects can spend additional requests. Pagination (including the earnings calendar), history, option expiries and member expansion can leave the upper bound unknown. Scheduled quote collection includes a budgeted market-time check. The directory runs daily, while close refreshes require a matching session with explicit UTC offsets. Earnings and template changes trigger financial work, with a weekly recheck. Short-window data refreshes every five minutes in an observed session and every six hours outside it.
 
 Default download, speculative 6M/9M and additional trailing keys, and unverified dynamic paths are diagnostics. A known access restriction stays visible in coverage. Selecting the corresponding dataset explicitly makes it required. A transport failure or integrity error still blocks success.
 
-`sync_stock` projects saved Yahoo responses for the selected instrument, then runs the independent Investing refresh. Pass the returned `resumeId` to `sync_yahoo.resume` after a pause. For an analytics build started via `get_yahoo_analytics`, reuse the same `inputId` and returned job `id` as `jobId`. A worker can continue between calls. A committed job can be read again after the optional runtime is removed.
+`sync_stock` projects saved Yahoo responses for the selected instrument, then runs the independent Investing refresh. A full refresh advances its success timestamp only when Yahoo collection, standard projection and Investing all succeed. Pass the returned `resumeId` to `sync_yahoo.resume` after a pause. For an analytics build started via `get_yahoo_analytics`, reuse the same `inputId` and returned job `id` as `jobId`. A worker can continue between calls. A committed job can be read again after the optional runtime is removed.
+
+Run `db:migrate` on existing v6 databases to apply 0031 and 0032. The CLI can retry failed local projections without another request when the archive is unchanged. Quote, bar and option writes use observation times to prevent older replays from replacing newer data. Existing bars and options have no inferred observation time. Migration 0032 converts Yahoo intraday timestamps to UTC seconds for bounded queries and preserves the existing canonical row on collision.
+
+A manifest must be able to satisfy each requested dataset within its selected scopes, depth and time range. For example, options require depth 3 or higher when depth is specified. Streaming requires `streamSeconds`. The same checks apply to previews. A class share such as `BRK-B` retains its underlying ticker even when Yahoo uses `BRKB` in the contract ID.
+
+Financial replay rechecks conflicts and selects the latest trusted observation across currencies and bases for each standard field. Reported values win ties. When evidence for a published Yahoo value becomes invalid, replay restores the previous trusted projection or withdraws the value if none remains.
+
+Offline v5 import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.
 
 Yahoo v6 Alpha datasets use `availability_policy=observed` by default. Explicitly select `modeled_bar_end_plus_delay` in exploratory mode to model a five-minute delay. Legacy observations without verifiable revision evidence remain excluded from strict reads.
 
-`get_yahoo_history` limits scans by uncompressed bytes. A single object can exceed the soft `scanBytes` limit. Even on an empty page, pass any `nextCursor` as `cursor` with the same filters to continue.
+`get_yahoo_history` limits scans by uncompressed bytes. Objects up to 4 KiB can exceed the soft `scanBytes` limit. Larger objects can span several scans before any rows are returned. Even on an empty page, pass any `nextCursor` as `cursor` with the same filters to continue.
 
 ```bash
 # Explicit market and scope combinations
@@ -138,9 +146,21 @@ yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"quer
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
 ```
 
-`requireLatest` returns `state: "not_ready"` with no rows when the requested generation is not the newest ready one; an explicit old generation remains readable. Reusing a committed `--job-id` returns the original result without starting Python, and a new job can resume after an interrupted build.
+With `requireLatest` enabled, a query returns `state: "not_ready"` and no rows if the requested generation is behind or publication is pending. The `pendingCommits` count includes relevant committed captures missing from the published generations, even before an input is frozen. The count also includes published financial evidence invalidated by a conflict in another market while the current generation still trusts it. Disable this option to read a pinned older generation. Member queries with `asOfMs` check expiry after selecting the newest version visible at that time.
+
+Reusing a committed `--job-id` returns the original result without starting Python. A new job can resume after an interrupted build.
 
 The base npm install still requires no Python. A request with `outputs:["analytics"]` fails before network access when the optional runtime is unavailable. Published Parquet generations are immutable; queries reject missing, tampered or cross-library manifests. Research reads use the same evidence rule in SQLite and Parquet and exclude missing or conflicting availability evidence.
+
+### Verifying a local archive from the source checkout
+
+Use an independent v5 snapshot, a new import directory and a fresh output filename outside the archive. The verifier refuses to overwrite an existing report.
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-import --packed --output ./audit.json
+```
+
+Import verification uses the source database size for the 25% storage target. With `--db`, pass the original size as `--baseline-bytes` to evaluate this target. Without a baseline the space result is unverified. The verifier checks capture bindings and compares receipted daily and intraday closes at matching observation times. `--packed` adds local npm package replay over stdio. The separate `--live` controls sample three markets and do not certify full directory coverage.
 
 ### Template catalog and backfill
 

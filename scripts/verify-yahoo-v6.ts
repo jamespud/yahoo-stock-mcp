@@ -1,12 +1,12 @@
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
-import { join, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { flattenResponseText, YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { probe } from "../src/services/yahoo-command.js";
 import { versionPrefix } from "../src/services/yahoo-partitions.js";
 import { importV5 } from "../src/storage/yahoo-import.js";
+import { assertCaptureReference, objectPath, readBody, readVerifiedObject } from "../src/storage/yahoo-objects.js";
+import { isClosedDailyBar } from "../src/services/yahoo-validation.js";
 
 export interface VerifyResult {
   exitCode: number;
@@ -17,10 +17,6 @@ export interface VerifyResult {
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
-}
-
-function objectPath(rootPath: string, digest: string): string {
-  return join(resolve(rootPath), "objects", `${digest}.gz`);
 }
 
 function directoryBytes(root: string): number {
@@ -107,19 +103,91 @@ async function verifyMarkets(args: string[], transport = new YahooCaptureTranspo
   };
 }
 
+// Compare only rows for which the standard writer committed a receipt. A later
+// compact refresh can legitimately own a row without an archive capture.
+async function verifyProjectedBars(db: DatabaseSync) {
+  const daily = db.prepare(`SELECT close,yahoo_observed_at_ms FROM daily_bars
+    WHERE instrument_id=? AND trade_date=? AND source='yahoo'`);
+  const intraday = db.prepare(`SELECT close,yahoo_observed_at_ms FROM intraday_bars
+    WHERE instrument_id=? AND bar_interval=? AND ts=? AND source='yahoo'`);
+  let checked = 0;
+  const receipts = db.prepare(`SELECT c.id,c.run_id,c.query_json,c.fetched_at,p.instrument_id
+    FROM yahoo_projection_receipts p JOIN yahoo_captures c ON c.run_id=p.run_id AND c.id=p.capture_id
+    WHERE c.dataset='chart'`);
+  for (const row of receipts.iterate()) {
+    const id = String(row.id);
+    const query = JSON.parse(String(row.query_json));
+    const body = await readBody(db, String(row.run_id), id);
+    const result = JSON.parse(body.toString("utf8")).chart.result[0];
+    const observed = Date.parse(String(row.fetched_at));
+    const isDaily = query.interval === "1d";
+    for (const [i, ts] of result.timestamp.entries()) {
+      const close = result.indicators.quote[0].close[i];
+      if (!Number.isSafeInteger(ts) || ts < Number(query.period1) || ts >= Number(query.period2) ||
+          close == null || (isDaily && !isClosedDailyBar(result.meta, ts, String(row.fetched_at)))) continue;
+      const iso = new Date(ts * 1000).toISOString();
+      const bar = isDaily ? daily.get(row.instrument_id, iso.slice(0, 10))
+        : intraday.get(row.instrument_id, query.interval, iso.slice(0, 19).replace("T", " "));
+      if (bar && Number(bar.yahoo_observed_at_ms) > observed) continue;
+      if (!bar || bar.yahoo_observed_at_ms !== observed || bar.close == null || Number(bar.close) !== close)
+        throw new Error(`standard bar mismatch: ${id} at ${iso}`);
+      checked++;
+    }
+  }
+  return checked;
+}
+
+function reportPath(args: string[]): string | undefined {
+  if (!args.includes("--output")) return;
+  const out = flag(args, "--output");
+  if (!out || out.startsWith("--")) throw new Error("missing output path");
+  if (lstatSync(out, { throwIfNoEntry: false })) throw new Error("output already exists");
+  const path = join(realpathSync(dirname(resolve(out))), basename(out));
+  for (const key of ["--source", "--db", "--target"]) {
+    const value = flag(args, key);
+    if (!value) continue;
+    const root = existsSync(value) ? realpathSync(value) : resolve(value);
+    if (path === root || path.startsWith(root + sep) ||
+        ["-wal", "-journal", "-shm"].some(suffix => path === root + suffix) ||
+        ["-objects", "-warehouse"].some(suffix => path === root + suffix || path.startsWith(root + suffix + sep))) {
+      throw new Error("output overlaps archive or SQLite files");
+    }
+  }
+  return path;
+}
+
 export async function verifyV6(args: string[], transport?: YahooCaptureTransport): Promise<VerifyResult> {
-  const output = flag(args, "--output");
+  const invalid = (message: string): VerifyResult => ({ exitCode: 1, results: { live: "unverified" }, gaps: [message] });
+  let output: string | undefined;
+  try {
+    output = reportPath(args);
+  } catch (error) {
+    return invalid(`invalid --output: ${error instanceof Error ? error.message : error}`);
+  }
+  for (const name of ["--baseline-bytes", "--max-bytes"]) {
+    const value = Number(flag(args, name));
+    if (args.includes(name) && (!Number.isSafeInteger(value) || value <= 0)) return invalid(`invalid ${name}`);
+  }
   const done = (result: VerifyResult) => {
-    if (output) writeFileSync(resolve(output), JSON.stringify(result, null, 2) + "\n", "utf8");
+    if (output) {
+      try {
+        // Exclusive creation also protects against replacement after the initial path check.
+        writeFileSync(output, JSON.stringify(result, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        return { ...result, exitCode: 1, gaps: [...result.gaps, `cannot write --output: ${String(error)}`] };
+      }
+    }
     return result;
   };
   let dbFlag = flag(args, "--db") ?? flag(args, "--target");
   const sourceFlag = flag(args, "--source");
+  let baselineBytes = args.includes("--baseline-bytes") ? Number(flag(args, "--baseline-bytes")) : null;
   let imported: Record<string, unknown> | undefined;
   if (sourceFlag) {
     const targetFlag = flag(args, "--target");
     if (!targetFlag) return { exitCode: 1, results: { live: "unverified" }, gaps: ["--source requires --target"] };
     try {
+      baselineBytes = statSync(sourceFlag).size;
       imported = await importV5(sourceFlag, targetFlag, false) as unknown as Record<string, unknown>;
       dbFlag = targetFlag;
     } catch (error) {
@@ -150,7 +218,7 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
   const raw = new DatabaseSync(dbPath, { readOnly: true });
   const conn = { db: raw, path: dbPath, close: () => raw.close() };
   const tables = new Set(conn.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row: any) => String(row.name)));
-  const required = ["yahoo_runs", "yahoo_capture_refs", "yahoo_objects", "yahoo_inputs"];
+  const required = ["yahoo_runs", "yahoo_captures", "yahoo_capture_refs", "yahoo_objects", "yahoo_inputs"];
   const missingTables = required.filter((name) => !tables.has(name));
   const results: Record<string, unknown> = { live, ...(imported ? { imported } : {}) };
   const gaps: string[] = [];
@@ -178,6 +246,14 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
       `SELECT COUNT(*) c FROM yahoo_captures c LEFT JOIN yahoo_capture_refs r
        ON c.run_id=r.run_id AND c.id=r.capture_id WHERE r.capture_id IS NULL`
     ).get()!.c);
+    // A resume trusts these receipts for every projected dataset, including
+    // quotes and options that have no corresponding daily or intraday bar.
+    const invalidReceipts = tables.has("yahoo_projection_receipts") ? Number(conn.db.prepare(
+      `SELECT COUNT(*) n FROM yahoo_projection_receipts p
+       LEFT JOIN yahoo_captures c ON c.run_id=p.run_id AND c.id=p.capture_id
+       LEFT JOIN instruments i ON i.id=p.instrument_id
+       WHERE c.id IS NULL OR c.digest IS NOT p.digest OR i.id IS NULL`
+    ).get()!.n) : 0;
     const objectRows = conn.db.prepare("SELECT digest,bytes,kind,root_path FROM yahoo_objects ORDER BY digest").all() as any[];
     let storedBytes = 0;
     let missingFiles = 0;
@@ -185,35 +261,36 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     const empty = new Set<string>();
     const leafCounts = new Map<string, number>();
     for (const row of objectRows) {
-      const path = objectPath(String(row.root_path), String(row.digest));
-      const stat = statSync(path, { throwIfNoEntry: false });
-      if (!stat?.isFile()) {
-        missingFiles++;
-        continue;
-      }
-      storedBytes += stat.size;
       try {
-        const compressed = readFileSync(path);
-        const body = gunzipSync(compressed);
-        const digest = createHash("sha256").update(body).digest("hex");
-        if (digest !== String(row.digest) || body.byteLength !== Number(row.bytes)) {
-          corruptObjects++;
-        } else {
-          if (!body.length) empty.add(String(row.digest));
-          const flattened = flattenResponseText(body.toString("utf8"), "application/json");
-          leafCounts.set(String(row.digest), flattened.leaves.length);
+        const root = String(row.root_path);
+        const digest = String(row.digest);
+        const stat = lstatSync(objectPath(root, digest), { throwIfNoEntry: false });
+        if (!stat) {
+          missingFiles++;
+          continue;
         }
+        storedBytes += stat.size;
+        const body = readVerifiedObject(root, digest, Number(row.bytes));
+        if (!body.length) empty.add(digest);
+        const flattened = flattenResponseText(body.toString("utf8"), "application/json");
+        leafCounts.set(digest, flattened.leaves.length);
       } catch {
         corruptObjects++;
       }
     }
     let leafMismatch = 0;
     let evidenceOnly = 0;
+    let mismatchedRefs = 0;
     let leaves = 0;
     for (const ref of conn.db.prepare(
-      `SELECT r.object_digest,r.leaf_count,c.dataset,c.error,c.http_status
+      `SELECT r.run_id,r.capture_id,r.object_digest,r.leaf_count,c.dataset,c.error,c.http_status
        FROM yahoo_capture_refs r JOIN yahoo_captures c ON c.run_id=r.run_id AND c.id=r.capture_id`
     ).iterate()) {
+      try {
+        assertCaptureReference(conn.db, String(ref.run_id), String(ref.capture_id));
+      } catch (error) {
+        if (++mismatchedRefs <= 5) gaps.push(`capture ${ref.capture_id}: ${String(error)}`);
+      }
       const digest = String(ref.object_digest);
       const stripped = empty.has(digest) && (ref.dataset === "discovery-page" || ref.dataset === "discovery-asset" ||
         (ref.error != null && ref.http_status === 0));
@@ -227,6 +304,7 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
       `SELECT COUNT(*) c FROM (
          SELECT c.run_id,c.task_key,COUNT(DISTINCT object_digest) n
          FROM yahoo_capture_refs r JOIN yahoo_captures c ON c.run_id=r.run_id AND c.id=r.capture_id
+         WHERE c.http_status BETWEEN 200 AND 299 AND c.error IS NULL
          GROUP BY c.run_id,c.task_key HAVING n > 1
        )`
     ).get() as any).c);
@@ -234,11 +312,14 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     const walBytes = existsSync(dbPath + "-wal") ? statSync(dbPath + "-wal").size : 0;
     const totalBytes = dbBytes + walBytes + storedBytes;
     const maxBytes = args.includes("--live") || flag(args, "--max-bytes") == null ? null : Number(flag(args, "--max-bytes"));
-    const baselineBytes = flag(args, "--baseline-bytes") == null ? null : Number(flag(args, "--baseline-bytes"));
     const oversize = (maxBytes != null && Number.isFinite(maxBytes) && totalBytes > maxBytes) ||
       (baselineBytes != null && Number.isFinite(baselineBytes) && totalBytes > Math.floor(baselineBytes * 0.25));
-    results.archive = missingCaptureRefs || repeated || missingRefs || missingCaptureMetadata || missingFiles || corruptObjects || leafMismatch ? "failed" : "complete";
-    results.space = oversize ? "failed" : "complete";
+    results.archive = !runs || !captures || missingCaptureRefs || invalidReceipts || mismatchedRefs || repeated || missingRefs ||
+      missingCaptureMetadata || missingFiles || corruptObjects || leafMismatch ? "failed" : "complete";
+    results.mismatchedRefs = mismatchedRefs;
+    results.invalidReceipts = invalidReceipts;
+    results.baselineBytes = baselineBytes;
+    results.space = oversize ? "failed" : baselineBytes == null ? "unverified" : "complete";
     results.captures = String(captures);
     results.objects = String(objects);
     results.refs = String(refs);
@@ -262,7 +343,9 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     results.stagingBytes = stagingBytes;
     results.totalWithWarehouseBytes = totalBytes + warehouseBytes;
     if (!runs) gaps.push("no yahoo runs");
+    if (!captures) gaps.push("no Yahoo captures");
     if (missingCaptureRefs) gaps.push(`missing capture refs: ${missingCaptureRefs}`);
+    if (invalidReceipts) gaps.push(`invalid projection receipts: ${invalidReceipts}`);
     if (missingRefs) gaps.push(`missing object refs: ${missingRefs}`);
     if (missingCaptureMetadata) gaps.push(`missing capture metadata: ${missingCaptureMetadata}`);
     if (missingFiles) gaps.push(`missing object files: ${missingFiles}`);
@@ -270,6 +353,18 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     if (leafMismatch) gaps.push(`leaf count mismatches: ${leafMismatch}`);
     if (repeated) gaps.push(`repeated capture keys with conflicting snapshots: ${repeated}`);
     if (oversize) gaps.push(`archive bytes exceed limit: ${totalBytes}`);
+    results.projectedBars = "unverified";
+    if (results.archive === "complete" && tables.has("yahoo_projection_receipts") &&
+        conn.db.prepare("SELECT 1 FROM pragma_table_info('daily_bars') WHERE name='yahoo_observed_at_ms'").get()) {
+      try {
+        const checked = await verifyProjectedBars(conn.db);
+        results.checkedCloses = checked;
+        if (checked) results.projectedBars = "complete";
+      } catch (error) {
+        results.projectedBars = "failed";
+        gaps.push(`projection: ${String(error)}`);
+      }
+    }
     if (args.includes("--packed")) {
       if (!runs || results.archive !== "complete") {
         results.packed = "unverified";
@@ -294,7 +389,7 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
       gaps.push(...controls.gaps);
       liveExit = controls.exitCode;
     }
-    const failed = !runs || missingCaptureRefs > 0 || missingRefs > 0 || missingCaptureMetadata > 0 || missingFiles > 0 || corruptObjects > 0 || leafMismatch > 0 || repeated > 0 || oversize;
+    const failed = results.archive === "failed" || results.projectedBars === "failed" || oversize;
     const exitCode = failed || results.packed === "failed" ? 1 : liveExit;
     return done({ exitCode, results, gaps });
   } finally {
