@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -281,6 +282,12 @@ def _option_page(con, relation, columns, expiry, where, params, base_sql, base_p
     return rows, total, total + base - seen, missing, gaps
 
 
+def _batches(con, names):
+    while batch := con.fetchmany(500):
+        for row in batch:
+            yield dict(zip(names, row))
+
+
 def _duckdb_query(
     generation_id: str,
     files: list[Path],
@@ -289,11 +296,13 @@ def _duckdb_query(
     limit: int,
     cursor: int,
     through: int,
+    readers: ExitStack | None = None,
 ) -> dict[str, Any]:
     import duckdb
 
-    con = duckdb.connect(":memory:")
-    try:
+    with ExitStack() as local:
+        # Only the pinned reader owns a cursor beyond this function.
+        con = (readers if readers is not None else local).enter_context(duckdb.connect(":memory:"))
         if files:
             path_list = ",".join("'" + str(path).replace("'", "''") + "'" for path in files)
             relation = f"read_parquet([{path_list}], union_by_name=true)"
@@ -383,6 +392,7 @@ def _duckdb_query(
         expiry_column = "expiration" if "expiration" in columns else ("expiry" if "expiry" in columns else None)
         gaps: list[str] = []
         missing = 0
+        sql = None
         if member_snapshot:
             # Expiry ends the winning version. Filtering it before ranking
             # would bring an older, open-ended membership back to life.
@@ -406,10 +416,7 @@ def _duckdb_query(
                 params.append(as_of)
             base_total = con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0]
             total = con.execute(f"SELECT COUNT(*) FROM {eligible} WHERE {active}", params).fetchone()[0]
-            rows = con.execute(
-                f"SELECT * FROM {eligible} WHERE {active} ORDER BY {key} LIMIT ? OFFSET ?",
-                [*params, limit, cursor],
-            ).fetchall()
+            sql = f"SELECT * FROM {eligible} WHERE {active} ORDER BY {key}"
         elif kind in {"daily", "financials"}:
             # Rank only after the as-of and quality filters. A later revision
             # must never displace the last known good value at an earlier time.
@@ -450,10 +457,7 @@ def _duckdb_query(
                     raise ValueError(_DAILY_CONFLICT)
             else:
                 total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
-            rows = con.execute(
-                f"SELECT * FROM {eligible} ORDER BY {business_key} LIMIT ? OFFSET ?",
-                [*params, limit, cursor],
-            ).fetchall()
+            sql = f"SELECT * FROM {eligible} ORDER BY {business_key}"
         elif kind == "options" and expiry_column and {"symbol", "contract"}.issubset(columns):
             rows, total, base_total, missing, gaps = _option_page(
                 con, relation, columns, expiry_column, where_sql, params, base_sql, base_params, request, limit, cursor,
@@ -462,25 +466,29 @@ def _duckdb_query(
             total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {where_sql}", params).fetchone()[0])
             base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
             order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
-            rows = con.execute(
-                f"SELECT * FROM {relation} WHERE {where_sql} ORDER BY {order_column} LIMIT ? OFFSET ?",
-                [*params, limit, cursor],
-            ).fetchall()
+            if kind == "members":
+                # A symbol may occur in many market/version rows. An unstable
+                # order can repeat or drop members across public OFFSET pages.
+                order_column = ", ".join(k for k in ("symbol", "market", "id", "versionId") if k in columns) or "1"
+            sql = f"SELECT * FROM {relation} WHERE {where_sql} ORDER BY {order_column}"
+        if sql is not None:
+            if readers is None:
+                rows = con.execute(sql + " LIMIT ? OFFSET ?", [*params, limit, cursor]).fetchall()
+            else:
+                con.execute(sql, params)
         names = [desc[0] for desc in con.description]
-        decoded = [dict(zip(names, row)) for row in rows]
+        decoded = _batches(con, names) if readers is not None else [dict(zip(names, row)) for row in rows]
         if kind == "financials":
             for row in decoded:
                 row.pop("ledgerAvailableAt", None)
                 row.pop("externalConflict", None)
-    finally:
-        con.close()
     if kind == "daily" and total == 0:
         gaps.append("open_session")
     excluded = max(0, base_total - total)
     if excluded:
         gaps.append("strict-as-of-excluded")
     missing = max(missing, (request.get("expectedCount") or 0) - total)
-    next_cursor = _encode_cursor(generation_id, cursor + len(decoded), _cursor_binding(kind, request)) if cursor + len(decoded) < total else None
+    next_cursor = _encode_cursor(generation_id, cursor + len(decoded), _cursor_binding(kind, request)) if readers is None and cursor + len(decoded) < total else None
     return {
         "generationId": generation_id,
         "through": through,
@@ -743,8 +751,12 @@ def _pending_revocations(conn: sqlite3.Connection, generation_id: str, files: li
             FROM read_parquet(?, union_by_name=true) WHERE {" AND ".join(filters)}""", args).fetchone()[0]
 
 
-def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -> dict[str, Any]:
+def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any], *,
+          readers: ExitStack | None = None) -> dict[str, Any]:
     kind, limit, raw_cursor, normalized = _parse_request(request)
+    if readers is not None and (generation_id == "latest" or kind not in {"members", "daily"}
+                                or "cursor" in request or "limit" in request):
+        raise ValueError("Streaming requires an unpaged, pinned members or daily query")
     if generation_id == "latest":
         latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").fetchone()
         if latest_row is None:
@@ -778,8 +790,10 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any])
     binding = _cursor_binding(kind, normalized)
     cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
     files = _partition_files(manifest, root, QUERY_DATASETS[kind]) if manifest else None
+    if readers is not None and files is None:
+        raise ValueError("Streaming requires a published warehouse generation")
     result = (
-        _duckdb_query(generation_id, files, kind, normalized, limit, cursor, through)
+        _duckdb_query(generation_id, files, kind, normalized, limit, cursor, through, readers)
         if files is not None
         else _sqlite_fallback(conn, generation_id, kind, normalized, limit, cursor, through)
     )

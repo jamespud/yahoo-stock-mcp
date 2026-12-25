@@ -474,3 +474,32 @@ def test_damaged_publication_cannot_seed_increment_or_serve_query(archive, damag
             query(db, "latest", {"query": "daily", "requireLatest": True})
         with pytest.raises(ValueError):
             build("next", archive[1]["sqlite"], db, "gen-1")
+
+
+def test_pinned_member_read_checks_partitions_once_across_batches(tmp_path, monkeypatch):
+    from stock_quant.warehouse import queries
+
+    archive = _archive(tmp_path, monkeypatch, member_updates=[
+        {"id": f"US:AAPL:{i:04d}", "observedAt": ms(10), "availableAt": ms(10), "validUntil": None} for i in range(1000)
+    ])
+    checked = []
+    original = queries._partition_files
+
+    def counted(manifest, root, dataset):
+        checked.append(dataset)
+        return original(manifest, root, dataset)
+
+    monkeypatch.setattr(queries, "_partition_files", counted)
+    _read(archive, "warehouse")
+    assert checked == ["members", "daily"]
+    # Public pagination must also be deterministic when every symbol ties.
+    with closing(sqlite3.connect(archive[0])) as db:
+        cursor = None
+        ids = []
+        while True:
+            page = queries.query(db, archive[1]["warehouse"], {"query": "members", "cursor": cursor})
+            ids.extend(row["id"] for row in page["rows"])
+            cursor = page["nextCursor"]
+            if not cursor:
+                break
+        assert len(ids) == len(set(ids)) == 1001

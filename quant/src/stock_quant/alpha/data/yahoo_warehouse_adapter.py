@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 from ...warehouse.queries import query as warehouse_query
@@ -51,28 +52,15 @@ def _generation_input(conn, request):
     return {**leaf, "members": members, "universes": universes}
 
 
-def _query_rows(conn, request, manifest, kind, **filters):
+def _query_rows(conn, request, manifest, readers, kind, **filters):
     generation = request.yahoo_v6.version_id
-
-    def fetch(cursor):
-        page = warehouse_query(conn, generation, {
-            "query": kind, "symbols": request.symbols, "limit": 500, "cursor": cursor, **filters,
-        })
-        if (page["generationId"] != generation or page["inputId"] != manifest["id"]
-                or page["through"] != manifest["through"] or page["libraryId"] != manifest["libraryId"]):
-            raise ValueError("Warehouse page does not match frozen Yahoo input")
-        return page
-
-    def rows(page):
-        while True:
-            yield from page["rows"]
-            if page.get("nextCursor") is None:
-                return
-            page = fetch(page["nextCursor"])
-
-    # The count describes the entire query and repeats on every page.
-    first = fetch(None)
-    return rows(first), first["excludedCount"]
+    result = warehouse_query(conn, generation, {
+        "query": kind, "symbols": request.symbols, **filters,
+    }, readers=readers)
+    if (result["generationId"] != generation or result["inputId"] != manifest["id"]
+            or result["through"] != manifest["through"] or result["libraryId"] != manifest["libraryId"]):
+        raise ValueError("Warehouse query does not match frozen Yahoo input")
+    return result["rows"], result["excludedCount"]
 
 
 class YahooWarehouseAdapter:
@@ -87,12 +75,12 @@ class YahooWarehouseAdapter:
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Expected a Yahoo v6 warehouse request")
         if not self.database_path or not self.database_path.is_file():
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Warehouse database is unavailable")
-        with read_snapshot(self.database_path) as conn:
+        with read_snapshot(self.database_path) as conn, ExitStack() as readers:
             manifest = _generation_input(conn, request)
             # Expiry is relative to each historical session, not the request cutoff.
-            members, _ = _query_rows(conn, request, manifest, "members")
+            members, _ = _query_rows(conn, request, manifest, readers, "members")
             daily, excluded = _query_rows(
-                conn, request, manifest, "daily", asOfMs=v6.as_of_ms,
+                conn, request, manifest, readers, "daily", asOfMs=v6.as_of_ms,
                 fromMs=int(request.start.timestamp() * 1000), toMs=int(request.end.timestamp() * 1000),
             )
             return daily_batch(request, manifest, members, daily, excluded=excluded)
