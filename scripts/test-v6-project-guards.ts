@@ -397,3 +397,26 @@ test("an option response missing an advertised strike cannot replace a complete 
   assert.match(incomplete.reasons.join(" "), /strike/i);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM options").get()?.n, 2);
 });
+
+for (const interval of ["1d", "5m"]) {
+  test(`a delayed or undated quote cannot change the currency of newer ${interval} bars`, async t => {
+    const { add, replay, db } = archive(t);
+    const data = chart(interval, [start + 3600], [99]);
+    Object.assign(data.chart.result[0].meta, { currency: "USD" });
+    const bars = await add("chart", data, { ...window, interval });
+    assert.equal((await replay(bars)).status, "complete");
+    const currency = () => db.prepare("SELECT currency FROM instruments").get()?.currency;
+    assert.equal(currency(), "USD");
+    const delayed = { fetchedAt: "2026-12-24T00:00:00Z" };
+    for (const regularMarketTime of [interval === "1d" ? start - day : start + 1800, undefined]) {
+      const price = { symbol: "AAPL", regularMarketPrice: 11, regularMarketTime, currency: "EUR" };
+      const quote = await add("quote", { quoteResponse: { result: [price] } }, {}, delayed);
+      const summary = await add("summary", { quoteSummary: { result: [{ price }] } }, { modules: "price" }, delayed);
+      for (const id of [quote, summary]) {
+        assert.equal((await replay(id)).status, "complete");
+        assert.equal(currency(), "USD");
+        assert.equal(db.prepare("SELECT yahoo_quote_json FROM sync_state").get()?.yahoo_quote_json ?? null, null);
+      }
+    }
+  });
+}

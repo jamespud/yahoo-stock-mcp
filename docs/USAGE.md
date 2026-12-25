@@ -113,6 +113,8 @@ Default download, speculative 6M/9M and additional trailing keys, and unverified
 
 Run `db:migrate` on existing v6 databases to apply 0031 and 0032. The CLI can retry failed local projections without another request when the archive is unchanged. Quote, bar and option writes use observation times to prevent older replays from replacing newer data. Existing bars and options have no inferred observation time. Migration 0032 converts Yahoo intraday timestamps to UTC seconds for bounded queries and preserves the existing canonical row on collision.
 
+In `get_quote`, once a trade has a market timestamp, an older or undated trade cannot replace it. `quote.runId`, `captureId`, `observedAt` and `marketTime` describe the trade when a price is available. Bid and ask updates carry separate `bidEvidence` and `askEvidence`. If a currency correction invalidates the last quote, its archived response remains available and the current price is empty until a matching trade arrives.
+
 A manifest must be able to satisfy each requested dataset within its selected scopes, depth and time range. For example, options require depth 3 or higher when depth is specified. Streaming requires `streamSeconds`. The same checks apply to previews. A class share such as `BRK-B` retains its underlying ticker even when Yahoo uses `BRKB` in the contract ID.
 
 Financial replay rechecks conflicts and selects the latest trusted observation across currencies and bases for each standard field. Reported values win ties. When evidence for a published Yahoo value becomes invalid, replay restores the previous trusted projection or withdraws the value if none remains.

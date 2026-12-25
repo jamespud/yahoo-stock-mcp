@@ -119,15 +119,96 @@ function bindInstruments(
   return Object.assign(write, { existing });
 }
 
-function updateCurrency(db: SqliteConnection["db"], instrumentId: number, currency: string | undefined, observedAt: number) {
-  if (!currency) return;
-  db.prepare(`UPDATE instruments SET currency=?, updated_at=CURRENT_TIMESTAMP
-      WHERE id=? AND currency IS NOT ? AND (currency IS NULL OR (
-        NOT EXISTS (SELECT 1 FROM daily_bars WHERE instrument_id=instruments.id AND yahoo_observed_at_ms>?)
-        AND NOT EXISTS (SELECT 1 FROM intraday_bars WHERE instrument_id=instruments.id AND yahoo_observed_at_ms>?)
-        AND NOT EXISTS (SELECT 1 FROM sync_state WHERE instrument_id=instruments.id
-          AND json_extract(yahoo_quote_json,'$.observedAt')>?)
-      ))`).run(currency, instrumentId, currency, observedAt, observedAt, new Date(observedAt).toISOString());
+function marketSeconds(value: unknown, observedAt: number): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value * 1000 <= observedAt
+    ? value : null;
+}
+
+// Bars share the instrument currency. Check both receipt and trading dates
+// before relabeling them. For competing quotes, compare market clocks first
+// so that replaying a chart after a delayed quote yields the same result.
+function updateCurrency(
+  db: SqliteConnection["db"], instrumentId: number, currency: string | undefined,
+  observedAt: number, marketTime: number | null,
+): boolean {
+  if (!currency) return true;
+  const current = db.prepare("SELECT currency FROM instruments WHERE id=?").get(instrumentId)?.currency;
+  if (current === currency) return true;
+  const saved = db.prepare(`UPDATE instruments SET currency=$currency, updated_at=CURRENT_TIMESTAMP
+    WHERE id=$id AND (currency IS NULL OR (
+      NOT EXISTS (SELECT 1 FROM daily_bars WHERE instrument_id=$id
+        AND (yahoo_observed_at_ms>$received OR $market IS NULL OR trade_date>date($market,'unixepoch')))
+      AND NOT EXISTS (SELECT 1 FROM intraday_bars WHERE instrument_id=$id
+        AND (yahoo_observed_at_ms>$received OR $market IS NULL OR ts>datetime($market,'unixepoch')))
+      AND NOT EXISTS (SELECT 1 FROM sync_state WHERE instrument_id=$id AND yahoo_quote_json IS NOT NULL
+        AND CASE WHEN json_extract(yahoo_quote_json,'$.marketTime') IS NULL
+          THEN json_extract(yahoo_quote_json,'$.observedAt')>$iso
+          ELSE json_extract(yahoo_quote_json,'$.marketTime')>COALESCE($market,0) END)
+    ))`).run({
+      $currency: currency, $id: instrumentId, $received: observedAt,
+      $market: marketTime, $iso: new Date(observedAt).toISOString(),
+    });
+  if (!saved.changes) return false;
+  // Only the derived snapshot is invalidated. The original quote stays in the archive.
+  db.prepare(`UPDATE sync_state SET yahoo_quote_json=NULL, last_quote_at=NULL
+    WHERE instrument_id=? AND json_extract(yahoo_quote_json,'$.currency')<>?`).run(instrumentId, currency);
+  return true;
+}
+
+interface QuoteEvidence {
+  runId: string;
+  captureId: string;
+  observedAt: string;
+  marketTime: number | null;
+}
+
+interface QuoteSnapshot extends QuoteEvidence {
+  source: "yahoo";
+  price: number | null;
+  currency: string | null;
+  bid: number | null;
+  ask: number | null;
+  bidEvidence?: QuoteEvidence;
+  askEvidence?: QuoteEvidence;
+}
+
+function newerQuote(next: QuoteEvidence, previous: QuoteEvidence): boolean {
+  return next.observedAt > previous.observedAt &&
+    (previous.marketTime == null || (next.marketTime != null && next.marketTime >= previous.marketTime));
+}
+
+// Top-level evidence belongs to the trade, or the latest book update until
+// a trade is known. A partial update must not relabel an older field.
+function mergeQuote(previous: QuoteSnapshot | null, next: QuoteEvidence, quote: any): QuoteSnapshot | null {
+  const price = [quote.regularMarketPrice, quote.price].find(Number.isFinite);
+  const trade = price != null && (previous?.price == null || newerQuote(next, previous));
+  const currency = quote.currency ?? previous?.currency ?? null;
+  const changedCurrency = previous?.currency != null && previous.currency !== currency;
+  if (changedCurrency && !trade) return null;
+
+  const snapshot: QuoteSnapshot = previous && !changedCurrency ? { ...previous } :
+    { source: "yahoo", ...next, currency, price: null, bid: null, ask: null };
+  if (trade) Object.assign(snapshot, next, { price, currency });
+  let changed = trade;
+  for (const side of ["bid", "ask"] as const) {
+    const key = side === "bid" ? "bidEvidence" : "askEvidence";
+    // Older snapshots used one receipt for all three values.
+    if (previous && snapshot[side] != null && !snapshot[key]) {
+      const { runId, captureId, observedAt, marketTime } = previous;
+      snapshot[key] = { runId, captureId, observedAt, marketTime };
+    }
+    if (!Number.isFinite(quote[side])) continue;
+    const prior = snapshot[key];
+    if (prior && !newerQuote(next, prior)) continue;
+    if (!prior && previous && (next.observedAt <= previous.observedAt ||
+        (next.marketTime != null && previous.marketTime != null && next.marketTime < previous.marketTime))) continue;
+    snapshot[side] = quote[side];
+    snapshot[key] = next;
+    changed = true;
+  }
+  if (!changed) return null;
+  if (snapshot.price == null && next.observedAt >= snapshot.observedAt) Object.assign(snapshot, next, { currency });
+  return snapshot;
 }
 
 function projectQuote(db: SqliteConnection["db"], data: any, capture: Capture, runId: string, instrument: InstrumentWriter): boolean {
@@ -135,25 +216,24 @@ function projectQuote(db: SqliteConnection["db"], data: any, capture: Capture, r
   if (!quote || typeof quote.symbol !== "string" || !quote.symbol.trim()) return false;
   const observedAt = Date.parse(capture.fetchedAt);
   const id = instrument(quote.symbol);
-  const snapshot = {
-    source: "yahoo", runId, captureId: capture.id, observedAt: new Date(observedAt).toISOString(),
-    price: [quote.regularMarketPrice, quote.price].find(Number.isFinite) ?? null,
-    bid: Number.isFinite(quote.bid) ? quote.bid : null,
-    ask: Number.isFinite(quote.ask) ? quote.ask : null,
-    currency: quote.currency ?? null, marketTime: Number.isSafeInteger(quote.regularMarketTime) ? quote.regularMarketTime : null,
+  const next: QuoteEvidence = {
+    runId, captureId: capture.id, observedAt: new Date(observedAt).toISOString(),
+    marketTime: marketSeconds(quote.regularMarketTime, observedAt),
   };
-  const saved = db.prepare(
+  // projectCapture holds a SQLite write transaction through this read, merge and receipt.
+  const stored = db.prepare("SELECT yahoo_quote_json FROM sync_state WHERE instrument_id=?").get(id);
+  const previous: QuoteSnapshot | null = stored?.yahoo_quote_json ? JSON.parse(String(stored.yahoo_quote_json)) : null;
+  const snapshot = mergeQuote(previous, next, quote);
+  if (!snapshot) return true;
+  if (!updateCurrency(db, id, snapshot.currency ?? undefined, observedAt, next.marketTime)) return true;
+  db.prepare(
     `INSERT INTO sync_state(instrument_id,last_quote_at,yahoo_quote_json)
      VALUES (?, datetime(? / 1000, 'unixepoch'), ?)
-     ON CONFLICT(instrument_id) DO UPDATE SET last_quote_at=excluded.last_quote_at,
-       yahoo_quote_json=excluded.yahoo_quote_json, updated_at=CURRENT_TIMESTAMP
-     WHERE sync_state.yahoo_quote_json IS NULL OR
-       (json_extract(sync_state.yahoo_quote_json,'$.observedAt') < json_extract(excluded.yahoo_quote_json,'$.observedAt')
-        AND COALESCE(json_extract(sync_state.yahoo_quote_json,'$.marketTime') <=
-                     json_extract(excluded.yahoo_quote_json,'$.marketTime'), 1))`
+     ON CONFLICT(instrument_id) DO UPDATE SET
+       last_quote_at=MAX(COALESCE(sync_state.last_quote_at,''),excluded.last_quote_at),
+       yahoo_quote_json=excluded.yahoo_quote_json, updated_at=CURRENT_TIMESTAMP`
   ).run(id, observedAt, JSON.stringify(snapshot));
-  if (saved.changes) updateCurrency(db, id, quote.currency, observedAt);
-  if (saved.changes) instrument(quote.symbol, {
+  instrument(quote.symbol, {
     longName: quote.longName,
     shortName: quote.shortName,
     fullExchangeName: quote.fullExchangeName,
@@ -173,7 +253,9 @@ function projectSummary(db: SqliteConnection["db"], data: any, capture: Capture,
     shortName: result?.price?.shortName,
     fullExchangeName: result?.price?.exchangeName,
   });
-  updateCurrency(db, id, result.price?.currency, Date.parse(capture.fetchedAt));
+  const observedAt = Date.parse(capture.fetchedAt);
+  updateCurrency(db, id, result.price?.currency, observedAt,
+    marketSeconds(result.price?.regularMarketTime, observedAt));
   const sector = db.prepare("SELECT json_extract(calendar_json, '$.stock.sector') AS target FROM yahoo_runs WHERE id=?").get(runId);
   if (sector?.target) {
     const target = JSON.parse(String(sector.target));
@@ -530,7 +612,7 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, i
          yahoo_observed_at_ms=excluded.yahoo_observed_at_ms
        WHERE intraday_bars.yahoo_observed_at_ms IS NULL OR excluded.yahoo_observed_at_ms > intraday_bars.yahoo_observed_at_ms`);
   let instrumentId: number | undefined;
-  let changed = false;
+  let latestBar: number | undefined;
   for (const [i, ts] of result.timestamp.entries()) {
     if (!Number.isSafeInteger(ts) || ts < start || ts >= end) continue;
     if (daily && !isClosedDailyBar(result.meta, ts, capture.fetchedAt)) continue;
@@ -545,11 +627,11 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, i
     const saved = daily
       ? insert.run(instrumentId, iso.slice(0, 10), open, high, low, close, numericText(adj?.[i]), volume, observedAt)
       : insert.run(instrumentId, iso.slice(0, 19).replace("T", " "), interval, open, high, low, close, volume, observedAt);
-    changed ||= Boolean(saved.changes);
+    if (saved.changes) latestBar = Math.max(latestBar ?? ts, ts);
   }
   if (instrumentId == null) return false;
-  if (!changed) return true;
-  updateCurrency(db, instrumentId, result.meta.currency, observedAt);
+  if (latestBar == null) return true;
+  updateCurrency(db, instrumentId, result.meta.currency, observedAt, latestBar);
   if (daily) {
     // Replaying an older window must not move the cursor back or retain a wall-clock timestamp.
     db.prepare(

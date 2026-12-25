@@ -336,3 +336,89 @@ test("a lightweight stock run freezes a bounded V6 plan before the first send", 
   const keys = JSON.parse(tasks.find(r=>r.dataset==="statements")!.query_json).type.split(",");
   assert.ok(keys.includes("EQT07_12M") && keys.includes("EQT07_3M"));
 });
+
+async function receiveQuote(received: string, data: Record<string, unknown>) {
+  const quoteResponse = { result: [{ symbol: "AAPL", currency: "USD", ...data }] };
+  const result = await execute(standard("quote"), { transport: response({ quoteResponse }, received) });
+  assert.equal(result.exitCode, 0);
+  return result.id;
+}
+
+test("missing or malformed time cannot erase a known trade time and admit stale prices", async t => {
+  const db = await sandbox(t);
+  const first = await receiveQuote(firstTime, { regularMarketPrice: 99, regularMarketTime: 1704229200 });
+  const saved = (await getQuote("AAPL"))!.quote;
+  assert.equal(saved.runId, first);
+  const cursor = () => db.prepare("SELECT last_quote_at FROM sync_state WHERE instrument_id=1").get().last_quote_at;
+  const initial = cursor();
+  for (const regularMarketTime of [undefined, null, "1703898000", 1703898000]) {
+    await receiveQuote(laterTime, { regularMarketPrice: 66, regularMarketTime });
+    assert.deepEqual((await getQuote("AAPL"))!.quote, saved);
+    assert.equal(cursor(), initial);
+  }
+  await receiveQuote("2024-01-05T12:00:00.000Z", { regularMarketPrice: 11, regularMarketTime: 1703898000 });
+  assert.equal((await getQuote("AAPL"))?.price, 99);
+  await receiveQuote("2024-01-06T12:00:00.000Z", { regularMarketPrice: 105, regularMarketTime: 1704488400 });
+  assert.equal((await getQuote("AAPL"))?.price, 105);
+});
+
+test("partial book updates preserve the trade, opposite side and their original evidence", async t => {
+  const db = await sandbox(t);
+  const trade = await receiveQuote(firstTime, { regularMarketPrice: 99, regularMarketTime: 1704229200 });
+  const bid = await receiveQuote(laterTime, { bid: 110, regularMarketTime: 1704315600 });
+  assert.equal((await getQuote("AAPL"))?.price, 99);
+  const ask = await receiveQuote("2024-01-05T12:00:00.000Z", { ask: 112, regularMarketTime: 1704402000 });
+  const current = (await getQuote("AAPL"))!.quote;
+  assert.deepEqual([current.price, current.bid, current.ask], [99, 110, 112]);
+  assert.deepEqual([current.runId, current.observedAt, current.marketTime], [trade, firstTime, 1704229200]);
+  assert.equal(current.bidEvidence.runId, bid);
+  assert.equal(current.askEvidence.runId, ask);
+  await project(db, bid, "symbol:AAPL");
+  assert.deepEqual((await getQuote("AAPL"))!.quote, current);
+  await receiveQuote("2024-01-06T12:00:00.000Z", { regularMarketPrice: 111, regularMarketTime: 1704488400 });
+  assert.equal((await getQuote("AAPL"))?.price, 111);
+});
+
+test("replacing a trade keeps evidence from a legacy bid and ask across replays", async t => {
+  const db = await sandbox(t);
+  const old = await receiveQuote(firstTime, { regularMarketPrice: 99, regularMarketTime: 1704229200, bid: 98, ask: 100 });
+  db.exec("UPDATE sync_state SET yahoo_quote_json=json_remove(yahoo_quote_json,'$.bidEvidence','$.askEvidence')");
+  const newer = await receiveQuote(laterTime, { regularMarketPrice: 104, regularMarketTime: 1704315600 });
+  await project(db, old, "symbol:AAPL");
+  const current = (await getQuote("AAPL"))!.quote;
+  assert.deepEqual([current.price, current.runId, current.observedAt], [104, newer, laterTime]);
+  assert.deepEqual([current.bid, current.ask], [98, 100]);
+  for (const side of [current.bidEvidence, current.askEvidence]) {
+    assert.equal(side.runId, old);
+    assert.equal(side.observedAt, firstTime);
+    assert.equal(side.marketTime, 1704229200);
+  }
+});
+
+test("a current bid without a trade timestamp can fill an empty side without touching the trade", async t => {
+  await sandbox(t);
+  const trade = await receiveQuote(firstTime, { regularMarketPrice: 99, regularMarketTime: 1704229200 });
+  const book = await receiveQuote(laterTime, { bid: 101 });
+  const current = (await getQuote("AAPL"))!.quote;
+  assert.deepEqual([current.price, current.runId, current.marketTime], [99, trade, 1704229200]);
+  assert.equal(current.bid, 101);
+  assert.equal(current.bidEvidence.runId, book);
+  assert.equal(current.bidEvidence.marketTime, null);
+});
+
+test("replaying a newer trading day after a delayed old quote cannot return a price in the wrong currency", async t => {
+  const db = await sandbox(t);
+  const old = await receiveQuote(laterTime, { regularMarketPrice: 11, currency: "EUR", regularMarketTime: 1703898000 });
+  const chart = { result: [{
+    meta: { symbol: "AAPL", currency: "USD", dataGranularity: "1d" },
+    timestamp: [1704205800], indicators: { quote: [{ close: [99] }] },
+  }] };
+  const run = await execute(standard("chart"), {
+    now: () => Date.parse(firstTime), stockChart: { from: "2024-01-01" },
+    transport: response({ chart }, firstTime),
+  });
+  assert.equal(run.exitCode, 0);
+  await project(db, old, "symbol:AAPL");
+  const current = await getQuote("AAPL");
+  assert.deepEqual([current?.currency, current?.latestBar.close, current?.price], ["USD", "99", null]);
+});
