@@ -1,69 +1,22 @@
-import { test, beforeEach, afterEach } from "node:test";
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Response } from "undici";
 import { YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { execute } from "../src/services/yahoo-command.js";
 import { prepareRun } from "../src/services/yahoo-full.service.js";
 import { createYahooRun } from "../src/storage/yahoo-full.js";
-import { openDatabase } from "../src/storage/database.js";
-import { applySqliteMigrations } from "../src/storage/migrations.js";
-import { closeStorageBackend, sqliteDatabase } from "../src/storage/sqlite.js";
 import type { YahooTask } from "../src/providers/yahoo-contracts.js";
+import { calls, executionFixture, quotes, transport } from "./yahoo-execution-fixture.js";
+
 let tmp: string;
 let db: any;
-let calls: string[];
-const previous = { ...process.env };
-beforeEach(async () => {
-  tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-exec-"));
-  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = resolve(tmp, "test.db");
-  delete process.env.YAHOO_STOCK_MCP_OBJECT_ROOT;
-  const conn = openDatabase(process.env.YAHOO_STOCK_MCP_SQLITE_PATH);
-  applySqliteMigrations(conn);
-  conn.close();
-  db = await sqliteDatabase();
-  calls = [];
-});
-afterEach(() => {
-  closeStorageBackend();
-  for (const k of ["YAHOO_STOCK_MCP_SQLITE_PATH", "YAHOO_STOCK_MCP_OBJECT_ROOT"]) {
-    if (previous[k] == null) delete process.env[k];
-    else process.env[k] = previous[k];
-  }
-  rmSync(tmp, { recursive: true, force: true });
+beforeEach(async t => {
+  ({tmp, db} = await executionFixture(t));
 });
 
-const quotes = { symbols: ["AAPL", "MSFT"], datasets: ["quote"], includeDiscovery: false };
-const transport = {
-  async capture(t: YahooTask) {
-    calls.push(t.scopeKey);
-    const bodyText = JSON.stringify({
-      quoteResponse: { result: [{ symbol: t.scopeKey.slice(7), regularMarketPrice: 42 }] },
-    });
-    return {
-      ...t,
-      ...t.request,
-      body: t.request.body ? JSON.stringify(t.request.body) : null,
-      id: randomUUID(),
-      status: 200,
-      fetchedAt: new Date().toISOString(),
-      bodyText,
-      byteLength: Buffer.byteLength(bodyText),
-      contentType: "application/json",
-      digest: createHash("sha256").update(bodyText).digest("hex"),
-      leaves: [],
-      redactedPaths: [],
-      error: null,
-    };
-  },
-} as any;
-afterEach(() => {
-  if (previous.YAHOO_STOCK_MCP_PYTHON) process.env.YAHOO_STOCK_MCP_PYTHON = previous.YAHOO_STOCK_MCP_PYTHON;
-  else delete process.env.YAHOO_STOCK_MCP_PYTHON;
-});
 test("default download restriction is a visible diagnostic and explicit download remains required", async () => {
   for (const explicit of [false, true]) {
     const plan = prepareRun(
@@ -254,7 +207,7 @@ test("scheduled close reuses frozen membership, projects one quote and avoids a 
   const start = await schedule(manifest, opts);
   assert.equal(start.exitCode, 0, JSON.stringify(start.parts));
   assert.equal(db.prepare("SELECT count(*) n FROM yahoo_market_sessions").get().n, 1);
-  calls = [];
+  calls.length = 0;
   now = Date.parse(close) - 1000;
   await schedule(manifest, opts);
   assert.deepEqual(calls, []);
@@ -266,7 +219,7 @@ test("scheduled close reuses frozen membership, projects one quote and avoids a 
     db.prepare("SELECT last_calendar_version FROM yahoo_scheduler_state").get().last_calendar_version,
     db.prepare("SELECT version FROM yahoo_market_sessions").get().version,
   );
-  calls = [];
+  calls.length = 0;
   now += 86400000;
   assert.equal((await schedule(manifest, opts)).exitCode, 0);
   assert.deepEqual(calls, ["universe:US", "universe:US"]);
@@ -315,7 +268,7 @@ test("learning a past close during initial refresh does not immediately repeat q
   }};
   const manifest={symbols:["AAPL"],regions:["US"],datasets:["quote"],includeDiscovery:false};
   assert.equal((await schedule(manifest,options)).exitCode,0);
-  calls=[];
+  calls.length = 0;
   const next=await schedule(manifest,options);
   assert.deepEqual(calls,[]);
   assert.equal(next.retryAt,"2026-12-26T02:00:00.000Z");
@@ -382,7 +335,7 @@ test("a failed close refresh retains the original run and only retries the rejec
     },
   } });
   assert.equal(failed.exitCode, 1);
-  calls = [];
+  calls.length = 0;
   const cooling = await schedule(manifest, options);
   assert.equal(cooling.id, failed.id);
   assert.equal(cooling.status, "paused");
@@ -449,7 +402,7 @@ test("native close retries preserve repeated failures, spent budget and standard
   }) };
   const opened = await schedule(manifest, options);
   assert.equal(opened.exitCode, 0, JSON.stringify(opened.parts));
-  calls = [];
+  calls.length = 0;
   clock = Date.parse(closeTime);
   offline = true;
   const failed = await schedule(manifest, options);
@@ -469,7 +422,7 @@ test("native close retries preserve repeated failures, spent budget and standard
   assert.equal(first[0].http_status, 0);
   assert.match(first[0].error, /network request failed/);
   assert.equal(spent(), 6);
-  calls = [];
+  calls.length = 0;
   assert.equal((await execute({ resume: failed.id }, options)).status, "paused");
   assert.deepEqual(calls, []);
   clock += 1000;
@@ -483,7 +436,7 @@ test("native close retries preserve repeated failures, spent budget and standard
   assert.deepEqual(errors[0], first[0]);
   assert.equal(errors.length, 2);
   assert.equal(errors[1].http_status, 0);
-  calls = [];
+  calls.length = 0;
   offline = false;
   clock += 60_000;
   assert.equal((await schedule(manifest, options)).status, "paused");
@@ -565,7 +518,7 @@ test("native transport exhaustion on a dated option retries that expiry without 
   assert.equal(result.exitCode, 1);
   assert.deepEqual(calls, ["root", "1704153600", "1704153600", "1704153600"]);
   offline = false;
-  calls = [];
+  calls.length = 0;
   const recovered = await execute({ resume: result.id }, { now, transport });
   assert.deepEqual(calls, ["1704153600"]);
   assert.equal(recovered.exitCode, 0);

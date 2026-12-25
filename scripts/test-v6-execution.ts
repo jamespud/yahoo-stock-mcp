@@ -1,64 +1,23 @@
-import { test, beforeEach, afterEach } from "node:test";
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { execute } from "../src/services/yahoo-command.js";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
-import { closeStorageBackend, sqliteDatabase } from "../src/storage/sqlite.js";
 import { buildCatalogTasks } from "../src/providers/yahoo-catalog.js";
 import type { YahooTask } from "../src/providers/yahoo-contracts.js";
 
+import { calls, executionFixture, quotes, transport } from "./yahoo-execution-fixture.js";
+
 let tmp: string;
 let db: any;
-let calls: string[];
-const previous = { ...process.env };
-beforeEach(async () => {
-  tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-exec-"));
-  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = resolve(tmp, "test.db");
-  delete process.env.YAHOO_STOCK_MCP_OBJECT_ROOT;
-  const conn = openDatabase(process.env.YAHOO_STOCK_MCP_SQLITE_PATH);
-  applySqliteMigrations(conn);
-  conn.close();
-  db = await sqliteDatabase();
-  calls = [];
-});
-afterEach(() => {
-  closeStorageBackend();
-  for (const k of ["YAHOO_STOCK_MCP_SQLITE_PATH", "YAHOO_STOCK_MCP_OBJECT_ROOT"]) {
-    if (previous[k] == null) delete process.env[k];
-    else process.env[k] = previous[k];
-  }
-  rmSync(tmp, { recursive: true, force: true });
+beforeEach(async t => {
+  ({tmp, db} = await executionFixture(t));
 });
 
-const quotes = { symbols: ["AAPL", "MSFT"], datasets: ["quote"], includeDiscovery: false };
-const transport = {
-  async capture(t: YahooTask) {
-    calls.push(t.scopeKey);
-    const bodyText = JSON.stringify({
-      quoteResponse: { result: [{ symbol: t.scopeKey.slice(7), regularMarketPrice: 42 }] },
-    });
-    return {
-      ...t,
-      ...t.request,
-      body: t.request.body ? JSON.stringify(t.request.body) : null,
-      id: randomUUID(),
-      status: 200,
-      fetchedAt: new Date().toISOString(),
-      bodyText,
-      byteLength: Buffer.byteLength(bodyText),
-      contentType: "application/json",
-      digest: createHash("sha256").update(bodyText).digest("hex"),
-      leaves: [],
-      redactedPaths: [],
-      error: null,
-    };
-  },
-} as any;
 test("group shares a request ceiling and resumes with a raised budget", async () => {
   const first = await execute({ ...quotes, maxRequests: 1 }, { transport });
   assert.equal(calls.length, 1);
@@ -417,7 +376,7 @@ test("a scheduled ceiling survives a crash between creation and dispatch", async
       /stop/,
     );
     const { resume_id } = db.prepare("SELECT resume_id FROM yahoo_schedules ORDER BY rowid DESC LIMIT 1").get();
-    calls = [];
+    calls.length = 0;
     await execute({ resume: resume_id }, { transport });
     assert.equal(calls.length, 1);
   }

@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { config } from "../src/config.js";
 import { getQuote, getIntradayBars, getOptions } from "../src/services/query.service.js";
@@ -13,24 +10,11 @@ import type { YahooTask } from "../src/providers/yahoo-contracts.js";
 import { execute, schedule } from "../src/services/yahoo-command.js";
 import { project } from "../src/services/yahoo-project.js";
 import { refreshStock } from "../src/services/yahoo-stock-refresh.js";
-import { openDatabase } from "../src/storage/database.js";
-import { applySqliteMigrations } from "../src/storage/migrations.js";
-import { closeStorageBackend, sqliteDatabase } from "../src/storage/sqlite.js";
+import type { sqliteDatabase } from "../src/storage/sqlite.js";
+import { executionFixture, transport as quote } from "./yahoo-execution-fixture.js";
 
 async function sandbox(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "stock-refresh-"));
-  const old = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
-  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = join(root, "stock.db");
-  const conn = openDatabase(process.env.YAHOO_STOCK_MCP_SQLITE_PATH);
-  applySqliteMigrations(conn);
-  conn.close();
-  t.after(() => {
-    closeStorageBackend();
-    if (old === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
-    else process.env.YAHOO_STOCK_MCP_SQLITE_PATH = old;
-    rmSync(root, { recursive: true, force: true });
-  });
-  const db = await sqliteDatabase();
+  const { db } = await executionFixture(t);
   db.exec("INSERT INTO instruments(id,symbol) VALUES(1,'AAPL')");
   return db;
 }
@@ -39,17 +23,6 @@ const investing = async () => ({
   status: 200, text: JSON.stringify({ data: { investingAsset: { ticker: "AAPL", investingID: 1 } } }),
 });
 const rejected = { capture: async () => { throw new Error("yahoo: no cookie"); } } as any;
-const quote = {
-  async capture(task: YahooTask) {
-    const bodyText = JSON.stringify({ quoteResponse: { result: [{ symbol: "AAPL", regularMarketPrice: 42 }] } });
-    return {
-      ...task, ...task.request, id: randomUUID(), body: null, status: 200, fetchedAt: new Date().toISOString(),
-      bodyText, byteLength: Buffer.byteLength(bodyText), contentType: "application/json",
-      digest: createHash("sha256").update(bodyText).digest("hex"), leaves: [], redactedPaths: [], error: null,
-    };
-  },
-} as any;
-
 function quoteRefresh(db: Awaited<ReturnType<typeof sqliteDatabase>>, transport: typeof quote, handler = investing) {
   // Limit the stock run to a single required capture so a real resume can complete offline.
   return runWithInvestingRequestHandler(handler, () => execute(
