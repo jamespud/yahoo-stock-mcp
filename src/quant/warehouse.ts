@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -55,6 +55,23 @@ export function warehouseRoot(dbPath: string): string {
   return join(dirname(resolved), `${basename(resolved)}-warehouse`);
 }
 
+export function validJobId(id: string): boolean {
+  return typeof id === "string" && /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(id)
+    && !id.endsWith(".") && !/^(?:latest$|(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$))/i.test(id);
+}
+
+// All paths below the configured root must be real directories. In particular
+// a linked .staging or generations directory must never redirect cleanup.
+function jobPath(root: string, area: ".staging" | "generations", id: string): string {
+  const parent = join(root, area);
+  const path = join(parent, id);
+  for (const dir of [parent, path]) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error("unsafe warehouse directory");
+  }
+  return path;
+}
+
 export async function runWorker(
   op: "check" | "build" | "query",
   jobId: string,
@@ -62,10 +79,12 @@ export async function runWorker(
   payload: Record<string, unknown> = {}
 ): Promise<WarehouseWorkerResult> {
   if (!["check", "build", "query"].includes(op)) throw new Error(`unsupported warehouse operation: ${op}`);
+  if (op === "build" && !validJobId(jobId)) throw new Error("invalid warehouse job id");
   const python = pythonExecutable();
   const db = process.env.YAHOO_STOCK_MCP_SQLITE_PATH ?? "";
   if (!db) throw new Error("YAHOO_STOCK_MCP_SQLITE_PATH is required");
   const parentId = typeof payload.parentId === "string" ? payload.parentId : "";
+  if (op === "build" && parentId && !validJobId(parentId)) throw new Error("invalid warehouse parent id");
   const args = op === "check"
     ? ["-m", "stock_quant.warehouse", "check", db]
     : op === "build"
@@ -118,9 +137,6 @@ function verifyStagedManifest(manifest: WarehouseManifest, stagingRoot: string):
     throw new Error("invalid warehouse manifest identity");
   }
   if (!/^[a-f0-9]{64}$/.test(String(manifest.digest ?? ""))) throw new Error("invalid warehouse manifest digest");
-  if (!inside(warehouseRoot(process.env.YAHOO_STOCK_MCP_SQLITE_PATH!), stagingRoot)) {
-    throw new Error("warehouse staging root escapes the configured root");
-  }
   if (!Array.isArray(manifest.partitions)) throw new Error("warehouse manifest has no partitions");
   const seen = new Set<string>();
   const digestLines: string[] = [];
@@ -134,7 +150,8 @@ function verifyStagedManifest(manifest: WarehouseManifest, stagingRoot: string):
     }
     const path = resolve(stagingRoot, partition.relativePath);
     if (!inside(stagingRoot, path)) throw new Error("warehouse partition path escapes staging root");
-    const stat = statSync(path, { throwIfNoEntry: false });
+    if (realpathSync(path) !== path) throw new Error("warehouse partition is linked");
+    const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat?.isFile() || stat.size !== partition.bytes) throw new Error(`warehouse partition size mismatch: ${partition.relativePath}`);
     const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
     if (digest !== partition.digest) throw new Error(`warehouse partition digest mismatch: ${partition.relativePath}`);
@@ -145,8 +162,8 @@ function verifyStagedManifest(manifest: WarehouseManifest, stagingRoot: string):
 }
 
 export async function buildWarehouse(inputId: string, requestedJobId?: string): Promise<{ id: string; status: "complete" | "failed"; required: boolean; reasons: string[] }> {
-  const jobId = requestedJobId?.trim() || "gen-" + randomUUID();
-  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(jobId)) {
+  const jobId = requestedJobId === undefined ? "gen-" + randomUUID() : requestedJobId;
+  if (!validJobId(jobId)) {
     return { id: jobId, status: "failed", required: true, reasons: ["invalid warehouse job id"] };
   }
   const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH ?? "";
@@ -169,12 +186,18 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
   if (!(await checkWarehouse())) {
     return { id: jobId, status: "failed", required: true, reasons: ["warehouse runtime unavailable: Python >=3.12, pyarrow >=21,<27 and duckdb >=1.3,<2 are required"] };
   }
-  let stagingRoot = "";
-  let finalRoot = "";
+  let root = "";
+  let owned: { dev: number; ino: number } | undefined;
   let jobRecorded = false;
   let moved = false;
   let expectedParent: string | null = null;
   try {
+    const configured = warehouseRoot(dbPath);
+    mkdirSync(configured, { recursive: true });
+    root = realpathSync(configured);
+    const stagingRoot = jobPath(root, ".staging", jobId);
+    const finalRoot = jobPath(root, "generations", jobId);
+    if (existsSync(stagingRoot) || existsSync(finalRoot)) throw new Error("warehouse job directory already exists");
     const readDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const latest = readDb.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get() as any;
@@ -187,25 +210,26 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
     const jobConn = openDatabase(dbPath);
     try {
       const now = new Date().toISOString();
-      jobConn.db.prepare(
+      const claim = jobConn.db.prepare(
         `INSERT INTO yahoo_generation_jobs(job_id,input_id,state,created_at) VALUES (?,?,?,?)
-         ON CONFLICT(job_id) DO UPDATE SET input_id=excluded.input_id, state='staging'`
+         ON CONFLICT(job_id) DO UPDATE SET state='staging', created_at=excluded.created_at
+         WHERE input_id=excluded.input_id AND state='failed'`
       ).run(jobId, inputId, "staging", now);
+      if (!claim.changes) throw new Error("warehouse job is active or belongs to another input");
       jobRecorded = true;
     } finally {
       jobConn.close();
     }
-    rmSync(join(warehouseRoot(dbPath), ".staging", jobId), { recursive: true, force: true });
     const worker = await runWorker("build", jobId, inputId, { parentId: expectedParent ?? "" });
     const manifest = worker.data as unknown as WarehouseManifest;
     if (!manifest || manifest.id !== jobId || manifest.inputId !== inputId) throw new Error("warehouse worker returned the wrong manifest");
     if (String(manifest.parentId ?? "") !== String(expectedParent ?? "")) throw new Error("warehouse worker returned the wrong parent generation");
-    stagingRoot = String(manifest.stagingRoot ?? "");
-    if (!stagingRoot) throw new Error("warehouse worker did not return a staging root");
-    stagingRoot = resolve(stagingRoot);
+    if (manifest.stagingRoot !== stagingRoot || realpathSync(stagingRoot) !== stagingRoot) {
+      throw new Error("warehouse worker returned the wrong staging root");
+    }
+    owned = lstatSync(stagingRoot);
     verifyStagedManifest(manifest, stagingRoot);
-    const root = warehouseRoot(dbPath);
-    finalRoot = join(root, "generations", jobId);
+    jobPath(root, "generations", jobId);
     if (existsSync(finalRoot)) throw new Error(`warehouse generation already exists: ${jobId}`);
     mkdirSync(dirname(finalRoot), { recursive: true });
     renameSync(stagingRoot, finalRoot);
@@ -213,7 +237,9 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
     const storedManifest: WarehouseManifest = { ...manifest, rootPath: finalRoot };
     delete storedManifest.stagingRoot;
     const manifestPath = join(finalRoot, "manifest.json");
-    writeFileSync(manifestPath, JSON.stringify(storedManifest, null, 2) + "\n", "utf8");
+    const newManifest = join(finalRoot, ".manifest-" + randomUUID());
+    writeFileSync(newManifest, JSON.stringify(storedManifest, null, 2) + "\n", { flag: "wx" });
+    renameSync(newManifest, manifestPath);
     const now = new Date().toISOString();
     const conn = openDatabase(dbPath);
     try {
@@ -256,6 +282,7 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
         }
         conn.db.prepare("UPDATE yahoo_generation_jobs SET state = 'committed' WHERE job_id = ?").run(jobId);
       });
+      owned = undefined;
     } finally {
       conn.close();
     }
@@ -265,15 +292,21 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
       try {
         const failedDb = openDatabase(dbPath);
         try {
-          failedDb.db.prepare("UPDATE yahoo_generation_jobs SET state = 'failed' WHERE job_id = ?").run(jobId);
+          failedDb.db.prepare("UPDATE yahoo_generation_jobs SET state = 'failed' WHERE job_id = ? AND state = 'staging'").run(jobId);
         } finally {
           failedDb.close();
         }
       } catch { /* best effort; the original failure is preserved */ }
     }
-    if (moved && finalRoot) rmSync(finalRoot, { recursive: true, force: true });
-    else if (!moved && stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
-    else rmSync(join(warehouseRoot(dbPath), ".staging", jobId), { recursive: true, force: true });
+    if (owned) {
+      try {
+        const path = jobPath(root, moved ? "generations" : ".staging", jobId);
+        const stat = lstatSync(path);
+        if (stat.dev === owned.dev && stat.ino === owned.ino && realpathSync(path) === path) {
+          rmSync(path, { recursive: true, force: true });
+        }
+      } catch { /* preserve the original failure and leave unverified directories alone */ }
+    }
     return {
       id: jobId,
       status: "failed",

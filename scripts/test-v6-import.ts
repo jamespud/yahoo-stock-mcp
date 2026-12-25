@@ -1,8 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { readBody } from "../src/storage/yahoo-objects.js";
+import { backup, restore } from "../src/storage/yahoo-maintenance.js";
 import { importV5 } from "../src/storage/yahoo-import.js";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
@@ -25,12 +30,14 @@ test("v5_roundtrip_with_wal", async () => {
         fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run("run", "c1", "task", "quote", "symbol:AAPL", "quote", "GET", "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null,
-      "2026-01-01T00:00:00Z", 200, "application/json", Buffer.byteLength(body), "d1", body, "[]", 0, null);
+      "2026-01-01T00:00:00Z", 200, "application/json", Buffer.byteLength(body), createHash("sha256").update(body).digest("hex"), body, "[]", 0, null);
     legacy.db.prepare(
       `INSERT INTO yahoo_leaves(run_id,capture_id,task_key,dataset,scope_key,variant,pointer,value_type,value_text)
-       VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','\"AAPL\"')`
+       VALUES ('run','c1','task','quote','symbol:AAPL','quote','/quoteResponse/result/0/symbol','string','AAPL')`
     ).run();
     legacy.db.exec("PRAGMA wal_autocheckpoint = 0");
+    const digest = () => createHash("sha256").update(readFileSync(src)).update(readFileSync(src + "-wal")).digest("hex");
+    const before = digest();
     const dryTarget = resolve(tmp, "dry-target");
     const dry = await importV5(src, dryTarget, true);
     assert.equal(dry.captures, 1);
@@ -40,6 +47,17 @@ test("v5_roundtrip_with_wal", async () => {
     assert.equal(report.captures, 1);
     assert.equal(report.leaves, 1);
     assert.ok(existsSync(resolve(dst, "src.db")));
+
+    assert.equal(digest(), before);
+    await backup(dst, resolve(tmp, "backup"));
+    renameSync(dst, resolve(tmp, "moved"));
+    await restore(resolve(tmp, "backup"), resolve(tmp, "restored"));
+    const imported = openDatabase(resolve(tmp, "restored", "src.db"));
+    try {
+      assert.equal((await readBody(imported.db, "run", "c1")).toString(), body);
+    } finally {
+      imported.close();
+    }
 
     const nonEmpty = resolve(tmp, "non-empty");
     mkdirSync(nonEmpty);
@@ -54,3 +72,109 @@ test("v5_roundtrip_with_wal", async () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+function legacyArchive(tmp: string) {
+  const conn = openDatabase(resolve(tmp, "old.sqlite"));
+  applySqliteMigrations(conn, loadSqliteMigrations().slice(0, 7));
+  const body = '{"x":1.00}';
+  conn.db.exec(`
+    INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES ('r','{}','v5','partial','t','t');
+    INSERT INTO yahoo_tasks(run_id,task_key,dataset,scope_key,variant,method,host,path,query_json,status)
+      VALUES ('r','t','quote','US','v','GET','h','/','{}','paused');
+  `);
+  conn.db.prepare(`INSERT INTO yahoo_captures VALUES
+    ('r','c','t','quote','US','v','GET','h','/','{}',NULL,'t',200,'application/json',?,?,?,'[]',0,NULL)`)
+    .run(Buffer.byteLength(body), createHash("sha256").update(body).digest("hex"), body);
+  conn.db.exec("INSERT INTO yahoo_leaves VALUES ('r','c','t','quote','US','v','/x','number','1.00')");
+  return conn;
+}
+
+for (const [name, change] of [
+  ["digest", "UPDATE yahoo_captures SET digest=lower(hex(zeroblob(32)))"],
+  ["length", "UPDATE yahoo_captures SET byte_length=11"],
+  ["leaf value", "UPDATE yahoo_leaves SET value_text='1'"],
+  ["leaf pointer", "UPDATE yahoo_leaves SET pointer='/y'"],
+  ["migration history", "DELETE FROM schema_migrations WHERE version LIKE '0003%'"],
+]) {
+  test(`import rejects inconsistent ${name} before publishing`, async (t) => {
+    const tmp = mkdtempSync(resolve(tmpdir(), "v5-check-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const legacy = legacyArchive(tmp);
+    legacy.db.exec(change);
+    legacy.close();
+    const dst = resolve(tmp, "new");
+    await assert.rejects(importV5(legacy.path, dst), /digest|length|leaf|migration/i);
+    assert.equal(existsSync(dst), false);
+  });
+}
+
+test("import preserves stripped discovery evidence and seals paused tasks without losing partial status", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-evidence-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const legacy = legacyArchive(tmp);
+  const digest = createHash("sha256").update("stripped").digest("hex");
+  legacy.db.prepare(`INSERT INTO yahoo_captures VALUES
+    ('r','script','s','discovery-asset','US','v','GET','h','/','{}',NULL,'t',200,'application/javascript',8,?,'','[]',0,NULL)`).run(digest);
+  legacy.close();
+  const dst = resolve(tmp, "new");
+  const report = await importV5(legacy.path, dst);
+  assert.equal(report.leaves, 1);
+  const copy = openDatabase(resolve(dst, "old.sqlite"));
+  try {
+    assert.equal(copy.db.prepare("SELECT status FROM yahoo_runs").get().status, "partial");
+    assert.equal(copy.db.prepare("SELECT status FROM yahoo_tasks").get().status, "unprobed");
+    assert.equal(copy.db.prepare("SELECT digest FROM yahoo_captures WHERE id='script'").get().digest, digest);
+    assert.equal((await readBody(copy.db, "r", "script")).length, 0);
+  } finally {
+    copy.close();
+  }
+});
+
+test("dry run checks migration checksums on a private copy", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-dry-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const legacy = legacyArchive(tmp);
+  legacy.db.exec("UPDATE schema_migrations SET checksum='bad' WHERE version LIKE '0007%'");
+  legacy.close();
+  const dst = resolve(tmp, "new");
+  await assert.rejects(importV5(legacy.path, dst, true), /checksum/);
+  assert.equal(existsSync(dst), false);
+});
+
+test("imported historical runs cannot be claimed for execution", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-sealed-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const legacy = legacyArchive(tmp);
+  legacy.close();
+  const dst = resolve(tmp, "new");
+  await importV5(legacy.path, dst);
+  const copy = openDatabase(resolve(dst, "old.sqlite"));
+  try {
+    assert.throws(() => copy.db.exec("UPDATE yahoo_runs SET owner_pid=1,owner_token='new' WHERE id='r'"), /sealed/);
+  } finally {
+    copy.close();
+  }
+});
+
+for (const damage of ["torn", "corrupt"]) {
+  test(`import refuses a ${damage} WAL instead of silently losing the last committed change`, async (t) => {
+    const tmp = mkdtempSync(resolve(tmpdir(), "v5-torn-wal-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const legacy = legacyArchive(tmp);
+    legacy.db.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE yahoo_runs SET bytes_used=123");
+    const torn = resolve(tmp, "torn.db");
+    copyFileSync(legacy.path, torn);
+    copyFileSync(legacy.path + "-wal", torn + "-wal");
+    legacy.close();
+    if (damage === "torn") truncateSync(torn + "-wal", statSync(torn + "-wal").size - 1);
+    else {
+      const wal = readFileSync(torn + "-wal");
+      wal[wal.length - 1] ^= 1;
+      writeFileSync(torn + "-wal", wal);
+    }
+    const dst = resolve(tmp, "new");
+    await assert.rejects(importV5(torn, dst), /WAL/);
+    assert.ok(!existsSync(dst));
+  });
+}

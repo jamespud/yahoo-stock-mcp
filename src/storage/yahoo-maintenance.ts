@@ -1,7 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { openDatabase } from "./database.js";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { validJobId, type WarehouseManifest } from "../quant/warehouse.js";
+import { objectPath, readVerifiedObject } from "./yahoo-objects.js";
 
 interface BackupFile {
   path: string;
@@ -16,16 +22,51 @@ interface BackupManifest {
 }
 
 function inside(parent: string, child: string): boolean {
-  const rel = relative(resolve(parent), resolve(child));
+  const rel = relative(parent, child);
   return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
 }
 
+function member(root: string, name: string): string {
+  if (!name || isAbsolute(name) || name.includes("\\") || name.split("/").some((s) => !s || s === "." || s === "..")) {
+    throw new Error(`invalid backup or partition path: ${name}`);
+  }
+  const path = resolve(root, name);
+  if (!inside(root, path)) throw new Error("file path escapes directory");
+  return path;
+}
+
 function isSqlite(path: string): boolean {
+  const fd = openSync(path, "r");
   try {
-    const header = readFileSync(path).subarray(0, 16);
-    return header.toString("hex") === "53514c69746520666f726d6174203300";
-  } catch {
+    const header = Buffer.alloc(16);
+    return readSync(fd, header) === 16 && header.toString() === "SQLite format 3\0";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function databasesIn(root: string, files: string[]): string[] {
+  return files.filter((name) => {
+    if (/-(wal|shm|journal)$/.test(name)) return false;
+    if (isSqlite(member(root, name))) return true;
+    if (/\.(db|sqlite3?)$/i.test(name)) throw new Error(`invalid SQLite header: ${name}`);
     return false;
+  });
+}
+
+function describe(root: string, rel: string): BackupFile {
+  const fd = openSync(member(root, rel), "r");
+  const hash = createHash("sha256");
+  let bytes = 0;
+  try {
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    for (let n; (n = readSync(fd, buffer)) > 0;) {
+      hash.update(buffer.subarray(0, n));
+      bytes += n;
+    }
+    return { path: rel, bytes, digest: hash.digest("hex") };
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -35,207 +76,279 @@ function digestFiles(files: BackupFile[]): string {
     .digest("hex");
 }
 
-function listFiles(root: string, skip: Set<string> = new Set()): string[] {
+function listFiles(root: string): string[] {
   const result: string[] = [];
   for (const item of readdirSync(root, { recursive: true, withFileTypes: true })) {
     if (!item.isFile()) continue;
-    const path = join(item.parentPath, item.name);
-    const rel = relative(root, path).split(sep).join("/");
-    if (rel === "manifest.json" || skip.has(rel)) continue;
-    result.push(rel);
+    const rel = relative(root, join(item.parentPath, item.name)).split(sep).join("/");
+    if (rel !== "manifest.json") result.push(rel);
   }
   return result.sort();
 }
 
-function pinLatestGeneration(dbPath: string): { readerId: string; generationId: string } | null {
-  if (!isSqlite(dbPath)) return null;
-  const conn = openDatabase(dbPath);
-  try {
-    const hasTable = conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_generation_readers'").get();
-    const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get() as any;
-    if (!hasTable || !latest?.id) return null;
-    const readerId = randomUUID();
-    conn.db.prepare(
-      "INSERT INTO yahoo_generation_readers(reader_id,generation_id,created_at) VALUES (?,?,?)"
-    ).run(readerId, String(latest.id), new Date().toISOString());
-    return { readerId, generationId: String(latest.id) };
-  } finally {
-    conn.close();
+function has(db: DatabaseSync, table: string): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+}
+
+function copy(source: string, target: string): void {
+  if (!lstatSync(source).isFile() || realpathSync(source) !== resolve(source)) throw new Error(`unsafe backup file: ${source}`);
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(source, target, constants.COPYFILE_EXCL);
+}
+
+function checkWarehouse(db: DatabaseSync, generation: string, root: string, manifest: WarehouseManifest): void {
+  const files = db.prepare("SELECT * FROM yahoo_generation_files WHERE generation_id=?").all(generation);
+  const byPath = new Map(files.map((file) => [file.relative_path, file]));
+  if (files.length !== manifest.partitions.length) throw new Error("warehouse partition count mismatch");
+  const lines = [];
+  for (const part of manifest.partitions) {
+    const file = byPath.get(part.relativePath);
+    if (!file || file.dataset !== part.dataset || file.market !== part.market || file.period !== part.period ||
+        file.row_count !== part.rows || file.file_bytes !== part.bytes || file.digest !== part.digest ||
+        file.format !== part.format || file.schema_json !== part.schema) {
+      throw new Error(`warehouse partition metadata mismatch: ${part.relativePath}`);
+    }
+    byPath.delete(part.relativePath);
+    const actual = describe(root, part.relativePath);
+    if (actual.bytes !== part.bytes || actual.digest !== part.digest) throw new Error(`warehouse partition digest mismatch: ${part.relativePath}`);
+    lines.push(`${part.dataset}/${part.market}/${part.period}:${part.digest}`);
+  }
+  if (createHash("sha256").update(lines.sort().join("\n")).digest("hex") !== manifest.digest) {
+    throw new Error("warehouse manifest digest mismatch");
   }
 }
 
-function releaseReader(dbPath: string, readerId: string): void {
-  if (!isSqlite(dbPath)) return;
-  const conn = openDatabase(dbPath);
-  try {
-    const hasTable = conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_generation_readers'").get();
-    if (hasTable) {
-      conn.db.prepare("UPDATE yahoo_generation_readers SET released_at = ? WHERE reader_id = ?")
-        .run(new Date().toISOString(), readerId);
+// During backup, resolve references from the frozen DB only. During restore, use
+// only verified files already copied into staging, never open a source absolute path.
+function relocate(staging: string, rel: string, operation:
+  | { backup: true; copied: Set<string>; generationPrefixes: string[] }
+  | { backup: false; destination: string; files: string[] }
+): void {
+  const db = new DatabaseSync(member(staging, rel));
+  function assetRoot(old: string, portable: string, suffix: string): string {
+    if (operation.backup) return portable;
+    if (!isAbsolute(old)) return old;
+    // Older v1 snapshots recorded absolute roots. Recover only an unambiguous
+    // match inside the verified backup, or reject an incomplete legacy backup.
+    const matches = operation.files.filter((name) => name.endsWith("/" + suffix) &&
+      join(old, suffix).endsWith(sep + name.split("/").join(sep)));
+    if (matches.length !== 1) throw new Error(`missing or ambiguous legacy backup file: ${suffix}`);
+    return matches[0].slice(0, -suffix.length - 1);
+  }
+  function include(source: string, target: string): void {
+    if (operation.backup) {
+      copy(source, target);
+      operation.copied.add(source);
     }
+  }
+  try {
+    db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok" || db.prepare("PRAGMA foreign_key_check").get()) {
+      throw new Error("invalid SQLite snapshot");
+    }
+    if (has(db, "yahoo_objects")) {
+      if (has(db, "yahoo_captures") && db.prepare(`SELECT 1 FROM yahoo_captures c
+        LEFT JOIN yahoo_capture_refs r ON c.run_id=r.run_id AND c.id=r.capture_id
+        WHERE r.capture_id IS NULL LIMIT 1`).get()) throw new Error("missing Yahoo capture reference");
+      if (has(db, "yahoo_input_objects") && db.prepare(`SELECT 1 FROM yahoo_input_objects i
+        LEFT JOIN yahoo_objects o ON o.digest=i.digest WHERE o.digest IS NULL LIMIT 1`).get()) {
+        throw new Error("frozen input is missing a Yahoo object");
+      }
+      const update = db.prepare("UPDATE yahoo_objects SET root_path=? WHERE digest=?");
+      for (const row of db.prepare("SELECT digest,bytes,root_path FROM yahoo_objects").all()) {
+        const digest = String(row.digest);
+        const old = String(row.root_path);
+        const name = assetRoot(old, rel + "-objects", `objects/${digest}.gz`);
+        const root = member(staging, name);
+        if (operation.backup) include(objectPath(old, digest), objectPath(root, digest));
+        readVerifiedObject(root, digest, Number(row.bytes));
+        update.run(operation.backup ? name : member(operation.destination, name), digest);
+      }
+    }
+    const generations = rel + "-warehouse/generations/";
+    if (has(db, "yahoo_warehouse_manifests")) {
+      // A directory rename precedes the SQLite commit. Only the frozen
+      // manifests below can authorize files under the default warehouse.
+      if (operation.backup) operation.generationPrefixes.push(generations);
+      if (db.prepare(`SELECT 1 FROM yahoo_generation_files f LEFT JOIN yahoo_warehouse_manifests m
+        USING(generation_id) WHERE m.generation_id IS NULL LIMIT 1`).get()) throw new Error("missing warehouse manifest");
+      const rows = db.prepare(`SELECT m.*,g.through FROM yahoo_warehouse_manifests m
+        JOIN yahoo_generations g ON g.id=m.generation_id`).all();
+      for (const row of rows) {
+        const id = String(row.generation_id);
+        const old = String(row.root_path);
+        const name = assetRoot(old, generations + id, "manifest.json");
+        const root = member(staging, name);
+        const manifest: WarehouseManifest = JSON.parse(String(row.manifest_json));
+        const path = join(root, "manifest.json");
+        if (operation.backup) {
+          if (resolve(String(row.manifest_path)) !== join(old, "manifest.json")) throw new Error("invalid warehouse manifest path");
+          include(String(row.manifest_path), path);
+          for (const part of manifest.partitions) include(member(old, part.relativePath), member(root, part.relativePath));
+        }
+        if (manifest.id !== id || manifest.inputId !== row.input_id || manifest.through !== row.through ||
+            manifest.digest !== row.manifest_digest || manifest.rootPath !== old ||
+            !isDeepStrictEqual(manifest, JSON.parse(readFileSync(path, "utf8")))) {
+          throw new Error(`warehouse manifest mismatch: ${id}`);
+        }
+        checkWarehouse(db, id, root, manifest);
+        manifest.rootPath = operation.backup ? name : member(operation.destination, name);
+        writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n", { flush: true });
+        db.prepare(`UPDATE yahoo_warehouse_manifests SET root_path=?,manifest_path=?,manifest_json=?
+          WHERE generation_id=?`).run(manifest.rootPath, join(manifest.rootPath, "manifest.json"), JSON.stringify(manifest), id);
+      }
+    }
+    if (!operation.backup) {
+      // Source processes cannot release these pins or finish unpublished files
+      // in the restored library. Failed jobs can be retried with the same ID.
+      if (has(db, "yahoo_generation_readers")) {
+        db.exec("UPDATE yahoo_generation_readers SET released_at=CURRENT_TIMESTAMP WHERE released_at IS NULL");
+      }
+      if (has(db, "yahoo_generation_jobs")) {
+        const interrupted = db.prepare(`UPDATE yahoo_generation_jobs SET state='failed'
+          WHERE state='staging' AND NOT EXISTS (SELECT 1 FROM yahoo_generations WHERE id=job_id)
+          RETURNING job_id`).all();
+        // Older v1 backups included renamed but unpublished partitions. Drop
+        // only their verified copy in the private restore tree, never a live path.
+        for (const { job_id } of interrupted) {
+          if (typeof job_id !== "string" || !validJobId(job_id)) continue;
+          const orphan = member(staging, generations + job_id);
+          if (lstatSync(orphan, { throwIfNoEntry: false })?.isDirectory()) rmSync(orphan, { recursive: true });
+        }
+      }
+    }
+    db.exec("COMMIT; PRAGMA wal_checkpoint(TRUNCATE)");
   } finally {
-    conn.close();
+    db.close();
+  }
+}
+
+function publish(source: string, target: string, build: (staging: string) => void): void {
+  let ancestor = target;
+  while (!existsSync(ancestor)) ancestor = dirname(ancestor);
+  const canonical = resolve(realpathSync(ancestor), relative(ancestor, target));
+  if (canonical === source || inside(source, canonical)) throw new Error("target must be outside the source root");
+  if (existsSync(target) && readdirSync(target).length) throw new Error(`target is not empty: ${target}`);
+  mkdirSync(dirname(target), { recursive: true });
+  const staging = mkdtempSync(join(dirname(target), ".yahoo-archive-"));
+  try {
+    build(staging);
+    renameSync(staging, target);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
 export async function backup(root: string, target: string): Promise<string> {
-  const sourceRoot = resolve(root);
-  const dest = resolve(target);
-  if (!existsSync(sourceRoot) || !statSync(sourceRoot).isDirectory()) throw new Error(`backup source is not a directory: ${sourceRoot}`);
-  if (inside(sourceRoot, dest) || dest === sourceRoot) throw new Error("backup target must be outside the source root");
-  if (existsSync(dest) && readdirSync(dest).length) throw new Error(`backup target is not empty: ${dest}`);
-  mkdirSync(dest, { recursive: true });
-
-  const dbFiles = listFiles(sourceRoot).filter((rel) => rel.endsWith(".db") && isSqlite(join(sourceRoot, rel)));
-  const pins: Array<{ source: string; dest: string; readerId: string }> = [];
-  const files: BackupFile[] = [];
-  try {
-    for (const rel of dbFiles) {
-      const sourceDb = join(sourceRoot, rel);
-      const targetDb = join(dest, rel);
-      mkdirSync(dirname(targetDb), { recursive: true });
-      const pin = pinLatestGeneration(sourceDb);
-      if (pin) pins.push({ source: sourceDb, dest: targetDb, readerId: pin.readerId });
-      const conn = openDatabase(sourceDb);
+  const src = realpathSync(root);
+  let digest = "";
+  const files = listFiles(src).filter((name) => !name.split("/").includes(".staging") && !/\.tmp(-|$)/.test(basename(name)));
+  publish(src, resolve(target), (staging) => {
+    const copied = new Set<string>();
+    const generationPrefixes: string[] = [];
+    const databases = databasesIn(src, files);
+    for (const rel of databases) {
+      const source = member(src, rel);
+      const dest = member(staging, rel);
+      mkdirSync(dirname(dest), { recursive: true });
+      const db = new DatabaseSync(source, { readOnly: true });
       try {
-        const escaped = targetDb.replaceAll("'", "''");
-        conn.db.exec(`VACUUM INTO '${escaped}'`);
+        db.prepare("VACUUM INTO ?").run(dest);
       } finally {
-        conn.close();
+        db.close();
       }
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) copied.add(source + suffix);
+      relocate(staging, rel, { backup: true, copied, generationPrefixes });
     }
-    const skip = new Set<string>([
-      ...dbFiles,
-      ...dbFiles.flatMap((rel) => [rel + "-wal", rel + "-shm"]),
-    ]);
-    for (const rel of listFiles(sourceRoot, skip)) {
-      const sourcePath = join(sourceRoot, rel);
-      const targetPath = join(dest, rel);
-      mkdirSync(dirname(targetPath), { recursive: true });
-      copyFileSync(sourcePath, targetPath);
+    for (const rel of files) {
+      if (generationPrefixes.some((prefix) => rel.startsWith(prefix))) continue;
+      const source = member(src, rel);
+      if (!copied.has(source)) copy(source, member(staging, rel));
     }
-    for (const pin of pins) {
-      releaseReader(pin.dest, pin.readerId);
-      rmSync(pin.dest + "-wal", { force: true });
-      rmSync(pin.dest + "-shm", { force: true });
-    }
-    for (const rel of listFiles(dest)) {
-      const path = join(dest, rel);
-      const data = readFileSync(path);
-      files.push({ path: rel, bytes: data.byteLength, digest: createHash("sha256").update(data).digest("hex") });
-    }
-    const manifest: BackupManifest = { version: 1, digest: digestFiles(files), files };
-    writeFileSync(join(dest, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-    return manifest.digest;
-  } catch (error) {
-    rmSync(dest, { recursive: true, force: true });
-    throw error;
-  } finally {
-    for (const pin of pins) {
-      try { releaseReader(pin.source, pin.readerId); } catch { /* best effort */ }
-    }
-  }
+    const entries = listFiles(staging).map((rel) => describe(staging, rel));
+    digest = digestFiles(entries);
+    const manifest: BackupManifest = { version: 1, digest, files: entries };
+    writeFileSync(join(staging, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flush: true });
+  });
+  return digest;
 }
 
 export async function restore(backupDir: string, target: string): Promise<void> {
-  const src = resolve(backupDir);
+  const src = realpathSync(backupDir);
   const dst = resolve(target);
-  if (!existsSync(src) || !statSync(src).isDirectory()) throw new Error(`backup directory is missing: ${src}`);
-  if (existsSync(dst) && readdirSync(dst).length) throw new Error(`restore target is not empty: ${dst}`);
-  let manifest: BackupManifest;
-  try {
-    manifest = JSON.parse(readFileSync(join(src, "manifest.json"), "utf8"));
-  } catch (error) {
-    throw new Error(`backup manifest is invalid: ${String(error)}`);
-  }
+  const manifest: BackupManifest = JSON.parse(readFileSync(join(src, "manifest.json"), "utf8"));
   if (manifest?.version !== 1 || !Array.isArray(manifest.files) || digestFiles(manifest.files) !== manifest.digest) {
     throw new Error("backup manifest digest mismatch");
   }
-  for (const file of manifest.files) {
-    const path = join(src, file.path);
-    if (!inside(src, path)) throw new Error("backup file path escapes backup directory");
-    const stat = statSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.size !== file.bytes) throw new Error(`backup file size mismatch: ${file.path}`);
-    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
-    if (digest !== file.digest) throw new Error(`backup file digest mismatch: ${file.path}`);
-  }
-  const parent = dirname(dst);
-  mkdirSync(parent, { recursive: true });
-  const staging = mkdtempSync(join(parent, ".yahoo-restore-"));
-  try {
+  publish(src, dst, (staging) => {
     for (const file of manifest.files) {
-      const targetPath = join(staging, file.path);
-      mkdirSync(dirname(targetPath), { recursive: true });
-      copyFileSync(join(src, file.path), targetPath);
+      copy(member(src, file.path), member(staging, file.path));
+      const actual = describe(staging, file.path);
+      if (actual.bytes !== file.bytes || actual.digest !== file.digest) throw new Error(`backup file size or digest mismatch: ${file.path}`);
     }
-    if (existsSync(dst)) rmSync(dst, { recursive: true, force: true });
-    renameSync(staging, dst);
-  } catch (error) {
-    rmSync(staging, { recursive: true, force: true });
-    throw error;
-  }
-}
-
-function referencedDigests(dbPath: string): Set<string> {
-  if (!isSqlite(dbPath)) return new Set();
-  const conn = openDatabase(dbPath);
-  try {
-    const refs = conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_capture_refs'").get();
-    if (refs) {
-      return new Set(conn.db.prepare("SELECT DISTINCT object_digest digest FROM yahoo_capture_refs").all().map((row: any) => String(row.digest)));
+    const files = manifest.files.map((file) => file.path);
+    for (const rel of databasesIn(staging, files)) {
+      relocate(staging, rel, { backup: false, destination: dst, files });
     }
-    const objects = conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_objects'").get();
-    if (!objects) return new Set();
-    return new Set(conn.db.prepare("SELECT digest FROM yahoo_objects").all().map((row: any) => String(row.digest)));
-  } finally {
-    conn.close();
-  }
+  });
 }
 
 export async function sweep(root: string, nowMs: number): Promise<string[]> {
-  const rootPath = resolve(root);
-  if (!existsSync(rootPath) || !statSync(rootPath).isDirectory()) return [];
-  const removed: string[] = [];
-  const graceMs = 24 * 60 * 60 * 1000;
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const src = realpathSync(root);
+  if (existsSync(join(src, "manifest.json"))) return [];
+  const cutoff = nowMs - 24 * 60 * 60 * 1000;
+  const files = listFiles(src);
+  const protectedRoots = new Set(files.filter((name) => name.endsWith("/manifest.json")).map(dirname));
+  const unprotected = files.filter((name) => {
+    if (/-(wal|shm|journal)$/.test(name)) return false;
+    for (let parent = dirname(name); parent !== "."; parent = dirname(parent)) {
+      if (protectedRoots.has(parent) || /^\.yahoo-(archive|import)-/.test(basename(parent))) return false;
+    }
+    return true;
+  });
+  const candidates = unprotected.filter((name) => /\.tmp(-|$)/.test(basename(name)) ||
+    /(^|\/)objects\/[a-f0-9]{64}\.gz$/.test(name) || name.split("/").includes(".staging"))
+    .map((name) => ({ path: member(src, name), stat: lstatSync(member(src, name)) }))
+    .filter(({ stat }) => stat.mtimeMs < cutoff);
+  if (!candidates.length) return [];
+  const databases = databasesIn(src, unprotected);
+  // A detached object directory cannot prove that any digest is unreferenced.
+  if (!databases.length) return [];
+  const connections: DatabaseSync[] = [];
   const referenced = new Set<string>();
-  for (const rel of listFiles(rootPath)) {
-    if (rel.endsWith(".db") && isSqlite(join(rootPath, rel))) {
-      for (const digest of referencedDigests(join(rootPath, rel))) referenced.add(digest);
+  const removed: string[] = [];
+  try {
+    for (const rel of databases) {
+      const db = new DatabaseSync(member(src, rel));
+      connections.push(db);
+      // Serialize the last reference check and unlink against publishers.
+      db.exec("BEGIN IMMEDIATE");
+      if (has(db, "yahoo_work_claims") && db.prepare(
+        "SELECT 1 FROM yahoo_work_claims WHERE released_at IS NULL AND expires_at>? LIMIT 1"
+      ).get(nowMs)) return [];
+      if (has(db, "yahoo_generation_jobs") && db.prepare(
+        "SELECT 1 FROM yahoo_generation_jobs WHERE state IN ('staging','staged') LIMIT 1"
+      ).get()) return [];
+      for (const [table, column] of [
+        ["yahoo_objects", "digest"], ["yahoo_capture_refs", "object_digest"],
+        ["yahoo_input_objects", "digest"], ["yahoo_work_captures", "digest"],
+      ]) {
+        if (has(db, table)) {
+          for (const row of db.prepare(`SELECT DISTINCT ${column} AS digest FROM ${table}`).iterate()) referenced.add(String(row.digest));
+        }
+      }
     }
+    for (const { path, stat } of candidates) {
+      if (referenced.has(basename(path).slice(0, 64)) || databases.includes(relative(src, path).split(sep).join("/"))) continue;
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      if (!current?.isFile() || current.ino !== stat.ino || current.dev !== stat.dev ||
+          current.mtimeMs >= cutoff || current.ctimeMs !== stat.ctimeMs || realpathSync(path) !== path) continue;
+      rmSync(path);
+      removed.push(path);
+    }
+    return removed.sort();
+  } finally {
+    for (const db of connections) db.close();
   }
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === ".staging") {
-          for (const child of readdirSync(path)) {
-            const childPath = join(path, child);
-            if (statSync(childPath).mtimeMs < nowMs - graceMs) {
-              rmSync(childPath, { recursive: true, force: true });
-              removed.push(childPath);
-            }
-          }
-          if (readdirSync(path).length === 0) rmSync(path, { recursive: true, force: true });
-          continue;
-        }
-        walk(path);
-        continue;
-      }
-      const temporary = entry.name.endsWith(".tmp") || entry.name.includes(".tmp-");
-      if (temporary) {
-        rmSync(path, { force: true });
-        removed.push(path);
-        continue;
-      }
-      if (entry.name.endsWith(".gz") && dirname(path).endsWith(`${sep}objects`)) {
-        const digest = basename(path, ".gz");
-        if (!referenced.has(digest) && statSync(path).mtimeMs < nowMs - graceMs) {
-          rmSync(path, { force: true });
-          removed.push(path);
-        }
-      }
-    }
-  };
-  walk(rootPath);
-  return removed.sort();
 }

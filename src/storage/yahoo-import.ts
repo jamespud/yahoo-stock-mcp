@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync,
+  renameSync, rmSync, statfsSync, statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { openDatabase } from "./database.js";
 import { loadSqliteMigrations, applySqliteMigrations } from "./migrations.js";
-import { defaultObjectRoot, objectKind, stageObject } from "./yahoo-objects.js";
+import { stageObject } from "./yahoo-objects.js";
 import { withSqliteTransaction } from "./sqlite.js";
 import { flattenResponseText } from "../providers/yahoo-transport.js";
 
@@ -17,140 +20,165 @@ export interface ImportReport {
   estimatedBytes?: number;
 }
 
-function validateSqlite(path: string): void {
-  const bytes = readFileSync(path).subarray(0, 16);
-  if (bytes.toString("hex") !== "53514c69746520666f726d6174203300") throw new Error("source is not a valid SQLite database");
+// Never open SQLite on the original, even read-only connections can create WAL sidecars.
+function sourceStamp(path: string): string {
+  return ["", "-wal", "-journal"].map((suffix) => {
+    const stat = statSync(path + suffix, { bigint: true, throwIfNoEntry: false });
+    if (suffix === "-journal" && stat?.size) throw new Error("source has a rollback journal");
+    return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/");
+  }).join(",");
+}
+
+// SQLite can silently stop replay at the first damaged frame. Check the
+// recovered prefix on the private copy. A recycled WAL can still have older
+// frames past the end, distinguished by their previous header salts.
+function checkWal(db: DatabaseSync, path: string): void {
+  const size = statSync(path, { throwIfNoEntry: false })?.size;
+  if (!size) return;
+  const frameSize = Number(db.prepare("PRAGMA page_size").get()!.page_size) + 24;
+  if (size < 32 || (size - 32) % frameSize !== 0) throw new Error("truncated source WAL");
+  const frames = Number(db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get()!.log);
+  if (frames < 0 || (frames === 0 && size > 32)) throw new Error("unreadable source WAL");
+  const next = 32 + frames * frameSize;
+  if (next >= size) return;
+  const fd = openSync(path, "r");
+  try {
+    const header = Buffer.alloc(8);
+    const frame = Buffer.alloc(8);
+    if (readSync(fd, header, 0, 8, 16) !== 8 || readSync(fd, frame, 0, 8, next + 8) !== 8 || header.equals(frame)) {
+      throw new Error("incomplete source WAL replay");
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function checkDatabase(db: DatabaseSync): void {
+  if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||
+      db.prepare("PRAGMA foreign_key_check").get()) throw new Error("archive failed SQLite integrity or foreign key check");
+}
+
+function verifyLeaves(db: DatabaseSync, row: Record<string, SQLOutputValue>): number {
+  const body = String(row.body_text);
+  const id = `${row.run_id}/${row.id}`;
+  const stripped = !body && (row.dataset === "discovery-page" || row.dataset === "discovery-asset");
+  const failure = !body && row.error != null && row.http_status === 0;
+  if (!stripped) {
+    if (Buffer.byteLength(body) !== row.byte_length) throw new Error(`source capture byte length mismatch: ${id}`);
+    const digest = createHash("sha256").update(body).digest("hex");
+    const errorDigest = failure && createHash("sha256").update(`ERROR:${row.error}`).digest("hex");
+    if (digest !== row.digest && errorDigest !== row.digest) throw new Error(`source capture digest mismatch: ${id}`);
+  }
+  const leaves = stripped || failure ? [] : flattenResponseText(body, String(row.content_type ?? "")).leaves;
+  const expected = new Map(leaves.map((leaf) => [leaf.pointer, leaf]));
+  const stored = db.prepare("SELECT * FROM yahoo_leaves WHERE run_id=? AND capture_id=?");
+  for (const item of stored.iterate(row.run_id, row.id)) {
+    const pointer = String(item.pointer);
+    const leaf = expected.get(pointer);
+    if (!leaf || leaf.type !== item.value_type || leaf.text !== item.value_text ||
+        item.task_key !== row.task_key || item.dataset !== row.dataset ||
+        item.scope_key !== row.scope_key || item.variant !== row.variant) {
+      throw new Error(`source capture leaf mismatch: ${id} ${pointer}`);
+    }
+    expected.delete(pointer);
+  }
+  if (expected.size) throw new Error(`source capture leaf missing: ${id}`);
+  return leaves.length;
 }
 
 export async function importV5(source: string, target: string, dryRun = false): Promise<ImportReport> {
   const src = resolve(source);
   const dst = resolve(target);
-  if (!statSync(src, { throwIfNoEntry: false })?.isFile()) throw new Error(`source is not a file: ${src}`);
-  if (resolve(src) === resolve(dst)) throw new Error("source and target must differ");
+  const stat = statSync(src, { throwIfNoEntry: false });
+  if (!stat?.isFile() || !stat.size) throw new Error(`source is not a SQLite file: ${src}`);
+  if (src === dst) throw new Error("source and target must differ");
   if (existsSync(dst) && readdirSync(dst).length) throw new Error(`target directory is not empty: ${dst}`);
-  const digestSource = () => {
-    const hash = createHash("sha256");
-    hash.update(readFileSync(src));
-    const wal = src + "-wal";
-    if (existsSync(wal)) hash.update(readFileSync(wal));
-    return hash.digest("hex");
-  };
-  const sourceDigest = digestSource();
-  if (dryRun) {
-    validateSqlite(src);
-    const dry = new DatabaseSync(src, { readOnly: true });
-    try {
-      const captures = Number((dry.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
-      const leaves = Number((dry.prepare("SELECT COUNT(*) c FROM yahoo_leaves").get() as any).c);
-      const bytes = statSync(src).size + (existsSync(src + "-wal") ? statSync(src + "-wal").size : 0);
-      return { files: 0, captures, leaves, sealed: false, estimatedBytes: bytes * 2 };
-    } finally {
-      dry.close();
-    }
-  }
-  mkdirSync(dst, { recursive: true });
-  const staging = mkdtempSync(join(dirname(dst), ".yahoo-import-"));
+  const before = sourceStamp(src);
+  const bytes = stat.size + (statSync(src + "-wal", { throwIfNoEntry: false })?.size ?? 0);
+  const parent = dryRun ? tmpdir() : dirname(dst);
+  mkdirSync(parent, { recursive: true });
+  const staging = mkdtempSync(join(parent, ".yahoo-import-"));
   const stagingDb = join(staging, basename(src));
-  const stagingObjects = join(staging, `${basename(src)}-objects`);
-  const finalDb = join(dst, basename(src));
-  const finalObjects = join(dst, `${basename(src)}-objects`);
-  let published = false;
+  const finalObjects = join(dst, basename(src) + "-objects");
+  const assertStable = () => {
+    if (sourceStamp(src) !== before) throw new Error("source archive changed during import");
+  };
   try {
-    validateSqlite(src);
     copyFileSync(src, stagingDb);
     if (existsSync(src + "-wal")) copyFileSync(src + "-wal", stagingDb + "-wal");
+    assertStable();
     const all = loadSqliteMigrations();
     const conn = openDatabase(stagingDb);
+    const db = conn.db;
+    let report: ImportReport;
     try {
-      const applied = conn.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all().map((r: any) => String(r.version));
-      if (applied.some((v: string) => v >= "0008")) throw new Error("source is not a v5 archive");
-      const beforeParse = all.filter((m) => m.version <= "0013_yahoo_objects");
-      applySqliteMigrations(conn, beforeParse, { allowV5Upgrade: true });
-      const captures = conn.db.prepare("SELECT * FROM yahoo_captures ORDER BY run_id,id").all();
-      let leafTotal = 0;
-      for (const row of captures) {
-        const bodyText = String(row.body_text ?? "");
-        if (bodyText === "" && Number(row.byte_length) > 0) {
-          throw new Error(`source capture body is missing: ${row.run_id}/${row.id}`);
+      checkWal(db, stagingDb + "-wal");
+      const applied = db.prepare("SELECT version,checksum FROM schema_migrations ORDER BY version").all();
+      if (applied.length !== 7 || applied.some((r, i) => r.version !== all[i].version || r.checksum !== all[i].checksum)) {
+        throw new Error("source is not a v5 archive with valid 0001–0007 migration checksums");
+      }
+      checkDatabase(db);
+      const stats = db.prepare("SELECT COUNT(*) n, SUM(length(CAST(body_text AS BLOB))) bytes FROM yahoo_captures").get()!;
+      const captures = Number(stats.n);
+      const leaves = Number(db.prepare("SELECT COUNT(*) n FROM yahoo_leaves").get()!.n);
+      // Allow for the private snapshot, migration WAL, VACUUM and uncompressed objects.
+      const estimatedBytes = 3 * bytes + Number(stats.bytes) + captures * 4096;
+      if (dryRun) {
+        assertStable();
+        return { files: 0, captures, leaves, sealed: false, estimatedBytes };
+      }
+      const space = statfsSync(staging);
+      if (space.bavail * space.bsize < estimatedBytes - bytes) throw new Error("insufficient space for offline import");
+      const cut = all.findIndex((m) => m.version === "0014_retire_yahoo_leaves");
+      if (cut < 0) throw new Error("missing leaf retirement migration");
+      applySqliteMigrations(conn, all.slice(0, cut), { allowV5Upgrade: true });
+      const keys = db.prepare("SELECT run_id,id FROM yahoo_captures ORDER BY run_id,fetched_at,id").all();
+      const getCapture = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
+      let verified = 0;
+      let seq = 0;
+      let runId: SQLOutputValue = null;
+      for (const key of keys) {
+        const row = getCapture.get(key.run_id, key.id)!;
+        if (row.run_id !== runId) {
+          seq = 0;
+          runId = row.run_id;
         }
-        const capture = {
-          id: String(row.id),
-          taskKey: String(row.task_key),
-          dataset: String(row.dataset),
-          scopeKey: String(row.scope_key),
-          variant: String(row.variant),
-          method: row.method === "POST" ? "POST" as const : "GET" as const,
-          host: String(row.host),
-          path: String(row.path),
-          query: JSON.parse(String(row.query_json ?? "{}")),
-          body: row.request_body ?? null,
-          fetchedAt: String(row.fetched_at),
-          status: Number(row.http_status),
-          contentType: String(row.content_type ?? ""),
-          byteLength: Number(row.byte_length),
-          digest: String(row.digest),
-          bodyText,
-          redactedPaths: JSON.parse(String(row.redacted_paths_json ?? "[]")),
-          leaves: [],
-          dynamic: Number(row.dynamic) !== 0,
-          error: row.error == null ? null : String(row.error),
-        };
-        const ref = await stageObject(stagingObjects, capture as any);
-        const leafCount = Number((conn.db.prepare(
-          "SELECT COUNT(*) c FROM yahoo_leaves WHERE run_id = ? AND capture_id = ?"
-        ).get(row.run_id, row.id) as any).c);
-        if (bodyText) {
-          const rebuiltLeaves = flattenResponseText(bodyText, String(row.content_type ?? "")).leaves.length;
-          if (rebuiltLeaves !== leafCount) {
-            throw new Error(`source capture leaf count mismatch: ${row.run_id}/${row.id}`);
-          }
-        } else if (leafCount !== 0) {
-          throw new Error(`source capture body missing for leaves: ${row.run_id}/${row.id}`);
-        }
-        leafTotal += leafCount;
-        const nextSeq = Number((conn.db.prepare(
-          "SELECT COALESCE(MAX(commit_index),0)+1 seq FROM yahoo_capture_refs WHERE run_id = ?"
-        ).get(row.run_id) as any).seq);
-        withSqliteTransaction(conn.db, () => {
-          conn.db.prepare(
-            `INSERT OR REPLACE INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
-             VALUES (?,?,?,?,?)`
-          ).run(ref.digest, ref.bytes, objectKind(capture as any), finalObjects, new Date().toISOString());
-          conn.db.prepare(
-            `INSERT OR REPLACE INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
-             VALUES (?,?,?,?,?,?)`
-          ).run(row.run_id, row.id, ref.digest, leafCount, nextSeq, new Date().toISOString());
-          conn.db.prepare("UPDATE yahoo_captures SET body_text = '' WHERE run_id = ? AND id = ?").run(row.run_id, row.id);
+        const count = verifyLeaves(db, row);
+        verified += count;
+        const ref = await stageObject(stagingDb + "-objects", {
+          dataset: String(row.dataset), bodyText: String(row.body_text), status: Number(row.http_status),
+        });
+        withSqliteTransaction(db, () => {
+          db.prepare(`INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
+            VALUES (?,?,?,?,?) ON CONFLICT(digest) DO NOTHING`)
+            .run(ref.digest, ref.bytes, ref.kind, finalObjects, row.fetched_at);
+          db.prepare(`INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
+            VALUES (?,?,?,?,?,?)`).run(row.run_id, row.id, ref.digest, count, ++seq, row.fetched_at);
         });
       }
-      const remaining = all.filter((m) => m.version >= "0014_retire_yahoo_leaves");
-      applySqliteMigrations(conn, remaining, { allowV5Upgrade: true });
-      conn.db.prepare("UPDATE yahoo_runs SET status='cancelled', finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP) WHERE status IN ('running','paused','partial')").run();
-      conn.db.prepare("UPDATE yahoo_tasks SET status='unprobed' WHERE status IN ('running','pending')").run();
-      const foreignKeyErrors = conn.db.prepare("PRAGMA foreign_key_check").all();
-      if (foreignKeyErrors.length) throw new Error("imported archive failed foreign_key_check");
-      const integrity = conn.db.prepare("PRAGMA integrity_check").get() as any;
-      if (String(Object.values(integrity)[0]) !== "ok") throw new Error("imported archive failed integrity_check");
-      conn.db.exec("VACUUM");
-      conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      const files = 1 + Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_objects").get() as any).c);
-      const capturesCount = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
-      const sealed = !conn.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_leaves'").get();
-      conn.close();
-      if (digestSource() !== sourceDigest) throw new Error("source archive changed during import");
-      renameSync(stagingDb, finalDb);
-      if (existsSync(stagingObjects)) renameSync(stagingObjects, finalObjects);
-      published = true;
-      return { files, captures: capturesCount, leaves: leafTotal, sealed };
+      if (verified !== leaves || keys.length !== captures) throw new Error("source capture or leaf count mismatch");
+      db.exec("UPDATE yahoo_captures SET body_text=''");
+      applySqliteMigrations(conn, all.slice(cut), { allowV5Upgrade: true });
+      // Keep historical outcomes, but prevent acquireYahooRun from restarting a v5 queue.
+      db.exec(`
+        UPDATE yahoo_runs SET work_snapshot='v5-sealed:' || id, owner_pid=NULL, owner_token=NULL, owner_start_ticks=NULL;
+        UPDATE yahoo_tasks SET status='unprobed' WHERE status IN ('running','pending','paused');
+        CREATE TRIGGER yahoo_sealed_v5_runs BEFORE UPDATE OF owner_token ON yahoo_runs
+          WHEN OLD.work_snapshot='v5-sealed:' || OLD.id AND NEW.owner_token IS NOT NULL
+          BEGIN SELECT RAISE(ABORT,'v5 run is sealed'); END;
+        VACUUM;
+        PRAGMA wal_checkpoint(TRUNCATE);
+      `);
+      checkDatabase(db);
+      const files = 1 + Number(db.prepare("SELECT COUNT(*) n FROM yahoo_objects").get()!.n);
+      report = { files, captures, leaves, sealed: true };
     } finally {
-      try { conn.close(); } catch { /* already closed */ }
+      conn.close();
     }
+    assertStable();
+    renameSync(staging, dst);
+    return report;
   } finally {
-    if (!published) {
-      rmSync(staging, { recursive: true, force: true });
-      try { if (!readdirSync(dst).length) rmSync(dst, { recursive: true, force: true }); } catch { /* best effort */ }
-    } else {
-      rmSync(staging, { recursive: true, force: true });
-    }
+    rmSync(staging, { recursive: true, force: true });
   }
 }

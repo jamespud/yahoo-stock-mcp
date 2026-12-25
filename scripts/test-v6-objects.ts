@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { openDatabase } from "../src/storage/database.js";
@@ -52,4 +52,12 @@ test("one_object_two_refs", async () => {
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("deduplication rejects a damaged committed gzip instead of reusing it", async (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), "v6-dedup-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = await stageObject(root, capture);
+  writeFileSync(resolve(root, "objects", first.digest + ".gz"), "truncated");
+  await assert.rejects(stageObject(root, capture), /CORRUPT|DIGEST/);
 });
