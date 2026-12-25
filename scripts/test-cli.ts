@@ -119,8 +119,12 @@ async function testYahooSync() {
     writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], strategy: "exhaustive" }));
     assert.equal((await report("--manifest", manifest, "--dry-run")).manifest.strategy, "exhaustive");
     assert.equal((await report("--manifest", manifest, "--strategy", "incremental", "--dry-run")).manifest.strategy, "incremental");
+    const light = await report("--symbol", "NEW", "--yahoo", "compact", "--dry-run");
+    assert.equal(light.byDataset.statements, 1);
+    assert.equal(light.byDataset.chart, 1);
+    assert.deepEqual(light.manifest.outputs, ["standard"]);
     for (const args of [
-      ["--symbol", "NEW", "--dry-run"], ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
+      ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
       ["--symbol", "NEW", "--yahoo", "compact", "--max-requests", "1"],
       ["--symbol", "NEW", "--all"], ["--manifest", manifest, "--symbol", "NEW"],
       ["--resume", "unknown", "--no-discover"], ["--all", "--full", "--dry-run"],
@@ -187,9 +191,13 @@ async function testYahooSync() {
       assert.deepEqual(repeated.compatibility.results, result.compatibility.results);
       assert.equal(readFileSync(log, "utf8"), after, "terminal resume must not repeat legacy sync");
       const mixed = await report("--all", "--incremental", "--no-discover");
-      assert.deepEqual(mixed.compatibility.results.map((r: any) => r.symbol), ["LOCAL", "OTHER"]);
-      const stored = db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(mixed.runId);
-      assert.deepEqual(JSON.parse(String(stored?.manifest_json)).symbols, ["REMOTE"]);
+      assert.deepEqual(mixed.compatibility.results.map((r: any) => r.symbol), ["LOCAL"]);
+      assert.equal(mixed.reports.length, 2);
+      assert.ok(mixed.parts.some((p: any) => p.id.startsWith("investing:")));
+      const stored = mixed.reports.map((r: any) =>
+        JSON.parse(db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(r.runId).manifest_json));
+      assert.deepEqual(stored.map((m: any) => m.symbols[0]).sort(), ["OTHER", "REMOTE"]);
+      assert.deepEqual(stored.find((m: any) => m.symbols[0] === "OTHER").outputs, ["standard"]);
       const beforeBudget = readFileSync(log, "utf8");
       const budget = await report("--symbol", "LOCAL", "--full", "--no-discover", "--max-requests", "5000");
       assert.notEqual(budget.status, "paused");
@@ -200,7 +208,17 @@ async function testYahooSync() {
       assert.equal(unknown.compatibility.results.length, 0);
       assert.equal(db.prepare("SELECT COUNT(*) n FROM instruments").get()?.n, 2);
       await sync("--symbol", "LOCAL", "--yahoo", "compact");
-      assert.match((await sync("--symbol", "LOCAL")).stdout, /synced LOCAL/);
+      const lightRun = await report("--symbol", "LOCAL");
+      assert.ok(lightRun.parts.some((p: any) => p.id === "project:" + lightRun.id));
+      assert.ok(db.prepare("SELECT 1 FROM yahoo_capture_refs WHERE run_id=?").get(lightRun.id));
+      const beforeBatch = readFileSync(log, "utf8");
+      const capped = await report("--all", "--yahoo", "compact", "--max-requests", "1");
+      assert.equal(capped.resumeId, capped.id);
+      assert.equal(capped.reports.length, 2);
+      assert.equal(readFileSync(log, "utf8").slice(beforeBatch.length).trim().split("\n").length, 1);
+      const resumed = await report("--resume", capped.id, "--max-requests", "30");
+      assert.deepEqual(resumed.reports.map((r: any) => r.runId), capped.reports.map((r: any) => r.runId));
+      assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeBatch.length), /investing.com/);
     } finally {
       conn.close();
     }

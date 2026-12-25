@@ -3,7 +3,7 @@ import {
   type Manifest,
   type YahooTask,
 } from "../providers/yahoo-contracts.js";
-import { validateManifest } from "./yahoo-full.service.js";
+import { validateManifest, stockTasks, type StockPlan } from "./yahoo-full.service.js";
 
 export type ScopeKind = "symbol" | "market" | "universe" | "screen" | "search" | "industry" | "sector" | "probe";
 
@@ -47,7 +47,9 @@ function checkRequirements(manifest: Manifest, plans: ScopePlan[], nowMs: number
     throw new Error("unknown or unavailable Yahoo datasets for the selected scopes and filters: " + missing.join(", "));
 }
 
-export function planScopes(manifest: Manifest, nowMs: number, scheduled = false): ScopePlan[] {
+export function planScopes(manifest: Manifest, nowMs: number, scheduled = false,
+  stockFor?: (symbol: string) => StockPlan | undefined
+): ScopePlan[] {
   const normalized = normalizeScopeManifest(manifest);
   const base: Manifest = { ...normalized };
   const symbols = normalized.symbols ?? [];
@@ -82,8 +84,18 @@ export function planScopes(manifest: Manifest, nowMs: number, scheduled = false)
   };
 
   for (const symbol of symbols) {
-    const scopeManifest = { ...shared, symbols: [symbol] };
-    push("symbol", `symbol:${symbol}`, scopeManifest, buildScopeTasks(scopeManifest, nowMs));
+    const stock = stockFor?.(symbol);
+    const scopeManifest: Manifest = { ...shared, symbols: [symbol] };
+    if (stock?.compact) {
+      scopeManifest.strategy = stock.full ? "full" : "incremental";
+      scopeManifest.fullHistory = false;
+      scopeManifest.includeDiscovery = false;
+      scopeManifest.outputs = ["standard"];
+      scopeManifest.datasets = ["quote", "summary", "chart", "statements", "options"];
+      if (stock.compact.newsCount) scopeManifest.datasets.push("search");
+    }
+    const tasks = buildScopeTasks(scopeManifest, nowMs);
+    push("symbol", `symbol:${symbol}`, scopeManifest, stock ? stockTasks(tasks, stock, nowMs) : tasks);
   }
   for (const region of regions) {
     const scopeManifest = { ...shared, regions: [region.toUpperCase()] };

@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
-const { fetchYahooIntradayBars, fetchYahooNews, parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
+const { fetchYahooIntradayBars, fetchYahooNews } = await import("./yahoo-canary-client.js");
+const { parseYahooFundamentalsResponse } = await import("../src/providers/yahoo.js");
 
 const originalDispatcher = getGlobalDispatcher();
 

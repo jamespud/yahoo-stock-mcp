@@ -7,6 +7,7 @@ import {
   runYahooFull,
   validateManifest,
   withYahooDeadline,
+  type StockPlan,
   type RunYahooOptions,
 } from "./yahoo-full.service.js";
 import { planRefresh, scopeRefresh } from "./yahoo-refresh-clock.js";
@@ -35,6 +36,7 @@ export { probe, type ProbeResult } from "./yahoo-probe.js";
 export interface CommandOptions extends RunYahooOptions {
   dryRun?: boolean;
   scheduledPreview?: boolean;
+  stockPlans?: ReadonlyMap<string, StockPlan>;
 }
 
 export interface CommandResult {
@@ -254,20 +256,22 @@ async function executeGroup(
   const total = settle(results);
   const nonProbeEntries = entries.filter((entry) => entry.kind !== "probe");
   const reports = nonProbeEntries.map((entry) => byId.get(entry.runId)!);
-  const output = nonProbeEntries.length
-    ? await applyOutputs(
-        {
-          outputs: nonProbeEntries
-            .flatMap((entry) => entry.manifest.outputs ?? [])
-            .filter((value, index, all) => all.indexOf(value) === index),
-        },
-        reports.map((report, index) => {
-          const entry = nonProbeEntries[index];
-          const symbol = entry.manifest.symbols?.[0];
-          return { report, scopeKey: symbol ? `symbol:${symbol}` : entry.key };
-        }),
-      )
-    : { parts: [], exitCode: 0 };
+  // A mixed CLI batch can have archive-only and standard children. Apply
+  // each child's frozen outputs separately, including on a group resume.
+  const output: CommandResult = {id: groupId, parts: [], exitCode: 0};
+  for (const [index, entry] of nonProbeEntries.entries()) {
+    const report = reports[index];
+    const symbol = entry.manifest.symbols?.[0];
+    const projection = await applyOutputs(entry.manifest, [{ report, scopeKey: symbol ? `symbol:${symbol}` : entry.key }]);
+    const child = await finishStock({
+      id: report.runId, report, parts: projection.parts,
+      exitCode: projection.exitCode || exitCodeFor(report.status, report.tasks.failed ?? 0),
+    }, signal);
+    for (const part of child.parts) {
+      output.parts.push(part.id === "investing" ? {...part, id: "investing:" + report.runId} : part);
+    }
+    if (child.exitCode === 1 || !output.exitCode) output.exitCode = child.exitCode;
+  }
   const exitCode = (output.exitCode === 1 || total.exitCode === 1 ? 1 : Math.max(output.exitCode, total.exitCode)) as
     | 0
     | 1
@@ -391,14 +395,17 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
   if (options.maxBytes != null) validated.maxBytes = options.maxBytes;
   const now = options.now ?? Date.now;
   const refresh = options.refresh;
-  const scopes = planScopes(validated, now(), !!refresh || options.scheduledPreview).filter(scope => {
+  const planFor = (symbol: string) => options.stockPlans?.get(symbol) ?? options.stockChart;
+  const scopes = planScopes(validated, now(), !!refresh || options.scheduledPreview, planFor).filter(scope => {
     if (!refresh || refresh.initial) return true;
     if (scope.kind === "universe") return !!scopeRefresh(refresh,scope.manifest)?.layers.length;
     return scope.tasks.some(t => refresh.layers.includes(taskLayer(t)));
   });
   if (!scopes.length) throw new Error("manifest produced no Yahoo scopes");
+  const stockFor = (scope: typeof scopes[number]) =>
+    scope.kind === "symbol" ? planFor(scope.manifest.symbols![0]) : undefined;
   if (options.dryRun) {
-    const plan = planYahooFull(validated, now(), scopes.flatMap(scope => scope.tasks));
+    const plan = planYahooFull(scopes.length === 1 && stockFor(scopes[0]) ? scopes[0].manifest : validated, now(), scopes.flatMap(scope => scope.tasks));
     return {
       ...plan,
       id: plan.catalogVersion,
@@ -414,7 +421,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
     };
   }
   if (scopes.length === 1 && scopes[0].kind !== "probe") {
-    const report = scopeReport(await runYahooFull(scopes[0].manifest, options));
+    const report = scopeReport(await runYahooFull(scopes[0].manifest, {...options, stockChart: stockFor(scopes[0])}));
     const output = await applyOutputs(scopes[0].manifest, [{ report, scopeKey: scopes[0].key }]);
     const baseExit = exitCodeFor(report.status, report.tasks.failed ?? 0);
     const exitCode = (output.exitCode === 1 || baseExit === 1 ? 1 : Math.max(output.exitCode, baseExit)) as 0 | 1 | 2;
@@ -438,7 +445,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
     undefined,
     undefined,
     (db, scope, groupId, runId) => {
-      insertYahooRun(db, runId, prepareRun(db, scope.manifest, start, groupId, options.refresh));
+      insertYahooRun(db, runId, prepareRun(db, scope.manifest, start, groupId, options.refresh, stockFor(scope)));
     },
     options.onPlanned,
   );

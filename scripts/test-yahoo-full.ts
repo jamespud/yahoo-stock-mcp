@@ -450,10 +450,10 @@ agent.get("https://query1.finance.yahoo.com").intercept({
     responseOptions: { headers: { "content-type": "application/json" } },
   };
 }).persist();
-const yahooLegacy = await import("../src/providers/yahoo.js");
+const canary = await import("./yahoo-canary-client.js");
 const from = "2026-12-01";
 const to = "2026-12-15";
-const intraday = await yahooLegacy.fetchYahooIntradayBars("AAPL", "1m", from, to);
+const intraday = await canary.fetchYahooIntradayBars("AAPL", "1m", from, to);
 assert.ok(seenIntradayWindows.length >= 2, `expected multiple windows, got ${seenIntradayWindows.length}`);
 assert.equal(Number(seenIntradayWindows[1].p1), Number(seenIntradayWindows[0].p2) - 86400, "retain a day of volume context");
 assert.equal(intraday.some((b) => b.close === 3), false, "out-of-window appended bar must be filtered");

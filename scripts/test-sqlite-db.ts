@@ -135,17 +135,17 @@ await check("searchSymbols honours LIMIT (the old bound-DOUBLE regression)", asy
 });
 
 // ---- priority on a multi-column financial observation ----------------------
-await check("the winning provider moves value, currency and source together", async () => {
+await check("unarchived Yahoo cannot overwrite the winning provider", async () => {
   await saveFinancials(id, [
     { statementType: "INCOME", periodType: "ANNUAL", periodEnd: "2025-12-31", fieldName: "revenue", value: 1, currency: "USD", source: "investing" },
   ], "yahoo");
-  await saveFinancials(id, [
+  await assert.rejects(saveFinancials(id, [
     { statementType: "INCOME", periodType: "ANNUAL", periodEnd: "2025-12-31", fieldName: "revenue", value: 2, currency: "EUR", source: "yahoo" },
-  ], "yahoo");
+  ], "yahoo"), /V6 evidence/);
   const row: any = db
     .prepare("SELECT value, currency, source FROM financial_statements WHERE instrument_id = ? AND field_name = 'revenue'")
     .get(id);
-  assert.deepEqual({ value: row.value, currency: row.currency, source: row.source }, { value: "2.0000", currency: "EUR", source: "yahoo" });
+  assert.deepEqual({ value: row.value, currency: row.currency, source: row.source }, { value: "1.0000", currency: "USD", source: "investing" });
 });
 
 // ---- forecast snapshot dedupe ----------------------------------------------

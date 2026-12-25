@@ -1,16 +1,15 @@
 // Live provider contract canary. Intentionally uses real upstream network calls and no database.
 import { fetchInvestingSnapshot, isInvestingAvailabilityError } from "../src/providers/investing.js";
+import { fetchYahooOptionChain, yahooNum } from "../src/providers/yahoo.js";
 import { httpJson } from "../src/providers/http.js";
 import {
+  requireYahooCoreStatements,
   fetchYahooBars,
   fetchYahooFundamentals,
-  requireYahooCoreStatements,
   fetchYahooIntradayBars,
   fetchYahooNews,
-  fetchYahooOptionChain,
   fetchYahooSummary,
-  yahooNum,
-} from "../src/providers/yahoo.js";
+} from "./yahoo-canary-client.js";
 import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 const SYMBOL = "AAPL";

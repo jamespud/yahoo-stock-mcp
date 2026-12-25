@@ -85,13 +85,15 @@ yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
 # 显式遍历市场范围（所有发现的标的进入可续跑 Yahoo 队列）
 yahoo-stock-mcp sync --yahoo all --universe US,HK
 
-# 仍保留旧的轻量路径
+# 选择 V6 轻量采集范围
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模式，直到显式切回 `--yahoo compact`。首次登记新标的并写入常规查询表，请使用上面的 compact 命令。已登记标的在无预算的 CLI 全量归档结束后还会调用原同步流程，更新 Investing、常规表和同步状态。指定预算或处于暂停状态时跳过该步骤。MCP 的 `sync_yahoo` 默认写归档，清单可显式请求标准投影或分析仓库。常规同步仍用 `sync_stock`。
+CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的范围。单标的和批量同步都可以用 `--yahoo compact` 选择 V6 轻量范围，包括报价、公司概况、日线、按需指定的分钟线、核心财报、期权首个响应和首批新闻。轻量任务不追踪其他到期日和新闻分页。Yahoo 响应统一先归档、校验，再投影到常规查询表，可直接登记新标的。
 
-`--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的 all 任务，不能和 `--resume` 同用。显式参数优先于清单值。
+两种范围都支持预演、预算和恢复。批量任务共享预算。指定预算或任务暂停时跳过 Investing 刷新。MCP 的 `sync_yahoo` 默认写归档，清单可显式请求标准投影或分析仓库。常规同步使用 `sync_stock`。
+
+`--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的任务，不能和 `--resume` 同用。显式参数优先于清单值。
 
 请求和字节上限按整次运行累计，预算账本同时记录 UTC 日与市场维度；可选的 `global`、`global:day:<UTC日期>`、`market:<地区>` 和 `market:<地区>:day:<UTC日期>` 限额会与运行剩余额度取最小值。鉴权、重试、跳转和推送握手均计入请求数；响应超出归档上限时暂停且不提交半个正文。HTTP 429 按主机隔离，其他 Yahoo 主机可以继续，同一主机在 `retryAt` 后续跑。MCP 每次分配 20 秒，超时保留待办。单个标的范围不会注入市场级筛选。永久叶子表已退役，相同正文共享一个压缩对象，只有 `--universe` 会把发现成员进一步展开为逐股任务。建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
 

@@ -786,3 +786,15 @@ def test_financial_conflicts_compare_exact_scaled_amounts(ones, conflict):
     _mark_conflicts(rows)
     assert [r.get("conflicted", False) for r in rows] == [conflict, conflict]
     assert rows[0]["value"] == "1e2"
+
+
+def test_impossible_price_range_never_becomes_a_verified_bar():
+    result = _extract_chart(
+        {"scope_key": "symbol:AAPL", "query": {"interval": "1d"}, "fetched_at": "2024-07-03T19:00:00Z"},
+        {"chart": {"result": [{
+            "meta": {"symbol": "AAPL", "currency": "USD", "dataGranularity": "1d"},
+            "timestamp": [1720013400],
+            "indicators": {"quote": [{"open": [11], "high": [11], "low": [10], "close": [12]}]},
+        }]}},
+    )
+    assert not any(record["row"]["verified"] for record in result)

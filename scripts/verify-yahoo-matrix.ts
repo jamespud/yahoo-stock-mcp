@@ -8,7 +8,7 @@ import { hasData, revenuePeriod } from "./yahoo-verifier-business.js";
 import { isValidIsoDate } from "../src/validation.js";
 import { YAHOO_SERIES_SPECS } from "../src/providers/yahoo-financial-catalog.js";
 import { YAHOO_SUMMARY_ALL_MODULES } from "../src/providers/yahoo-financial-catalog.js";
-import { fetchYahooIntradayBars } from "../src/providers/yahoo.js";
+import { fetchYahooIntradayBars } from "./yahoo-canary-client.js";
 import { makeTask } from "../src/providers/yahoo-contracts.js";
 import { YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 

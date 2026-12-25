@@ -358,6 +358,8 @@ def _duckdb_query(
             if {"timestampMs", "observedAt"} <= columns:
                 where.append("timestampMs <= observedAt")
             where.append("closed IS TRUE AND close > 0" if {"closed", "close"} <= columns else "FALSE")
+            if {"low", "high", "open", "close"} <= columns:
+                where.append('low <= "open" AND low <= "close" AND high >= "open" AND high >= "close"')
             if "verified" in columns:
                 where.append("verified IS NOT FALSE")
             if "conflicted" in columns:

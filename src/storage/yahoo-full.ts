@@ -103,6 +103,7 @@ interface NewRun {
   plannedSeries?: ReadonlyMap<string, string[]>;
   workSnapshot?: string;
   calendar?: object;
+  stock?: import("../services/yahoo-full.service.js").StockPlan;
 }
 
 export function insertYahooRun(db: any, id: string, input: NewRun) {
@@ -131,6 +132,11 @@ export function insertYahooRun(db: any, id: string, input: NewRun) {
         ? keysDue(db, symbol.toUpperCase(), keys, Date.parse(now)) : keys);
       pinSeriesPlan(db, id, symbol, due);
     }
+  }
+  const registration = input.stock?.register;
+  if (registration) {
+    db.prepare("INSERT INTO yahoo_stock_refresh(run_id,symbol,full_sync,intraday,instrument_id) VALUES(?,?,?,?,?)")
+      .run(id, registration.symbol, Number(!!input.stock?.full), input.stock?.intraday ?? null, registration.id);
   }
   if (input.calendar) db.prepare("UPDATE yahoo_runs SET calendar_json=? WHERE id=?").run(JSON.stringify(input.calendar),id);
   insertTasks(db, id, input.tasks);

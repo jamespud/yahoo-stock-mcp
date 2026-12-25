@@ -1,5 +1,3 @@
-import { useMockAgent } from "./offline-providers.js";
-import { MockAgent } from "undici";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -9,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { config } from "../src/config.js";
 import { getQuote, getIntradayBars, getOptions } from "../src/services/query.service.js";
 import { localSnapshot } from "../src/quant/local-data.js";
-import { saveYahooOptionsSnapshot, syncOne } from "../src/services/sync.service.js";
+
 import { runWithInvestingRequestHandler } from "../src/providers/investing.js";
 import type { YahooTask } from "../src/providers/yahoo-contracts.js";
 import { execute, schedule } from "../src/services/yahoo-command.js";
@@ -251,7 +249,7 @@ test("projected intraday bars work with bounded reads and local Quant sessions",
   assert.equal(snapshot.bars[0].start_time, "2024-01-02T14:30:00.000Z");
 });
 
-test("option replacement removes disappeared contracts and respects later compact snapshots", async t => {
+test("option replacement removes disappeared contracts and respects a migrated empty snapshot", async t => {
   const db = await sandbox(t);
   const expiration = 1798156800;
   const leg = (strike: number) => ({ contractSymbol: "AAPL261225C" + String(strike*1000).padStart(8,"0"), strike, expiration, lastPrice: 11 });
@@ -263,11 +261,8 @@ test("option replacement removes disappeared contracts and respects later compac
   assert.equal((await chain([10], laterTime)).exitCode, 0);
   assert.equal((await project(db, first.id, "symbol:AAPL")).status, "complete");
   assert.equal((await getOptions("AAPL"))?.legs.length, 1);
-  await saveYahooOptionsSnapshot(1, [{ ...leg(10), expiration: "2026-12-25", optionType: "CALL",
-    lastPrice: 99, bid: 98, ask: 100, volume: 5, openInterest: 1, impliedVol: 0.1, inTheMoney: false, currency: "USD" }]);
-  await project(db, first.id, "symbol:AAPL");
-  assert.deepEqual((await getOptions("AAPL"))?.legs.map(row => Number(row.last_price)), [99]);
-  await saveYahooOptionsSnapshot(1, []);
+  // Existing databases can retain the watermark of a pre-upgrade empty snapshot.
+  db.exec("DELETE FROM options; UPDATE instruments SET yahoo_options_snapshot_ms=1900000000000");
   await project(db, first.id, "symbol:AAPL");
   assert.deepEqual((await getOptions("AAPL"))?.legs, []);
 });
@@ -311,85 +306,33 @@ test("aborting pending Investing releases ownership before pause and forbids lat
     () => execute({ resume: result.id }, { transport: rejected }))).exitCode, 0);
 });
 
-test("compact option replacement cannot erase a more recent archived expiry", async t => {
+test("a later HTTP response cannot replace a newer market price", async t => {
   await sandbox(t);
-  const expiration = 1798156800;
-  const result = await execute(standard("options"), {
-    transport: response({ optionChain: { result: [{ underlyingSymbol: "AAPL", expirationDates: [expiration],
-      options: [{ expirationDate: expiration, calls: [{ contractSymbol: "AAPL261225C00010000", strike: 10,
-        expiration, lastPrice: 88 }], puts: [] }] }] } }, new Date(Date.now() + 60000).toISOString()),
-  });
-  assert.equal(result.exitCode, 0);
-  await saveYahooOptionsSnapshot(1, []);
-  assert.equal((await getOptions("AAPL"))?.legs[0]?.last_price, "88");
+  for (const [price, regularMarketTime, received] of [[99, 1704229200, firstTime], [11, 1703898000, laterTime]] as const) {
+    const result = await execute(standard("quote"), {transport: response({ quoteResponse: {result: [
+      {symbol:"AAPL", regularMarketPrice:price, regularMarketTime}
+    ]}},received)});
+    assert.equal(result.exitCode, 0);
+  }
+  assert.equal((await getQuote("AAPL"))?.price, 99);
 });
 
-test("compact HTTP sync and standard replay share prices, UTC boundaries and only the returned expiry", async t => {
-  const db = await sandbox(t);
-  const agent = new MockAgent();
-  useMockAgent(agent);
-  t.after(() => agent.close());
-  const midnight = Math.floor(Date.now() / 86400000) * 86400 - 86400;
-  const observed = new Date((midnight + 7200) * 1000).toISOString();
-  const chart = (interval: string, price: number) => ({ chart: { result: [{
-    meta: { symbol: "AAPL", dataGranularity: interval, currency: "USD" },
-    timestamp: interval === "1d" ? [midnight - 86400] : [midnight - 1, midnight],
-    indicators: { quote: [{ close: interval === "1d" ? [price] : [price, price + 1] }] },
-  }] } });
-  const near = 1798156800, far = 1799971200;
-  const chain = (expirationDate: number, price: number) => ({
-    expirationDate, puts: [], calls: [{ expiration: expirationDate, strike: 10, lastPrice: price,
-      contractSymbol: expirationDate === near ? "AAPL261225C00010000" : "AAPL270115C00010000" }],
-  });
-  const options = (chains: unknown[]) => ({ optionChain: { result: [{
-    underlyingSymbol: "AAPL", expirationDates: [near, far], options: chains,
-  }] } });
-  const from = new Date((midnight - 86400) * 1000).toISOString().slice(0, 10);
-  const archived = await execute({ ...standard("chart"), from, datasets: ["chart", "options", "quote"] }, {
-    now: () => Date.parse(observed),
-    stockChart: { from, intraday: "5m" },
-    transport: { async capture(task: YahooTask) {
-      if (task.dataset === "quote") return priceQuote(11, observed).capture(task);
-      return response(task.dataset === "options" ? options([chain(near, 11), chain(far, 22)])
-        : chart(String(task.request.query!.interval), 11), observed).capture(task);
-    } },
-  });
-  assert.equal(archived.exitCode, 0, JSON.stringify(archived.parts));
-  agent.get("https://fc.yahoo.com").intercept({ path: "/" }).reply(200, "", { headers: { "set-cookie": "a=b" } }).persist();
-  agent.get("https://query2.finance.yahoo.com").intercept({ path: "/v1/test/getcrumb" }).reply(200, "test").persist();
-  const pool = agent.get("https://query1.finance.yahoo.com");
-  pool.intercept({ path: /\/v8\/finance\/chart\// }).reply(({ path }) => ({
-    statusCode: 200, data: chart(new URL(path, "https://example.org").searchParams.get("interval")!, 99),
-  })).persist();
-  pool.intercept({ path: /\/v10\/finance\/quoteSummary\// }).reply(200, {
-    quoteSummary: { result: [{ price: { symbol: "AAPL", regularMarketPrice: { raw: 101 } } }] },
-  }).persist();
-  pool.intercept({ path: /\/ws\/fundamentals-timeseries\// }).reply(200, { timeseries: { result: [{
-    annualNetIncome: [{ asOfDate: "2023-12-31", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 10 } }],
-  }] } }).persist();
-  pool.intercept({ path: /\/v1\/finance\/search/ }).reply(200, { news: [] }).persist();
-  pool.intercept({ path: /\/v7\/finance\/options\// }).reply(200, options([chain(near, 99)]));
-  const compact = () => runWithInvestingRequestHandler(investing, () => syncOne("AAPL", { full: false, intraday: "5m" }));
-  const synced = await compact();
-  assert.equal(synced.status, "success", JSON.stringify(synced.warnings));
-  assert.deepEqual([synced.bars, synced.intraday, synced.options], [1, 2, 1], JSON.stringify(synced.warnings));
-  assert.equal((await project(db, archived.id, "symbol:AAPL")).status, "complete");
-  const date = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
-  const read = async (lo: number, hi: number) =>
-    (await getIntradayBars("AAPL", "5m", date(lo), date(hi)))?.bars.map(b => Number(b.close));
-  assert.deepEqual(await read(midnight - 1, midnight - 1), [99]);
-  assert.deepEqual(await read(midnight, midnight), [100]);
-  assert.deepEqual(await read(midnight - 1, midnight), [99, 100]);
-  const prices = async () => (await getOptions("AAPL"))?.legs.map(leg => Number(leg.last_price));
-  const current = await getQuote("AAPL");
-  assert.deepEqual([Number(current?.latestBar.close), current?.price, await prices()], [99, 101, [99, 22]]);
-  assert.equal(db.prepare("SELECT last_quote_at FROM sync_state").get().last_quote_at,
-    current?.quote.observedAt.slice(0, 19).replace("T", " "));
+test("an older quote cannot relabel a newer chart's currency", async t => {
+  await sandbox(t);
+  await execute(standard("chart"), {now:()=>Date.parse(laterTime),stockChart:{from:"2024-01-01"},
+    transport:response({chart:{result:[{meta:{symbol:"AAPL",currency:"USD",dataGranularity:"1d"},
+      timestamp:[1704205800],indicators:{quote:[{close:[99]}]}}]}},laterTime)});
+  await execute(standard("quote"), {transport:response({quoteResponse:{result:[
+    {symbol:"AAPL",regularMarketPrice:42,currency:"EUR"}]}},firstTime)});
+  assert.equal((await getQuote("AAPL"))?.currency, "USD");
+});
 
-  const later = new Date(Date.now() + 60000).toISOString();
-  assert.equal((await execute(standard("quote"), { transport: priceQuote(125, later) })).exitCode, 0);
-  pool.intercept({ path: /\/v7\/finance\/options\// }).reply(200, options([]));
-  assert.equal((await compact()).components.options.status, "failed");
-  assert.equal((await getQuote("AAPL"))?.price, 125);
-  assert.deepEqual(await prices(), [99, 22]);
+test("a lightweight stock run freezes a bounded V6 plan before the first send", async t => {
+  const db = await sandbox(t);
+  const result = await refreshStock("AAPL", "incremental", "5m", { light: true, signal: AbortSignal.abort() });
+  assert.equal(result.status, "paused");
+  const tasks = db.prepare("SELECT dataset,query_json FROM yahoo_tasks WHERE run_id=?").all(result.id);
+  assert.deepEqual(tasks.map(r=>r.dataset).sort(), ["chart","chart","options","quote","search","statements","summary"]);
+  const keys = JSON.parse(tasks.find(r=>r.dataset==="statements")!.query_json).type.split(",");
+  assert.ok(keys.includes("EQT07_12M") && keys.includes("EQT07_3M"));
 });

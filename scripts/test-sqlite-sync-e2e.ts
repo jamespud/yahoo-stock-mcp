@@ -1,834 +1,295 @@
-/**
- * C5b-2: deterministic SQLite sync end to end.
- *
- * Fixed provider responses are injected at the **HTTP request boundary** with undici's MockAgent.
- * Nothing in the persistence layer is mocked: `syncOne` / `syncAll` / `syncSectors` run for real
- * through the service, storage, UPSERT and transaction code into a real SQLite database.
- *
- * Investing uses a separate native transport, so inject its request handler in every scenario.
- */
+/** Native V6 HTTP -> archive -> projection -> public SQLite reads. No live traffic. */
 import { useMockAgent } from "./offline-providers.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { mock } from "node:test";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { MockAgent } from "undici";
 import { openDatabase } from "../src/storage/database.js";
-import { applySqliteMigrations } from "../src/storage/migrations.js";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const FIXTURE = JSON.parse(readFileSync(resolve(root, "scripts/fixtures/yahoo-sync.json"), "utf8"));
-const INVESTING = JSON.parse(readFileSync(resolve(root, "scripts/fixtures/investing-sync.json"), "utf8"));
-
-// ---- environment: SQLite only, offline, MySQL blocked -----------------------
-process.env.YAHOO_STOCK_MCP_STORAGE_BACKEND = "sqlite";
+const fixture = (name: string) =>
+  JSON.parse(readFileSync(resolve(import.meta.dirname, "fixtures", name + ".json"), "utf8"));
+const yahoo = fixture("yahoo-sync"),
+  investing = fixture("investing-sync");
+const child = process.argv.includes("--reopen");
+const root = child ? undefined : mkdtempSync(resolve(tmpdir(), "sync-v6-"));
+if (root) process.env.YAHOO_STOCK_MCP_SQLITE_PATH = resolve(root, "market.db");
 process.env.YAHOO_STOCK_MCP_PRIMARY_PROVIDER = "yahoo";
 process.env.YAHOO_STOCK_MCP_BARS_START_DATE = "2026-01-01";
-if (!process.argv.includes("--news-limit-child")) process.env.YAHOO_STOCK_MCP_NEWS_COUNT = "20";
-
-// ---- provider request boundary ---------------------------------------------
+process.env.YAHOO_STOCK_MCP_NEWS_COUNT = "1";
+const { config } = await import("../src/config.js");
+const { applySqliteMigrations } = await import("../src/storage/migrations.js");
 const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
-const agent = new MockAgent();
-useMockAgent(agent);
-
-function json(pool: ReturnType<MockAgent["get"]>, path: string | ((p: string) => boolean), body: unknown, status = 200) {
-  pool
-    .intercept({ path: path as any, method: "GET" })
-    .reply(status, status === 200 ? JSON.stringify(body) : "fixture failure", {
-      headers: { "content-type": "application/json" },
-    })
-    .persist();
-}
-
-function httpJsonReply(body: unknown, status = 200) {
-  return {
-    statusCode: status,
-    data: status === 200 ? JSON.stringify(body) : "fixture failure",
-    responseOptions: { headers: { "content-type": "application/json" } },
-  };
-}
-
-const intradayPages: Array<[number, number]> = [];
-const syncTime = Date.parse("2026-12-24T00:27:44Z") / 1000;
-const session = Date.parse("2026-12-23T14:30:00Z") / 1000;
-
-function registerMainChart(pool: ReturnType<MockAgent["get"]>) {
-  pool.intercept({ path: (path: string) => path.startsWith("/v8/finance/chart/") })
-    .reply(({ path }) => {
-      const params = new URL(path, "https://query1.finance.yahoo.com").searchParams;
-      if (params.get("interval") !== "1m") return httpJsonReply(FIXTURE.chart);
-      const lo = Number(params.get("period1"));
-      const hi = Number(params.get("period2"));
-      intradayPages.push([lo, hi]);
-      if (lo >= syncTime) return httpJsonReply(null, 400);
-      return httpJsonReply({ chart: { result: [{
-        timestamp: [session, session + 60, syncTime],
-        indicators: { quote: [{ close: [100, 101, 999], volume: [50, 60, 0] }] },
-      }] } });
-    }).persist();
-}
-
-const fc = agent.get("https://fc.yahoo.com");
-fc.intercept({ path: "/", method: "GET" })
-  .reply(200, "", { headers: { "set-cookie": "A=1; Path=/", "content-type": "text/plain" } })
-  .persist();
-
-const q2 = agent.get("https://query2.finance.yahoo.com");
-q2.intercept({ path: "/v1/test/getcrumb", method: "GET" })
-  .reply(200, FIXTURE.crumb, { headers: { "content-type": "text/plain" } })
-  .persist();
-
-const q1 = agent.get("https://query1.finance.yahoo.com");
-// A path listed in `failure` is simply not intercepted, so the request fails offline.
-registerMainChart(q1);
-json(q1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
-json(q1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-json(q1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
-json(q1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
-
-const investingHandler = async (_method: string, _url: string, _headers: Record<string, string>, body?: string) => {
-  const q = String(body ?? "");
-  if (q.includes("investingID")) return { status: 200, text: JSON.stringify(INVESTING.id) };
-  if (q.includes("idType: ALIAS")) return { status: 200, text: JSON.stringify(INVESTING.identity) };
-  if (q.includes("investingAsset(id:")) return { status: 200, text: JSON.stringify(INVESTING.snapshot) };
-  // An unrecognised request must fail the test rather than fall through to the real network.
-  throw new Error(`unmatched investing GraphQL request: ${q.slice(0, 100)}`);
-};
-
-// ---- per-scenario database -------------------------------------------------
-function freshDb(name: string): string {
-  const path = resolve(testDir, `${name}.db`);
+const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
+const { syncSectors, saveFinancials } = await import("../src/services/sync.service.js");
+const { refreshStock } = await import("../src/services/yahoo-stock-refresh.js");
+const { execute } = await import("../src/services/yahoo-command.js");
+const { getFinancials, getIntradayBars, getOptions, getQuote } = await import("../src/services/query.service.js");
+const path = process.env.YAHOO_STOCK_MCP_SQLITE_PATH!;
+if (!child) {
   const conn = openDatabase(path);
   applySqliteMigrations(conn);
   conn.close();
-  return path;
 }
-function open(path: string) {
-  return openDatabase(path);
-}
-const count = (db: any, table: string): number => db.prepare(`SELECT COUNT(*) c FROM ${table}`).get().c;
-
-
-// ------------------------------------------------------------------ restart child mode
-// Runs as its own Node process so config loading, connection setup and state recovery are all
-// exercised from scratch rather than reusing this process's already-open handle.
-if (process.argv.includes("--restart-child")) {
-  const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH!;
-  const conn = openDatabase(dbPath);
-  const before: any = conn.db
-    .prepare("SELECT s.full_synced, s.last_bar_date, (SELECT COUNT(*) FROM daily_bars) AS bars FROM sync_state s LIMIT 1")
-    .get();
-  conn.close();
-  if (!before || before.bars < 3) {
-    console.error(`restart-child: database did not carry the previous sync (${JSON.stringify(before)})`);
-    process.exit(1);
+const db = await sqliteDatabase();
+const agent = new MockAgent();
+useMockAgent(agent);
+const requests: URL[] = [];
+let bad = "";
+let clock = Date.parse("2026-12-24T00:27:44Z");
+const session = Date.parse("2026-12-23T14:30:00Z") / 1000;
+const handler = async (_method: string, _url: string, _headers: Record<string, string>, body?: string) => {
+  if (bad === "investing") return { status: 403, text: "blocked" };
+  const query = String(body);
+  const data = query.includes("investingID")
+    ? investing.id
+    : query.includes("idType: ALIAS")
+      ? investing.identity
+      : query.includes("investingAsset(id:")
+        ? investing.snapshot
+        : null;
+  assert.ok(data, query);
+  return { status: 200, text: JSON.stringify(data) };
+};
+function payload(url: URL) {
+  const query = url.searchParams;
+  const symbol = decodeURIComponent(url.pathname.split("/").pop()!);
+  if (url.pathname.endsWith("/quote"))
+    return {
+      quoteResponse: {
+        result: [
+          {
+            symbol: query.get("symbols"),
+            regularMarketPrice: 103.125,
+            currency: "USD",
+            quoteType: "EQUITY",
+          },
+        ],
+      },
+    };
+  if (url.pathname.includes("/chart/")) {
+    const interval = query.get("interval");
+    const day = interval === "1d";
+    const row = structuredClone(yahoo.chart.chart.result[0]);
+    row.meta = { symbol: bad === "foreign" ? "OTHER" : symbol, dataGranularity: interval, currency: "USD" };
+    if (day && symbol === "XLE")
+      row.timestamp = [3, 2, 1].map((days) => Math.floor(Date.now() / 86400000 - days) * 86400);
+    if (!day) {
+      row.timestamp = [session, session + 60, clock / 1000];
+      row.indicators = {
+        quote: [{ close: bad === "intraday" ? [100, "101", 999] : [100, 101, 999], volume: [50, 60, 0] }],
+      };
+    } else if (bad === "short") row.indicators.quote[0].close.pop();
+    else if (bad === "range") row.indicators.quote[0].close[0] = 999;
+    else if (bad === "open") {
+      const start = clock / 1000 - 60;
+      row.meta.currentTradingPeriod = { regular: { start, end: start + 3600 } };
+      row.timestamp = [start];
+      row.indicators = { quote: [{ close: [999] }] };
+    }
+    return { chart: { result: [row] } };
   }
-  const childAgent = new MockAgent();
-  useMockAgent(childAgent);
-  const pfc = childAgent.get("https://fc.yahoo.com");
-  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
-  const p2 = childAgent.get("https://query2.finance.yahoo.com");
-  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
-  const p1 = childAgent.get("https://query1.finance.yahoo.com");
-  json(p1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
-  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
-  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-  json(p1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
-  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
-
-  const svc = await import("../src/services/sync.service.js");
-  const { closeStorageBackend } = await import("../src/storage/sqlite.js");
-  await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: false }));
-  closeStorageBackend();
-
-  const check = openDatabase(dbPath);
-  const after: any = check.db
-    .prepare("SELECT full_synced, last_incremental_at, (SELECT COUNT(*) FROM daily_bars) AS bars FROM sync_state LIMIT 1")
-    .get();
-  check.close();
-  if (!after.last_incremental_at || after.bars !== before.bars) {
-    console.error(`restart-child: state did not continue correctly (${JSON.stringify(after)})`);
-    process.exit(1);
+  if (url.pathname.includes("quoteSummary")) {
+    const body = structuredClone(yahoo.quoteSummary);
+    const modules = body.quoteSummary.result[0];
+    modules.price.symbol = modules.quoteType.symbol = symbol;
+    if (bad === "holdings") modules.topHoldings.holdings = [];
+    return body;
   }
-  console.log(`restart-child: incremental sync OK (bars=${after.bars}, full_synced=${after.full_synced})`);
-  process.exit(0);
-}
-
-if (process.argv.includes("--intraday-failure-child")) {
-  const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH!;
-  const conn = openDatabase(dbPath);
-  applySqliteMigrations(conn);
-  conn.close();
-
-  const childAgent = new MockAgent();
-  useMockAgent(childAgent);
-  const pfc = childAgent.get("https://fc.yahoo.com");
-  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
-  const p2 = childAgent.get("https://query2.finance.yahoo.com");
-  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
-  const p1 = childAgent.get("https://query1.finance.yahoo.com");
-  let malformed: unknown[] | null = null;
-  p1.intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/") })
-    .reply(({ path }) => {
-      const url = new URL(path, "https://query1.finance.yahoo.com");
-      if (url.searchParams.get("interval") !== "1m") return httpJsonReply(FIXTURE.chart);
-      const lo = Number(url.searchParams.get("period1"));
-      if (malformed) return httpJsonReply({ chart: { result: [{
-        timestamp: [lo, lo + 60], indicators: { quote: [{ close: malformed }] },
-      }] } });
-      return httpJsonReply({ chart: { result: null, error: { description: "intraday upstream failure" } } });
-    }).persist();
-  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
-  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-  json(p1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
-  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
-  const svc = await import("../src/services/sync.service.js");
-  const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-  const db = await sqliteDatabase();
-  for (malformed of [null, [1], [1, "2"]]) {
-    const expected = malformed ? /close/ : /intraday upstream failure/;
-    const result = await runWithInvestingRequestHandler(investingHandler, () =>
-      svc.syncOne("FIX", { full: true, intraday: "1m" }));
-    assert.equal(result.components.intraday.status, "failed");
-    assert.match(result.components.intraday.error ?? "", expected);
-    assert.equal(count(db, "intraday_bars"), 0);
+  if (url.pathname.includes("timeseries")) {
+    const keys = query.get("type")!.split(",");
+    const series = structuredClone(yahoo.fundamentals.timeseries.result[0]);
+    if (bad === "revenue") delete series.annualTotalRevenue;
+    series.EQT07_3M = [
+      { asOfDate: "2025-12-31", periodType: "3M", currencyCode: "USD", restatedValue: { raw: 250000 } },
+    ];
+    return {
+      timeseries: {
+        result: keys.map((type) => ({ meta: { symbol: [symbol], type: [type] }, [type]: series[type] ?? [] })),
+      },
+    };
   }
-  closeStorageBackend();
-  await childAgent.close();
-  console.log("intraday-failure-child: failed page left no partial rows");
-  process.exit(0);
+  if (url.pathname.includes("/options/")) {
+    const body = structuredClone(yahoo.options);
+    const chain = body.optionChain.result[0];
+    chain.underlyingSymbol = symbol;
+    chain.expirationDates.push(1799971200);
+    for (const leg of [...chain.options[0].calls, ...chain.options[0].puts])
+      leg.expiration = chain.options[0].expirationDate;
+    if (bad === "option") chain.options[0].puts[0].lastPrice = "broken";
+    return body;
+  }
+  if (url.pathname.endsWith("/search") && bad === "news") return { news: [{title: "No identity"}] };
+  if (url.pathname.endsWith("/search")) return { news: [...yahoo.news.news, { uuid: "extra", title: "excess" }] };
+  throw new Error("unexpected Yahoo request " + url.pathname);
 }
+agent
+  .get("https://fc.yahoo.com")
+  .intercept({ path: "/" })
+  .reply(200, "", { headers: { "set-cookie": "A=1; Path=/" } })
+  .persist();
+agent
+  .get("https://query2.finance.yahoo.com")
+  .intercept({ path: "/v1/test/getcrumb" })
+  .reply(200, "test")
+  .persist();
+agent
+  .get("https://query1.finance.yahoo.com")
+  .intercept({ path: /.*/ })
+  .reply(({ path }) => {
+    const url = new URL(path, "https://query1.finance.yahoo.com");
+    requests.push(url);
+    return {
+      statusCode: 200,
+      data: JSON.stringify(payload(url)),
+      responseOptions: { headers: { "content-type": "application/json" } },
+    };
+  })
+  .persist();
 
-if (process.argv.includes("--news-limit-child")) {
-  const newsAgent = new MockAgent();
-  useMockAgent(newsAgent);
-  const pfc = newsAgent.get("https://fc.yahoo.com");
-  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
-  const p2 = newsAgent.get("https://query2.finance.yahoo.com");
-  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
-  const p1 = newsAgent.get("https://query1.finance.yahoo.com");
-  json(p1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
-  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
-  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), FIXTURE.fundamentals);
-  const seenUrls: URL[] = [];
-  const twoArticles = {
-    news: [
-      { uuid: "a", title: "First", link: "https://example.test/a", publisher: "Fixture", providerPublishTime: 1760000000, type: "STORY" },
-      { uuid: "b", title: "Second", link: "https://example.test/b", publisher: "Fixture", providerPublishTime: 1759999999, type: "STORY" },
-    ],
-  };
-  p1.intercept({ path: (p: string) => p.startsWith("/v1/finance/search"), method: "GET" })
-    .reply((opts: any) => {
-      seenUrls.push(new URL(String(opts.path), "https://query1.finance.yahoo.com"));
-      return httpJsonReply(seenUrls.length > 2 ? { news: [{}] } : twoArticles);
-    }).persist();
-
-  const { config } = await import("../src/config.js");
-  const svc = await import("../src/services/sync.service.js");
-  const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-  const investingDisabled = async () => ({ status: 403, text: "blocked" });
-  const first = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
-  const second = await runWithInvestingRequestHandler(investingDisabled, () => svc.syncOne("FIX", { full: true }));
-  const invalid = await runWithInvestingRequestHandler(investingHandler, () => svc.syncOne("FIX", { full: true }));
-  assert.equal(invalid.components.news.status, "failed");
-  assert.match(invalid.components.news.error ?? "", /yahoo news/);
-  const db = await sqliteDatabase();
-  const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
-  const links = db.prepare(
-    "SELECT na.id FROM instrument_news inl JOIN news_articles na ON na.id = inl.news_id " +
-    "WHERE inl.instrument_id = ? ORDER BY na.id"
-  ).all(instrument.id).map((row: any) => String(row.id));
-  const articles = (db.prepare("SELECT COUNT(*) AS c FROM news_articles").get() as any).c;
-  closeStorageBackend();
-  await newsAgent.close();
-
-  const validRequests = seenUrls.length === 3 && seenUrls.every((url) =>
-    url.searchParams.get("newsCount") === "1" &&
-    !url.searchParams.has("news_count") &&
-    url.searchParams.get("q") === "FIX"
+const count = (table: string) => db.prepare("SELECT count(*) n FROM " + table).get().n;
+const run = (full = true) =>
+  runWithInvestingRequestHandler(handler, () =>
+    refreshStock("FIX", full ? "full" : "incremental", "1m", { light: true, now: () => clock }),
   );
-  if (
-    config.newsCount !== 1 ||
-    first.news !== 1 ||
-    second.news !== 1 ||
-    !validRequests ||
-    articles !== 1 ||
-    JSON.stringify(links) !== JSON.stringify(["a"])
-  ) {
-    console.error(`news-limit-child: ${JSON.stringify({ config: config.newsCount, first: first.news, second: second.news, validRequests, articles, links })}`);
-    process.exit(1);
-  }
-  console.log("news-limit-child: configured count linked only the first article twice");
-  process.exit(0);
-}
-
-let failures = 0;
-async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
-  try {
-    await runWithInvestingRequestHandler(investingHandler, fn);
-    console.log(`  ok  ${name}`);
-  } catch (err: any) {
-    failures++;
-    console.error(`FAIL  ${name}\n      ${err?.message ?? String(err)}`);
-  }
-}
-
-// ------------------------------------------------------------------ scenarios
-mock.timers.enable({ apis: ["Date"], now: syncTime * 1000 });
-const testDir = mkdtempSync(resolve(tmpdir(), "sync-e2e-"));
-process.once("exit", () => rmSync(testDir, { recursive: true, force: true }));
-const dbPath = freshDb("main");
-process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
-const svc = await import("../src/services/sync.service.js");
-const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
-const querySvc = await import("../src/services/query.service.js");
-
-await check("1. syncOne --full writes the fixture data into the target tables", async () => {
-  const result = await svc.syncOne("FIX", { full: true });
-  assert.equal(result.symbol, "FIX");
-  assert.equal(result.components.yahooFundamentals.status, "ok", "annual-only FIX fixture has complete revenue for its present periods");
-  const db = await sqliteDatabase();
-  assert.ok(count(db, "instruments") >= 1, "instrument row");
-  assert.equal(count(db, "daily_bars"), 3, "three fixture bars");
-  assert.ok(count(db, "options") >= 2, "call + put legs");
-  assert.ok(count(db, "news_articles") >= 1, "news row");
-  assert.ok(count(db, "instrument_news") >= 1, "news link");
-  assert.ok(count(db, "ratios") >= 1, "ratios from financialData");
-  assert.ok(count(db, "financial_statements") >= 1, "fundamentals timeseries");
-
-  const inst: any = db.prepare("SELECT symbol, name, sector FROM instruments WHERE symbol = 'FIX'").get();
-  assert.equal(inst.name, "Fixture Corp");
-  assert.equal(inst.sector, "Technology");
-
-  const bar: any = db.prepare("SELECT close, adj_close, volume FROM daily_bars ORDER BY trade_date LIMIT 1").get();
-  assert.equal(bar.close, "101.5000", "DECIMAL stored at the column scale");
-  assert.equal(bar.adj_close, "101.0000");
-  assert.equal(typeof bar.volume, "number");
-});
-
-await check("1b. early UTC sync stops at the current second and persists each bar once", async () => {
-  const db = await sqliteDatabase();
-  for (let i = 0; i < 2; i++) {
-    intradayPages.length = 0;
-    const result = await svc.syncOne("FIX", { full: false, intraday: "1m" });
-    assert.equal(result.components.intraday.status, "ok");
-    assert.deepEqual(intradayPages, [[Date.UTC(2026, 11, 17) / 1000, syncTime]]);
-    assert.equal(result.intraday, 2);
-    const rows = db.prepare("SELECT ts, close, volume FROM intraday_bars ORDER BY ts").all();
-    assert.deepEqual(rows.map((r: any) => [r.ts, Number(r.close), r.volume]), [
-      ["2026-12-23 14:30:00", 100, 50], ["2026-12-23 14:31:00", 101, 60],
-    ]);
-  }
-});
-
-await check("1d. financial basis follows the winning provider and survives null writes", async () => {
-  const db = await sqliteDatabase();
-  const instrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
-  const periodEnd = "2031-12-31";
-  const name = "Basis Follows Winner";
-  const matchesPeriod = (candidate: any) => {
-    const raw = candidate.periodEnd instanceof Date ? candidate.periodEnd.toISOString() : String(candidate.periodEnd);
-    return raw.slice(0, 10) === periodEnd;
-  };
-  const field = (source: "yahoo" | "investing", value: number | null, currency: string, basis?: "reported" | "restated" | "unknown") => ({
-    statementType: "INCOME" as const,
-    periodType: "ANNUAL" as const,
-    periodEnd,
-    fieldName: name,
-    value,
-    currency,
-    source,
-    ...(basis ? { valueBasis: basis } : {}),
-  });
-
-  // Fallback first, then Yahoo primary replaces the whole observed row.
-  await svc.saveFinancials(instrument.id, [field("investing", 100, "USD", "restated")], "yahoo");
-  await svc.saveFinancials(instrument.id, [field("yahoo", 200, "EUR", "reported")], "yahoo");
-  await svc.saveFinancials(instrument.id, [field("yahoo", null, "JPY", "unknown")], "yahoo");
-  await svc.saveFinancials(instrument.id, [field("yahoo", 250, "GBP")], "yahoo");
-
-  let financials: any = await querySvc.getFinancials("FIX", "INCOME", "ANNUAL", 8);
-  let period = financials?.periods.find(matchesPeriod);
-  assert.ok(period, "financial period is readable");
-  assert.equal(Number(period.fields[name]), 250);
-  assert.equal(period.fieldSources[name], "yahoo");
-  assert.equal(period.fieldValueBases[name], "unknown");
-
-  let stored: any = db.prepare(
-    "SELECT value, currency, source, value_basis FROM financial_statements " +
-    "WHERE instrument_id = ? AND statement_type = 'INCOME' AND period_type = 'ANNUAL' " +
-    "AND period_end = ? AND field_name = ?"
-  ).get(instrument.id, periodEnd, name);
-  assert.equal(Number(stored.value), 250);
-  assert.equal(stored.currency, "GBP");
-  assert.equal(stored.source, "yahoo");
-  assert.equal(stored.value_basis, "unknown");
-
-  // Primary first, then fallback cannot replace it. A second primary write updates it in place.
-  const secondName = "Basis Primary First";
-  const second = (source: "yahoo" | "investing", value: number, currency: string, basis: "reported" | "restated") => ({
-    ...field(source, value, currency, basis),
-    fieldName: secondName,
-  });
-  await svc.saveFinancials(instrument.id, [second("yahoo", 300, "USD", "reported")], "investing");
-  await svc.saveFinancials(instrument.id, [second("investing", 400, "CAD", "restated")], "investing");
-  await svc.saveFinancials(instrument.id, [second("yahoo", 500, "EUR", "reported")], "investing");
-  await svc.saveFinancials(instrument.id, [{ ...second("investing", 400, "CAD", "restated"), value: null }], "investing");
-
-  financials = await querySvc.getFinancials("FIX", "INCOME", "ANNUAL", 8);
-  period = financials?.periods.find(matchesPeriod);
-  assert.equal(Number(period.fields[secondName]), 400);
+const state = () => db.prepare("SELECT * FROM sync_state WHERE instrument_id=1").get();
+try {
+  const result = await run(!child);
+  assert.equal(result.exitCode, 0, JSON.stringify(result.parts));
+  assert.equal(result.requestsUsed, 9);
+  assert.equal(requests.length, 7);
+  assert.equal(db.prepare("SELECT count(*) n FROM yahoo_capture_refs WHERE run_id=?").get(result.id).n, 7);
+  assert.equal(db.prepare("SELECT count(*) n FROM yahoo_projection_receipts WHERE run_id=?").get(result.id).n, 6);
+  assert.equal(state().full_synced, 1);
+  assert.equal(count("daily_bars"), 3);
+  assert.equal(count("intraday_bars"), 2);
+  assert.equal(count("instrument_news"), 1);
+  assert.equal(count("options"), 2);
+  assert.equal((await getQuote("FIX"))?.price, 103.125);
+  assert.equal((await getQuote("FIX"))?.name, "Fixture Corp");
+  assert.equal(db.prepare("SELECT sector FROM instruments WHERE symbol='FIX'").get().sector, "Technology");
+  assert.equal(Number(db.prepare("SELECT adj_close FROM daily_bars ORDER BY trade_date").get().adj_close), 101);
+  const intraday = requests.find((r) => r.searchParams.get("interval") === "1m")!;
+  assert.equal(Number(intraday.searchParams.get("period2")), clock / 1000);
+  assert.equal(Number(intraday.searchParams.get("period1")), Date.UTC(2026, 11, 17) / 1000);
   assert.deepEqual(
-    [period.fieldSources[secondName], period.fieldValueBases[secondName]],
-    ["investing", "restated"]
+    (await getIntradayBars("FIX", "1m", "2026-12-23", "2026-12-23"))?.bars.map((r) => Number(r.close)),
+    [100, 101],
   );
-  stored = db.prepare(
-    "SELECT value, currency, source, value_basis FROM financial_statements " +
-    "WHERE instrument_id = ? AND statement_type = 'INCOME' AND period_type = 'ANNUAL' " +
-    "AND period_end = ? AND field_name = ?"
-  ).get(instrument.id, periodEnd, secondName);
-  assert.equal(Number(stored.value), 400);
-  assert.equal(stored.currency, "CAD");
-  assert.equal(stored.source, "investing");
-  assert.equal(stored.value_basis, "restated");
-  assert.equal(db.prepare(
-    "SELECT COUNT(*) c FROM financial_statements WHERE instrument_id = ? AND period_end = ? AND field_name = ?"
-  ).get(instrument.id, periodEnd, secondName).c, 1, "same period remains one row");
-});
-
-await check("1c. an intraday page error fails the component without partial writes", async () => {
-  const failureDbPath = freshDb("intraday-failure");
-  const run = spawnSync(
-    process.execPath,
-    [resolve(root, "node_modules/.bin/tsx"), resolve(root, "scripts/test-sqlite-sync-e2e.ts"), "--intraday-failure-child"],
-    {
-      env: { ...process.env, YAHOO_STOCK_MCP_SQLITE_PATH: failureDbPath },
+  assert.equal(
+    db
+      .prepare("SELECT count(*) n FROM financial_statements WHERE source='yahoo' AND yahoo_version_id IS NULL")
+      .get().n,
+    0,
+  );
+  const income = await getFinancials("FIX", "INCOME", "QUARTERLY");
+  const quarter = income!.periods.find((r) => new Date(r.periodEnd).toISOString().startsWith("2025-12-31"));
+  assert.equal(Number(quarter.fields["Total Revenue"]), 250000);
+  assert.equal(quarter.fieldValueBases["Total Revenue"], "restated");
+  assert.ok(quarter.fieldEvidence["Total Revenue"].captureId);
+  if (child) {
+    assert.ok(state().last_incremental_at);
+  } else {
+    const before = requests.length;
+    assert.equal((await execute({ resume: result.id })).exitCode, 0);
+    assert.equal(requests.length, before);
+    const again = spawnSync(process.execPath, ["--import", "tsx", import.meta.filename, "--reopen"], {
       encoding: "utf8",
+    });
+    assert.equal(again.status, 0, again.stdout + again.stderr);
+    const tables = [
+      "instruments",
+      "daily_bars",
+      "intraday_bars",
+      "options",
+      "instrument_news",
+      "ratios",
+      "financial_statements",
+      "holders",
+      "dividends",
+    ];
+    const counts = tables.map(count);
+    assert.equal((await run()).exitCode, 0);
+    assert.deepEqual(tables.map(count), counts);
+    for (const table of ["ratios", "holders", "financial_statements"]) {
+      assert.ok(db.prepare("SELECT count(*) n FROM " + table + " WHERE source='investing'").get().n > 0);
     }
-  );
-  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
-  assert.match(run.stdout, /failed page left no partial rows/);
-});
-
-await check("1e. news links obey the configured count in an isolated process", async () => {
-  const newsDbPath = freshDb("news-limit");
-  const run = spawnSync(
-    process.execPath,
-    [resolve(root, "node_modules/.bin/tsx"), resolve(root, "scripts/test-sqlite-sync-e2e.ts"), "--news-limit-child"],
-    {
-      env: {
-        ...process.env,
-        YAHOO_STOCK_MCP_SQLITE_PATH: newsDbPath,
-        YAHOO_STOCK_MCP_NEWS_COUNT: "1",
-      },
-      encoding: "utf8",
-    }
-  );
-  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
-  assert.match(run.stdout, /configured count linked only the first article twice/);
-});
-
-await check("2. repeated full sync is idempotent (row counts stable, no duplicates)", async () => {
-  const db = await sqliteDatabase();
-  const before = ["instruments", "daily_bars", "options", "news_articles", "instrument_news", "ratios"].map((t) => count(db, t));
-  await svc.syncOne("FIX", { full: true });
-  const after = ["instruments", "daily_bars", "options", "news_articles", "instrument_news", "ratios"].map((t) => count(db, t));
-  assert.deepEqual(after, before, "a second full sync must not add rows");
-});
-
-await check("3. incremental sync updates the bar set and sync_state without duplicating", async () => {
-  const db = await sqliteDatabase();
-  const stateBefore: any = db.prepare("SELECT * FROM sync_state WHERE instrument_id = (SELECT id FROM instruments WHERE symbol='FIX')").get();
-  const result = await svc.syncOne("FIX", { full: false });
-  const stateAfter: any = db.prepare("SELECT * FROM sync_state WHERE instrument_id = (SELECT id FROM instruments WHERE symbol='FIX')").get();
-  assert.ok(stateAfter.last_incremental_at, "incremental time recorded");
-  assert.equal(stateAfter.full_synced, stateBefore.full_synced, "full_synced preserved by an incremental");
-  assert.equal(count(db, "daily_bars"), 3, "no duplicate bars");
-  assert.ok(result.components.bars);
-});
-
-await check("4. options snapshot replacement is atomic: a bad row rolls the whole snapshot back", async () => {
-  const db = await sqliteDatabase();
-  const before: any[] = db.prepare("SELECT contract_symbol FROM options ORDER BY contract_symbol").all();
-  assert.ok(before.length >= 2, "precondition: a snapshot exists");
-
-  // A duplicate contract symbol inside one snapshot violates the primary key on insert, which must
-  // roll back the DELETE that preceded it — otherwise the old snapshot would be lost.
-  const duplicateLeg = { ...FIXTURE.options.optionChain.result[0].options[0].calls[0] };
-  const dup = structuredClone(FIXTURE.options);
-  dup.optionChain.result[0].options[0].calls = [
-    FIXTURE.options.optionChain.result[0].options[0].calls[0],
-    duplicateLeg,
-  ];
-  const original = FIXTURE.options;
-  try {
-    FIXTURE.options = dup;
-    // Re-register the options intercept with the duplicated payload.
-    json(q1, (p) => p.startsWith("/v7/finance/options/"), dup);
-    await assert.rejects(
-      svc.saveYahooOptionsSnapshot(1, [
-        { contractSymbol: "DUP", expiration: "2026-01-15", optionType: "CALL", strike: "1.0000" } as any,
-        { contractSymbol: "DUP", expiration: "2026-01-15", optionType: "CALL", strike: "2.0000" } as any,
-      ]),
-      /UNIQUE|constraint/i
+    const div = db.prepare("SELECT amount,pay_date FROM dividends WHERE source='investing'").get();
+    assert.equal(div.amount, "0.375000");
+    assert.equal(div.pay_date, "2026-01-05");
+    assert.ok(
+      db.prepare("SELECT max(CAST(value AS REAL)) n FROM financial_statements WHERE source='investing'").get().n >=
+        1e12,
     );
-  } finally {
-    FIXTURE.options = original;
-  }
-  const after: any[] = db.prepare("SELECT contract_symbol FROM options ORDER BY contract_symbol").all();
-  assert.deepEqual(after.map((r) => r.contract_symbol), before.map((r) => r.contract_symbol), "the snapshot must be unchanged");
-});
-
-await check("5. a failing provider endpoint yields partial results without losing good data", async () => {
-  const db = await sqliteDatabase();
-  const newsBefore = count(db, "news_articles");
-  // Explicit non-retryable failures avoid network backoff in the offline test.
-  const failingAgent = new MockAgent();
-  useMockAgent(failingAgent);
-  const p1 = failingAgent.get("https://query1.finance.yahoo.com");
-  const p2 = failingAgent.get("https://query2.finance.yahoo.com");
-  const pfc = failingAgent.get("https://fc.yahoo.com");
-  pfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
-  p2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
-  json(p1, (p) => p.startsWith("/v8/finance/chart/"), FIXTURE.chart);
-  json(p1, (p) => p.startsWith("/v10/finance/quoteSummary/"), FIXTURE.quoteSummary);
-  json(p1, (p) => p.startsWith("/v7/finance/options/"), FIXTURE.options);
-  json(p1, (p) => p.startsWith("/v1/finance/search"), null, 403);
-  json(p1, (p) => p.startsWith("/ws/fundamentals-timeseries/"), null, 403);
-  const result = await svc.syncOne("FIX", { full: true }).finally(async () => {
-    useMockAgent(agent);
-    await failingAgent.close();
-  });
-  assert.equal(result.components.news.status, "failed");
-  assert.equal(result.components.yahooFundamentals.status, "failed");
-  assert.equal(result.status, "partial");
-  assert.equal(count(db, "news_articles"), newsBefore, "the failing component contributed no news");
-  assert.ok(count(db, "daily_bars") >= 3, "the succeeding components still wrote their data");
-});
-
-await check("6. syncAll walks a non-empty instrument list and syncs each symbol", async () => {
-  const db = await sqliteDatabase();
-  const symbols: any[] = db.prepare("SELECT symbol FROM instruments").all();
-  assert.ok(symbols.length > 0, "precondition: instruments exist");
-  const result = await svc.syncAll({ full: false });
-  assert.equal(result.results.length, symbols.length, "every stored symbol is visited");
-  assert.ok(result.results.every((r: any) => r.symbol), "each result names its symbol");
-});
-
-await check("7. syncSectors writes the ETF and sector rows for a seeded sector", async () => {
-  const db = await sqliteDatabase();
-  db.prepare("INSERT INTO sectors (sector_code, name, etf_symbol, is_benchmark) VALUES (?,?,?,?)").run(
-    "XLE", "Energy", "XLE", 0
-  );
-  const result = await svc.syncSectors({ members: false });
-  assert.equal(result.sectors.length, 1, "the seeded sector is synced");
-  const row: any = db.prepare("SELECT instrument_id FROM sectors WHERE sector_code = 'XLE'").get();
-  assert.ok(row.instrument_id, "the sector is linked to its ETF instrument");
-  assert.ok(count(db, "instruments") >= 2, "the ETF instrument was created");
-});
-
-// ------------------------------------------------------------------ restart
-await check("8. a NEW process reopens the database and continues incrementally", () => {
-  const run = spawnSync(
-    process.execPath,
-    [resolve(root, "node_modules/.bin/tsx"), resolve(root, "scripts/test-sqlite-sync-e2e.ts"), "--restart-child"],
-    {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        YAHOO_STOCK_MCP_SQLITE_PATH: dbPath,
-        YAHOO_STOCK_MCP_STORAGE_BACKEND: "sqlite",
-      },
-    }
-  );
-  assert.equal(run.status, 0, `child failed:\n${run.stdout}\n${run.stderr}`);
-  assert.match(run.stdout, /restart-child: incremental sync OK/);
-});
-
-await check("10. provider priority: the primary wins, the fallback only fills NULL, and repeats are idempotent", async () => {
-  const db = await sqliteDatabase();
-  const id: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
-
-  // primary = yahoo: an investing write may not displace a stored yahoo value...
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE", value: 1.5, asOf: "2026-01-02", source: "yahoo" }], "yahoo");
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE", value: 9.5, asOf: "2026-01-02", source: "investing" }], "yahoo");
-  let row: any = db.prepare("SELECT value, source FROM ratios WHERE instrument_id = ? AND metric = 'PRIORITY_PROBE'").get(id.id);
-  assert.equal(row.value, "1.500000", "the yahoo value must survive a fallback write");
-  assert.equal(row.source, "yahoo");
-
-  // ...but a yahoo write does displace an investing value.
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE2", value: 1.5, asOf: "2026-01-02", source: "investing" }], "yahoo");
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE2", value: 2.5, asOf: "2026-01-02", source: "yahoo" }], "yahoo");
-  row = db.prepare("SELECT value, source FROM ratios WHERE instrument_id = ? AND metric = 'PRIORITY_PROBE2'").get(id.id);
-  assert.equal(row.value, "2.500000");
-  assert.equal(row.source, "yahoo");
-
-  // reverse: with investing as primary the rule flips.
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE3", value: 1.5, asOf: "2026-01-02", source: "investing" }], "investing");
-  await svc.saveRatios(id.id, [{ metric: "PRIORITY_PROBE3", value: 9.5, asOf: "2026-01-02", source: "yahoo" }], "investing");
-  row = db.prepare("SELECT value, source FROM ratios WHERE instrument_id = ? AND metric = 'PRIORITY_PROBE3'").get(id.id);
-  assert.equal(row.value, "1.500000", "with investing primary the yahoo write is only a fallback");
-  assert.equal(row.source, "investing");
-
-  // merge mode: a NULL left by the primary is filled by the fallback, then survives a repeat.
-  await svc.saveCompanyEvents(id.id, [{ eventType: "EARNINGS", eventDate: "2026-01-02", details: null, source: "yahoo" }], "yahoo");
-  await svc.saveCompanyEvents(id.id, [{ eventType: "EARNINGS", eventDate: "2026-01-02", details: "filled by fallback", source: "investing" }], "yahoo");
-  await svc.saveCompanyEvents(id.id, [{ eventType: "EARNINGS", eventDate: "2026-01-02", details: null, source: "investing" }], "yahoo");
-  const ev: any = db.prepare("SELECT details, source FROM company_events WHERE instrument_id = ? AND event_type = 'EARNINGS'").get(id.id);
-  assert.equal(ev.details, "filled by fallback", "merge must not let a NULL erase the filled value");
-  assert.equal(ev.source, "yahoo", "the primary keeps ownership of the row");
-});
-
-await check("11. syncSectors({members:true}) writes real sector_members rows with DECIMAL weights", async () => {
-  const db = await sqliteDatabase();
-  const result = await svc.syncSectors({ members: true });
-  assert.equal(result.sectors.length, 1);
-  assert.equal(result.sectors[0].members, 3, "three topHoldings fixture rows");
-  const rows: any[] = db
-    .prepare("SELECT symbol, name, weight FROM sector_members WHERE sector_code = 'XLE' ORDER BY weight DESC")
-    .all();
-  assert.deepEqual(rows.map((r) => r.symbol), ["AAA", "BBB", "CCC"]);
-  assert.equal(rows[0].weight, "0.198597", "DECIMAL(10,6) scale preserved");
-  assert.equal(rows[0].name, "Alpha Corp");
-
-  // repeat: same rows, no duplicates, same precision
-  await svc.syncSectors({ members: true });
-  const after: any[] = db.prepare("SELECT symbol, weight FROM sector_members WHERE sector_code = 'XLE' ORDER BY symbol").all();
-  assert.equal(after.length, 3, "repeat must not duplicate members");
-  assert.equal(after.find((r) => r.symbol === "AAA").weight, "0.198597");
-});
-
-// ------------------------------------------------------------------ Investing (request seam)
-await check("9. a successful Investing response is parsed and persisted through the real save* path", async () => {
-  const db = await sqliteDatabase();
-  const result = await svc.syncOne("FIX", { full: true });
-  assert.equal(result.components.investingSnapshot?.status, "ok", JSON.stringify(result.components.investingSnapshot));
-
-  assert.ok(
-    db.prepare("SELECT COUNT(*) c FROM financial_statements WHERE source = 'investing'").get().c > 0,
-    "investing financial statements"
-  );
-  assert.ok(db.prepare("SELECT COUNT(*) c FROM ratios WHERE source = 'investing'").get().c > 0, "investing ratios");
-  assert.ok(db.prepare("SELECT COUNT(*) c FROM holders WHERE source = 'investing'").get().c > 0, "investing holders");
-
-  const div: any = db.prepare("SELECT amount, pay_date, source FROM dividends").get();
-  assert.ok(div, "investing dividend row");
-  assert.equal(div.amount, "0.375000", "DECIMAL(16,6) scale");
-  assert.equal(div.pay_date, "2026-01-05");
-
-  // Investing reports money in millions; statement values must be scaled to absolute units.
-  const stmtRows: any[] = db
-    .prepare("SELECT field_name, value FROM financial_statements WHERE source = 'investing' AND value IS NOT NULL")
-    .all();
-  assert.ok(stmtRows.length > 0, "investing statement values");
-  for (const r of stmtRows) {
-    assert.match(r.value, /^-?\d+\.\d{4}$/, `${r.field_name} must be a DECIMAL(24,4) string`);
-  }
-  const largest = Math.max(...stmtRows.map((r) => Number(r.value)));
-  assert.ok(largest >= 1e12, `investing money must be scaled to absolute units; largest was ${largest}`);
-
-  // Per-share values must NOT be scaled up.
-  const eps: any = db.prepare("SELECT eps_actual FROM earnings WHERE source='investing' LIMIT 1").get();
-  if (eps?.eps_actual) assert.equal(eps.eps_actual, "5.5000", "EPS must not be inflated");
-});
-
-await check("12. Yahoo and Investing both succeed: priority merges them and repeats stay idempotent", async () => {
-  const db = await sqliteDatabase();
-  const id: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'FIX'").get();
-  await svc.syncOne("FIX", { full: true });
-  const before = ["instruments", "daily_bars", "ratios", "holders", "dividends", "financial_statements"].map((t) =>
-    db.prepare(`SELECT COUNT(*) c FROM ${t}`).get().c
-  );
-  await svc.syncOne("FIX", { full: true });
-  const after = ["instruments", "daily_bars", "ratios", "holders", "dividends", "financial_statements"].map((t) =>
-    db.prepare(`SELECT COUNT(*) c FROM ${t}`).get().c
-  );
-  assert.deepEqual(after, before, "a repeat with both providers must not add rows");
-
-  // Ratios written by both providers keep their own source rows; the priority rule governs the
-  // shared-key tables exercised in scenario 10.
-  const sources: any[] = db.prepare("SELECT DISTINCT source FROM ratios ORDER BY source").all();
-  assert.ok(sources.length >= 1, "ratios carry a source");
-  assert.ok(id.id);
-});
-
-await check("13. a failing Investing response yields partial without losing the Yahoo data", async () => {
-  const db = await sqliteDatabase();
-  const barsBefore = db.prepare("SELECT COUNT(*) c FROM daily_bars").get().c;
-  const failingHandler = async () => ({ status: 403, text: "blocked" });
-  const result = await runWithInvestingRequestHandler(failingHandler, () => svc.syncOne("FIX", { full: true }));
-  assert.equal(result.components.investingSnapshot?.status, "failed");
-  assert.equal(result.status, "partial", `status was ${result.status}`);
-  assert.ok(result.warnings.some((w) => /investing/i.test(w)), "the failure is reported");
-  assert.equal(db.prepare("SELECT COUNT(*) c FROM daily_bars").get().c, barsBefore, "Yahoo bars survive");
-});
-
-await check("14. Yahoo equity revenue gaps are partial, visible, and recoverable", async () => {
-  const db = await sqliteDatabase();
-  const reported = (value: number, date = "2026-09-30") => ({
-    asOfDate: date,
-    reportedValue: { raw: value },
-    currencyCode: "USD",
-  });
-  const restated = (value: number, periodType: "12M" | "3M", date = "2026-09-30") => ({
-    asOfDate: date,
-    periodType,
-    restatedValue: { raw: value },
-    currencyCode: "USD",
-  });
-  const fundamentalsBody = (symbol: string, series: Record<string, unknown[]>) => ({
-    timeseries: { result: [{ meta: { symbol: [symbol], type: Object.keys(series) }, ...series }] },
-  });
-
-  const fullIncome = {
-    EQT07_12M: [restated(478834000000, "12M")],
-    EQT07_3M: [restated(114477000000, "3M")],
-    EQ2CG_12M: [restated(475000000000, "12M")],
-    EQ2CG_3M: [restated(111000000000, "3M")],
-    annualNetIncome: [reported(100000000)],
-    quarterlyNetIncome: [reported(250000)],
-  };
-  const quarterlyGap = {
-    annualTotalRevenue: [reported(1000000)],
-    annualNetIncome: [reported(100000)],
-    quarterlyNetIncome: [reported(250000)],
-  };
-  const allRevenueMissing = {
-    annualNetIncome: [reported(100000)],
-    quarterlyNetIncome: [reported(250000)],
-  };
-  const annualOnly = {
-    annualTotalRevenue: [reported(1000000)],
-    annualNetIncome: [reported(100000)],
-  };
-  const etfSeries = { annualNetIncome: [reported(100000)] };
-  const emptySeries = {
-    annualTotalRevenue: [],
-    quarterlyTotalRevenue: [],
-    annualNetIncome: [],
-    quarterlyNetIncome: [],
-  };
-  const seriesBySymbol = new Map<string, Record<string, unknown[]>>([
-    ["REVFULL", fullIncome],
-    ["REVANNUAL", annualOnly],
-    ["REVQTRGAP", quarterlyGap],
-    ["REVNONE", allRevenueMissing],
-    ["REVETF", etfSeries],
-    ["REVEMPTY", emptySeries],
-  ]);
-
-  const revenueAgent = new MockAgent();
-  useMockAgent(revenueAgent);
-  try {
-    const rfc = revenueAgent.get("https://fc.yahoo.com");
-    rfc.intercept({ path: "/", method: "GET" }).reply(200, "", { headers: { "set-cookie": "A=1" } }).persist();
-    const r2 = revenueAgent.get("https://query2.finance.yahoo.com");
-    r2.intercept({ path: "/v1/test/getcrumb", method: "GET" }).reply(200, "c", { headers: { "content-type": "text/plain" } }).persist();
-    const r1 = revenueAgent.get("https://query1.finance.yahoo.com");
-    r1.intercept({ path: (p: string) => p.startsWith("/v8/finance/chart/"), method: "GET" })
-      .reply(() => httpJsonReply(FIXTURE.chart)).persist();
-    r1.intercept({ path: (p: string) => p.startsWith("/v10/finance/quoteSummary/"), method: "GET" })
-      .reply((opts: any) => {
-        const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
-        const symbol = decodeURIComponent(url.pathname.split("/").pop()!);
-        const body = structuredClone(FIXTURE.quoteSummary);
-        const result = body.quoteSummary.result[0];
-        result.price.symbol = symbol;
-        result.quoteType.symbol = symbol;
-        if (symbol === "REVETF") result.quoteType.quoteType = "ETF";
-        return httpJsonReply(body);
-      }).persist();
-    r1.intercept({ path: (p: string) => p.startsWith("/ws/fundamentals-timeseries/"), method: "GET" })
-      .reply((opts: any) => {
-        const url = new URL(String(opts.path), "https://query1.finance.yahoo.com");
-        const symbol = decodeURIComponent(url.pathname.split("/").pop()!);
-        const series = seriesBySymbol.get(symbol);
-        if (!series) return httpJsonReply(FIXTURE.fundamentals);
-        return httpJsonReply(fundamentalsBody(symbol, series));
-      }).persist();
-    r1.intercept({ path: (p: string) => p.startsWith("/v7/finance/options/"), method: "GET" })
-      .reply(() => httpJsonReply({ optionChain: { result: [{ options: [] }], error: null } })).persist();
-    json(r1, (p) => p.startsWith("/v1/finance/search"), FIXTURE.news);
-
-    const runSync = (symbol: string) =>
-      svc.syncOne(symbol, { full: true });
-
-    const full = await runSync("REVFULL");
-    assert.equal(full.components.yahooFundamentals.status, "ok");
-    const fullInstrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'REVFULL'").get();
-    const financials: any = await querySvc.getFinancials("REVFULL", "INCOME", "ANNUAL", 8);
-    const annual = financials.periods.find((p: any) => p.statementType === "INCOME" && p.periodType === "ANNUAL");
+    const eps = db.prepare("SELECT eps_actual FROM earnings WHERE source='investing' LIMIT 1").get();
+    if (eps?.eps_actual) assert.equal(eps.eps_actual, "5.5000");
+    const raw = {
+      statementType: "INCOME",
+      periodType: "ANNUAL",
+      periodEnd: "2025-12-31",
+      fieldName: "Total Revenue",
+      value: 1,
+      currency: "EUR",
+      source: "yahoo",
+      valueBasis: "reported",
+    } as const;
+    await assert.rejects(saveFinancials(1, [raw]), /V6 evidence/);
+    const saved = db
+      .prepare(
+        "SELECT value,currency,yahoo_version_id FROM financial_statements WHERE field_name=? AND period_type='ANNUAL' AND source='yahoo'",
+      )
+      .get(raw.fieldName);
+    assert.ok(saved.yahoo_version_id);
+    await saveFinancials(1, [{ ...raw, source: "investing" }], "yahoo");
     assert.deepEqual(
-      [Number(annual.fields["Total Revenue"]), annual.fieldSources["Total Revenue"], annual.fieldValueBases["Total Revenue"]],
-      [478834000000, "yahoo", "restated"],
-      "modern restated revenue survives sync, SQLite, and getFinancials"
+      db
+        .prepare(
+          "SELECT value,currency,yahoo_version_id FROM financial_statements WHERE field_name=? AND period_type='ANNUAL' AND source='yahoo'",
+        )
+        .get(raw.fieldName),
+      saved,
     );
-    const yahooRows = () => db.prepare(
-      "SELECT COUNT(*) c FROM financial_statements WHERE instrument_id = ? AND source = 'yahoo'"
-    ).get(fullInstrument.id).c;
-    assert.equal(yahooRows(), 4);
-    db.prepare("UPDATE financial_statements SET unverified_yahoo_revenue='999', value=NULL WHERE instrument_id=? AND field_name='Total Revenue'").run(fullInstrument.id);
-    const hidden:any=await querySvc.getFinancials("REVFULL","INCOME","ANNUAL",8);
-    assert.equal(hidden.periods[0].fields["Total Revenue"],undefined);
-    await runSync("REVFULL");
-    const refreshed:any=await querySvc.getFinancials("REVFULL","INCOME","ANNUAL",8);
-    assert.equal(Number(refreshed.periods[0].fields["Total Revenue"]),478834000000);
-    assert.equal(yahooRows(), 4, "repeat sync keeps one annual and one quarterly revenue plus net-income rows");
-
-    const annualResult = await runSync("REVANNUAL");
-    assert.equal(annualResult.components.yahooFundamentals.status, "ok", "an instrument with only annual rows is not forced to invent quarters");
-
-    const gap = await runSync("REVQTRGAP");
-    assert.equal(gap.status, "partial");
-    assert.equal(gap.components.yahooFundamentals.status, "failed");
-    assert.equal(gap.components.yahooFundamentals.count, 3);
-    assert.match(gap.warnings.join(" "), /quarterlyTotalRevenue/);
-    const gapInstrument: any = db.prepare("SELECT id FROM instruments WHERE symbol = 'REVQTRGAP'").get();
-    const savedNetIncome: any = db.prepare(
-      "SELECT value FROM financial_statements WHERE instrument_id = ? AND period_type = 'QUARTERLY' AND field_name = 'Net Income'"
-    ).get(gapInstrument.id);
-    assert.equal(Number(savedNetIncome.value), 250000, "available quarterly rows are retained despite the revenue gap");
-    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 0);
-
-    seriesBySymbol.set("REVQTRGAP", fullIncome);
-    const recovered = await runSync("REVQTRGAP");
-    assert.equal(recovered.components.yahooFundamentals.status, "ok");
-    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 1);
-    seriesBySymbol.set("REVQTRGAP", quarterlyGap);
-    const regressed = await runSync("REVQTRGAP");
-    assert.equal(regressed.components.yahooFundamentals.status, "failed");
-    assert.equal(db.prepare("SELECT full_synced FROM sync_state WHERE instrument_id = ?").get(gapInstrument.id).full_synced, 1,
-      "a partial sync does not erase a previous complete watermark");
-
-    const none = await runSync("REVNONE");
-    assert.equal(none.components.yahooFundamentals.status, "failed");
-    assert.match(none.warnings.join(" "), /annualTotalRevenue/);
-    assert.match(none.warnings.join(" "), /quarterlyTotalRevenue/);
-
-    const etf = await runSync("REVETF");
-    assert.equal(etf.components.yahooFundamentals.status, "ok", "known ETFs are not forced to report equity revenue");
-
-    const empty = await runSync("REVEMPTY");
-    assert.equal(empty.components.yahooFundamentals.status, "failed");
-    assert.match(empty.warnings.join(" "), /annualTotalRevenue/);
-    assert.match(empty.warnings.join(" "), /quarterlyTotalRevenue/);
-  } finally {
-    await revenueAgent.close();
-    useMockAgent(agent);
+    for (bad of ["foreign", "short", "range", "open", "intraday", "option", "revenue", "news", "investing"]) {
+      clock += 1000;
+      const options = (await getOptions("FIX"))?.legs;
+      const failed = await run();
+      assert.notEqual(failed.exitCode, 0, bad + " " + JSON.stringify(failed.parts));
+      if (bad === "investing") assert.equal(failed.status, "partial");
+      if (bad === "revenue") assert.match(JSON.stringify(failed.parts), /missing revenue/);
+      if (bad === "option") assert.deepEqual((await getOptions("FIX"))?.legs, options);
+      assert.equal(count("instrument_news"), 1);
+      assert.equal(count("daily_bars"), 3);
+      assert.equal(count("intraday_bars"), 2);
+      assert.equal(state().full_synced, 1);
+      assert.ok(state().error_count > 0);
+    }
+    bad = "";
+    assert.equal((await run()).exitCode, 0);
+    assert.equal(state().error_count, 0);
+    db.exec("INSERT INTO sectors(sector_code,name,etf_symbol,is_benchmark) VALUES ('XLE','Energy','XLE',0)");
+    const sector = await syncSectors({ members: false });
+    assert.equal(sector.status, "success", JSON.stringify(sector));
+    assert.equal(count("sector_members"), 0);
+    assert.ok(db.prepare("SELECT instrument_id FROM sectors WHERE sector_code='XLE'").get().instrument_id);
+    const members = await syncSectors();
+    assert.equal(members.status, "success", JSON.stringify(members));
+    assert.equal(members.sectors[0].members, 3);
+    const rows = db.prepare("SELECT symbol,name,weight FROM sector_members ORDER BY weight DESC").all();
+    assert.deepEqual(
+      rows.map((r: any) => r.symbol),
+      ["AAA", "BBB", "CCC"],
+    );
+    assert.equal(rows[0].name, "Alpha Corp");
+    assert.equal(rows[0].weight, "0.198597");
+    bad = "holdings";
+    assert.notEqual((await syncSectors()).status, "success");
+    assert.deepEqual(db.prepare("SELECT symbol,name,weight FROM sector_members ORDER BY weight DESC").all(), rows);
+    assert.equal(config.newsCount, 1);
   }
-});
-
-closeStorageBackend();
-mock.timers.reset();
-await agent.close();
-
-if (failures > 0) {
-  console.error(`\nsqlite sync e2e: ${failures} failure(s)`);
-  process.exit(1);
+  console.log("SQLite V6 stock and sector integration passed");
+} finally {
+  closeStorageBackend();
+  await agent.close();
+  if (root) rmSync(root, { recursive: true, force: true });
 }
-console.log("\nsqlite sync e2e: all checks passed");

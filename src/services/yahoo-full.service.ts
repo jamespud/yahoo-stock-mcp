@@ -1,3 +1,4 @@
+import { expandYahooFundamentalTypes, YAHOO_FUNDAMENTAL_TYPES, YAHOO_SUMMARY_MODULES } from "../providers/yahoo.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 import { currentCatalog, keysDue, pinnedKeys, registrySummary, type TemplateEvidence } from "../storage/yahoo-registry.js";
 import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-template-parser.js";
@@ -69,9 +70,49 @@ export interface DiscoveredCandidate {
   terminal?: string;
 }
 
+export interface StockPlan {
+  full?: boolean;
+  from: string;
+  intraday?: string;
+  compact?: { newsCount: number };
+  sector?: { code: string; members: boolean };
+  register?: { symbol: string; id: number | null };
+}
+
+// Restrict the existing catalog before persistence. Request identities must
+// reflect the actual query so that a narrow fetch cannot satisfy a wider one.
+export function stockTasks(tasks: YahooTask[], stock: StockPlan, now: number): YahooTask[] {
+  const light = stock.compact;
+  const selected: YahooTask[] = [];
+  for (const task of tasks) {
+    const query = task.request.query!;
+    const replace = (params: NonNullable<typeof query>) => selected.push(makeTask({
+      ...task, request: { ...task.request, query: { ...query, ...params } },
+    }));
+    if (task.dataset === "chart") {
+      if (query.interval === "1d") {
+        selected.push(...applyScopeFilters([task], {from: stock.from}));
+      } else if (query.interval === stock.intraday) {
+        if (!light) selected.push(task);
+        else if (task.variant.endsWith(":regular:w1"))
+          replace({period1: (Math.floor(now / 86400000) - 7) * 86400});
+      }
+    } else if (task.dataset === "summary" && (light || stock.sector)) {
+      if (task.variant === "modules:1") replace({modules: YAHOO_SUMMARY_MODULES.join(",")});
+    } else if (light && task.dataset === "statements") {
+      if (task.variant === "series:1") replace({type: expandYahooFundamentalTypes(YAHOO_FUNDAMENTAL_TYPES).join(",")});
+    } else if (light && task.dataset === "search") {
+      if (light.newsCount) replace({newsCount: light.newsCount, quotesCount: 0});
+    } else selected.push(task);
+  }
+  if (!selected.some(task => task.dataset === "chart" && task.request.query?.interval === "1d"))
+    throw new Error("stock refresh requires a valid daily window");
+  return selected;
+}
+
 export interface RunYahooOptions {
   refresh?: Refresh;
-  stockChart?: {from: string; intraday?: string};
+  stockChart?: StockPlan;
   transport?: Pick<YahooCaptureTransport, "capture" | "beforeRequest" | "signal">;
   onCreated?: (id: string, scope: Manifest) => Promise<void>;
   signal?: AbortSignal;
@@ -462,7 +503,7 @@ function errorFromBody(capture: Capture): { code?: string; description?: string 
   return { code: first.code ?? first.name, description: first.description ?? first.message ?? JSON.stringify(first) };
 }
 
-export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string, schedule?: Refresh) {
+export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string, schedule?: Refresh, stock?: StockPlan) {
   const refresh = scopeRefresh(schedule, manifest);
   const fields = currentCatalog(db,manifest.strategy);
   const keys = [...fields.keys()];
@@ -474,6 +515,13 @@ export function prepareRun(db: any, manifest: Manifest, start: number, workSnaps
   const market = manifest.universe?.[0]?.toUpperCase();
   const prior = market && refresh?.versions[market];
   let tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
+  if (stock) {
+    tasks = stockTasks(tasks, stock, start);
+    if (stock.compact) {
+      for (const symbol of manifest.symbols ?? []) plannedSeries.set(symbol,
+        tasks.filter(t => t.dataset === "statements").flatMap(t => String(t.request.query?.type).split(",")));
+    }
+  }
   if (refresh) tasks = withTradingHours(tasks, manifest, start);
   if (refresh && !refresh.initial) {
     if (market && prior && !refresh.layers.includes(0)) {
@@ -496,7 +544,8 @@ export function prepareRun(db: any, manifest: Manifest, start: number, workSnaps
   }));
   if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
   return {
-    manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries, calendar: { versions, refresh },
+    manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries, calendar: { versions, refresh, stock },
+    stock,
     now: new Date(start).toISOString(),
     workSnapshot,
   };
@@ -531,16 +580,7 @@ export async function runYahooFull(
   } else {
     const manifest = validateManifest(input);
     const db = await sqliteDatabase();
-    const plan = prepareRun(db, manifest, now(), options.snapshotKey, options.refresh);
-    if (options.stockChart) {
-      const { from, intraday } = options.stockChart;
-      plan.tasks = plan.tasks.flatMap(task => {
-        if (task.dataset !== "chart") return [task];
-        if (task.request.query?.interval !== "1d")
-          return task.request.query?.interval === intraday ? [task] : [];
-        return applyScopeFilters([task], { from });
-      });
-    }
+    const plan = prepareRun(db, manifest, now(), options.snapshotKey, options.refresh, options.stockChart);
     runId = (await createYahooRun(plan, options.onPlanned)).id;
   }
   const owner = await acquireYahooRun(runId);
@@ -557,7 +597,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
   const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
   const calendar = (await sqliteDatabase()).prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
-  const refresh: Refresh | undefined = JSON.parse(calendar?.calendar_json ?? "{}").refresh;
+  const {refresh, stock}: {refresh?: Refresh; stock?: StockPlan} = JSON.parse(calendar?.calendar_json ?? "{}");
+  const light = stock?.compact;
   const pendingWork = options.continuingSlice || await recoverYahooQueue(runId);
   if (!drain && !pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
   if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
@@ -1063,8 +1104,13 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           onCommit = () => recordSessions(db, sessions, now());
         }
       }
+      if (light && task.dataset === "options" && !jsonOf(capture)?.optionChain?.result?.[0]?.options?.length) {
+        status = "limited";
+        terminal = "missing-expiry";
+        issue = "missing near-term option chain";
+      }
       const expand = responseChildren.get(task.dataset);
-      if (expand) children.push(...expand(task, capture));
+      if (expand && !(light && task.dataset === "options")) children.push(...expand(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = task.dataset === "screener"
           ? await screenPage(runId, task, capture.bodyText, capture.digest, capture.fetchedAt)
@@ -1081,7 +1127,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           terminal = "incomplete-page";
           issue = page.failure;
         } else {
-          children.push(...page.children);
+          if (!(light && task.dataset === "search")) children.push(...page.children);
           terminal = page.terminal ?? terminal;
           if (task.dataset === "search" && task.variant === "start:0" && terminal === "empty") {
             status = "limited";

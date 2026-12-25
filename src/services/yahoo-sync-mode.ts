@@ -4,9 +4,8 @@ import { pathToFileURL } from "node:url";
 import type { RunReport } from "../providers/yahoo-contracts.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
 import { getYahooRun, acquireYahooRun, hasRetryableYahooFailure, releaseYahooRun } from "../storage/yahoo-full.js";
-import { summarizeBatchSyncStatus, type IntradayInterval, type BatchSyncItemResult } from "./sync.service.js";
+import { recordStockOutcome, syncInvesting, incrementalBarsStartFromCoverage, summarizeBatchSyncStatus, type IntradayInterval, type BatchSyncItemResult } from "./sync.service.js";
 import { project } from "./yahoo-project.js";
-import { syncOne } from "./sync.service.js";
 
 type Mode = "all" | "compact";
 interface Target {
@@ -14,6 +13,7 @@ interface Target {
   symbol: string;
   yahooSymbol: string;
   mode: Mode;
+  incrementalFrom?: string;
 }
 
 // Never bootstrap a DB for a plan. A closed WAL database needs no new -wal/-shm
@@ -33,12 +33,22 @@ export function resolveTargets(path: string | undefined, symbols: string[] | und
     const rows = symbols
       ? symbols.map(s => lookup.get(s, s, s) ?? { id: null, symbol: s, yahooSymbol: s })
       : db.prepare(columns + " ORDER BY id").all();
-    return rows.map(row => ({
-      id: row.id == null ? null : Number(row.id),
-      symbol: String(row.symbol),
-      yahooSymbol: String(row.yahooSymbol),
-      mode: mode ?? (selection?.get(row.symbol)?.mode === "all" ? "all" : "compact"),
-    }));
+    // Use the same read-only snapshot for planning and preview. In particular,
+    // opening the normal writer here would change journal mode on dry-run.
+    const bars = mode === "all" ? undefined : db.prepare(`SELECT
+      MAX(CASE WHEN source='yahoo' THEN trade_date END) AS preferred, MAX(trade_date) AS latest
+      FROM daily_bars WHERE instrument_id=?`);
+    return rows.map(row => {
+      const selected = mode ?? (selection?.get(row.symbol)?.mode === "all" ? "all" : "compact");
+      const dates = selected === "compact" && row.id != null ? bars?.get(row.id) : undefined;
+      return {
+        id: row.id == null ? null : Number(row.id),
+        symbol: String(row.symbol),
+        yahooSymbol: String(row.yahooSymbol),
+        mode: selected,
+        ...(dates ? { incrementalFrom: incrementalBarsStartFromCoverage(dates.preferred, dates.latest) } : {}),
+      };
+    });
   } finally {
     db.close();
   }
@@ -64,8 +74,7 @@ export async function rememberSelection(
   });
 }
 
-// A legacy sync cannot charge its requests to the Yahoo transport. Never start
-// it under an explicit limit, even if the archive finished below that limit.
+// Investing is outside the Yahoo request ledger. Skip it under an explicit limit.
 export async function syncCompatibility(report: RunReport, explicitBudget: boolean) {
   const run = await getYahooRun(report.runId);
   const results: SyncResult[] = [];
@@ -90,7 +99,7 @@ export async function syncCompatibility(report: RunReport, explicitBudget: boole
 
 type SyncResult = BatchSyncItemResult & { projection?: Awaited<ReturnType<typeof project>> };
 
-async function projectRegistered({ runId, captures }: RunReport, results: SyncResult[], symbols: string[]) {
+async function projectRegistered({ runId, captures, status: acquisition }: RunReport, results: SyncResult[], symbols: string[]) {
   const db = await sqliteDatabase();
   const rows = db.prepare(`SELECT instrument_id, symbol, full_sync, intraday FROM yahoo_compat_sync
     WHERE run_id=? ORDER BY instrument_id`).all(runId);
@@ -127,8 +136,13 @@ async function projectRegistered({ runId, captures }: RunReport, results: SyncRe
             // recovery from zero captures) still runs the independent sync.
             status = projection.status === "complete" ? "success" : "partial";
           } else {
-            const investing = await syncOne(row.symbol, { full: false, skipYahoo: true });
-            status = projection.status !== "complete" && investing.status === "success" ? "partial" : investing.status;
+            const investing = await syncInvesting(row.symbol);
+            const warnings = [...investing.warnings];
+            if (acquisition !== "success") warnings.push(`Yahoo: ${acquisition}`);
+            if (projection.status !== "complete") warnings.push(...(projection.reasons ?? ["incomplete projection"]));
+            const success = acquisition === "success" && projection.status === "complete" && investing.status === "success";
+            recordStockOutcome(db, Number(id), !!row.full_sync, success, warnings);
+            status = !success && investing.status === "success" ? "partial" : investing.status;
           }
         } catch (error) {
           console.error(`[${row.symbol}] compatibility projection failed`, error);

@@ -178,6 +178,10 @@ export function chartWindowStatus(result: any, query: Record<string, unknown>, f
     if ((prices[i] !== null && !Number.isFinite(prices[i])) ||
         columns.some(values => values != null && values[i] !== null && !Number.isFinite(values[i])) ||
         (volume != null && (!Number.isSafeInteger(volume) || volume < 0))) return "malformed";
+    const high = quote.high?.[i], low = quote.low?.[i];
+    if ((high != null && low != null && high < low) ||
+        [quote.open?.[i], prices[i]].some(v => v != null && ((high != null && v > high) || (low != null && v < low))))
+      return "malformed";
     if (prices[i] !== null && (query.interval !== "1d" || isClosedDailyBar(result.meta, time, fetchedAt))) valid = true;
   }
   return valid ? "valid" : "empty";

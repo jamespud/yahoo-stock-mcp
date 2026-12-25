@@ -256,7 +256,8 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
             end = datetime.fromtimestamp((ts_ms + duration_ms) / 1000, tz=timezone.utc)
         session = _session_fields(session_day, zone, start, end, calendar if daily else None, observed_at)
         complete = all(v is not None and v > 0 for v in (open_value, high, low))
-        verified = complete and session["closed"] and ts_ms <= observed_at
+        coherent = complete and low <= min(open_value, close) and high >= max(open_value, close)
+        verified = coherent and session["closed"] and ts_ms <= observed_at
         row = {
             **session,
             "symbol": symbol,

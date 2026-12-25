@@ -85,13 +85,15 @@ yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
 # Explicit market-universe traversal (persisted as a resumable Yahoo queue)
 yahoo-stock-mcp sync --yahoo all --universe US,HK
 
-# Legacy lightweight sync remains available
+# Select the smaller V6 capture scope
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI `--full` selects `all` by default. Incremental runs remember the mode per symbol until you select `--yahoo compact`. Use the quick-start compact command to register a new symbol for conventional queries. After an unbudgeted CLI capture finishes, registered instruments also run the existing sync to update Investing data, conventional tables and sync state. Paused and budgeted runs skip this step. MCP `sync_yahoo` defaults to the archive. Its manifest can explicitly request standard projection or analytics. Use `sync_stock` for conventional tables.
+CLI `--full` selects `all` by default. Incremental runs remember the scope per symbol. For one or all symbols, `--yahoo compact` selects a smaller V6 plan with quotes, profiles, daily bars, optional intraday bars, core statements, the initial options response and the first news page. It skips additional expirations and news pages. The same archive, validation and standard projection pipeline populates conventional tables and can register new symbols.
 
-A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
+Both scopes support previews, budgets and resume. Batch runs share a budget. Paused and budgeted runs skip the separate Investing refresh. MCP `sync_yahoo` defaults to the archive. Its manifest can explicitly request standard projection or analytics. Use `sync_stock` for conventional tables.
+
+A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new runs and cannot be combined with `--resume`.
 
 Request and byte budgets are cumulative per run. The budget ledger also records UTC day and market dimensions; optional `global`, `global:day:<UTC-date>`, `market:<REGION>`, and `market:<REGION>:day:<UTC-date>` limits are enforced as the minimum remaining allowance. Authentication, retries, redirects and stream handshakes consume requests. A response that would exceed the archive ceiling pauses without committing a partial body. HTTP 429 is isolated by host so another Yahoo host can continue; the same host resumes after `retryAt`. MCP pauses outstanding work after a 20-second slice. A symbol scope never injects a market-wide screener. Permanent leaf tables are retired, duplicate bodies share one compressed object, and `--universe` is the only mode that expands discovered members into per-symbol work. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
 
