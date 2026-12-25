@@ -466,6 +466,12 @@ def _duckdb_query(
             total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {where_sql}", params).fetchone()[0])
             base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
             order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
+            if kind == "intraday":
+                # A timestamp can have multiple intervals and revisions. Resolve
+                # ties by value so independent OFFSET queries agree on each page.
+                keys = ("market", "symbol", "timestampMs", "interval", "observedAt")
+                order = [k for k in keys if k in columns] + sorted(columns.difference(keys))
+                order_column = ", ".join('"' + k.replace('"', '""') + '"' for k in order)
             if kind == "members":
                 # A symbol may occur in many market/version rows. An unstable
                 # order can repeat or drop members across public OFFSET pages.

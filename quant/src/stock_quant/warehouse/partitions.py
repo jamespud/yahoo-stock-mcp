@@ -196,6 +196,8 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
     granularity = meta.get("dataGranularity")
     if granularity and granularity != interval and (interval, granularity) != ("60m", "1h"):
         return []
+    if str(query.get("includePrePost")).lower() == "true" or ":extended:" in capture.get("variant", ""):
+        return []
     daily = interval == "1d"
     dataset = "daily" if daily else "intraday"
     market = _market(meta, symbol, str(capture["scope_key"]), query)
@@ -243,6 +245,10 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
         open_value = point(quotes.get("open"), index)
         high = point(quotes.get("high"), index)
         low = point(quotes.get("low"), index)
+        if ((low is not None and high is not None and low > high)
+                or any((low is not None and price < low) or (high is not None and price > high)
+                       for price in (open_value, close) if price is not None)):
+            continue
         volume = point(quotes.get("volume"), index)
         adjusted = point(adj, index)
         dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
@@ -278,6 +284,8 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
             "source": "yahoo",
             "sourceVersion": "yahoo-archive-v6",
         }
+        if not daily:
+            row["regularSession"] = True
         records.append(_record(dataset, market, row["period"], f"{symbol}:{ts_ms}", row))
     return records
 
@@ -777,7 +785,8 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
         if meta["httpStatus"] != 200 or meta["error"]:
             continue
         if dataset == "chart" and meta["taskStatus"] not in (None, "complete"):
-            continue
+            if meta["taskStatus"] != "limited" or meta.get("taskTerminal") != "partial-chart":
+                continue
         body = _json_object(raw.decode("utf-8"),
                             keep_numbers=dataset in {"series", "statements"})
         if body is None:
@@ -790,6 +799,8 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             "digest": obj["digest"], "seq": obj["seq"],
         }
         if dataset == "chart":
+            if meta["taskStatus"] == "limited" and capture["query"].get("interval") != "1d":
+                continue
             records.extend(_extract_chart(capture, body))
         elif dataset == "options":
             records.extend(_extract_options(capture, body))
@@ -859,6 +870,9 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
         if dataset == "financials" and not {
             "validObservation", "digest", "seq", "ledgerAvailableAt", "externalConflict",
         }.issubset(fields):
+            rebuild.add(dataset)
+        # Older intraday partitions can contain both regular and extended captures.
+        if dataset == "intraday" and "regularSession" not in fields:
             rebuild.add(dataset)
         if dataset in {"daily", "intraday"} and "verified" not in fields and (
             dataset == "intraday" or "close_ms" in fields or "adjustment" in fields

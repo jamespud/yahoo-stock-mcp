@@ -600,6 +600,32 @@ def test_digest_only_change_cannot_become_a_revision_on_increment(tmp_path, monk
     assert [(r["value"], r["runId"]) for r in rows] == [("100", "A")]
 
 
+@pytest.mark.parametrize("interval,variant,prepost,status,terminal,expected", [
+    ("1m", "1m:extended:w1", "false", "complete", None, []),
+    ("1m", "history", "true", "complete", None, []),
+    ("1m", "1m:regular:w1", "false", "complete", None, [12]),
+    ("1d", "history", "false", "limited", "partial-chart", [12]),
+    ("1d", "history", "false", "limited", None, []),
+    ("1d", "history", "false", "failed", "partial-chart", []),
+])
+def test_chart_sessions_and_partial_ranges(tmp_path, interval, variant, prepost, status, terminal, expected):
+    conn = _db(tmp_path)
+    body = {"chart": {"result": [{
+        "meta": {"symbol": "AAPL", "currency": "USD", "dataGranularity": interval},
+        "timestamp": [1704205800, 1704292200],
+        "indicators": {"quote": [{"open": [11, 11], "high": [13, 10], "low": [10, 9], "close": [12, 11]}]},
+    }]}}
+    digest = _object(conn, tmp_path, json.dumps(body).encode())
+    meta = {"scopeKey": "symbol:AAPL", "variant": variant, "httpStatus": 200,
+            "fetchedAt": "2024-01-10T00:00:00Z", "path": "/chart", "error": None,
+            "queryJson": json.dumps({"interval": interval, "includePrePost": prepost}),
+            "taskStatus": status, "taskTerminal": terminal}
+    obj = {"captureId": "c", "runId": "r", "digest": digest, "seq": 1, "dataset": "chart", "metadata": meta}
+    records = extract_records(conn, "fixture", {"objects": [obj], "runIds": []})
+    assert [r["row"]["close"] for r in records] == expected
+    conn.close()
+
+
 def test_chart_admission_uses_hashed_snapshot_even_after_capture_metadata_drift(tmp_path):
     conn = _db(tmp_path)
     digest, _ = _capture(conn, tmp_path, "r", "c", "AAPL", 99)
@@ -822,3 +848,20 @@ def test_extract_verifies_each_body_once_including_skipped_errors(tmp_path, monk
     with pytest.raises(ValueError, match="digest mismatch"):
         extract_records(conn, frozen)
     conn.close()
+
+
+def test_mixed_intraday_pages_keep_every_interval_and_observation(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from stock_quant.warehouse.queries import _duckdb_query
+
+    rows = [{"market": "US", "symbol": "AAPL", "interval": interval, "timestampMs": stamp,
+             "observedAt": observed, "close": close}
+            for interval in ("5m", "1m") for stamp in range(30, 0, -1)
+            for observed in (101, 100) for close in (12, 11)]
+    path = tmp_path / "mixed.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    pages = []
+    for offset in range(0, len(rows), 47):
+        pages.extend(_duckdb_query("g", [path], "intraday", {}, 47, offset, 1)["rows"])
+    assert pages == sorted(rows, key=lambda r: (r["timestampMs"], r["interval"], r["observedAt"], r["close"]))
