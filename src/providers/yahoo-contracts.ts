@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 
 export type HttpMethod = "GET" | "POST";
+
+// Yahoo keeps the class separator in the underlying ticker (BRK-B), while
+// the OCC contract root omits it (BRKB). Never normalize the underlying itself.
+export function matchesOptionRoot(symbol: string, root: string): boolean {
+  const ticker = symbol.toUpperCase();
+  const candidate = root.toUpperCase();
+  return candidate === ticker ||
+    (/^[A-Z]{1,4}-[A-Z]$/.test(ticker) && candidate === ticker.replace("-", ""));
+}
 export type TaskStatus = "pending" | "running" | "complete" | "restricted" | "limited" | "failed" | "paused" | "unprobed";
 
 export interface Manifest {

@@ -47,6 +47,8 @@ async function latestRatios(instrumentId: number) {
 export async function getQuote(symbol: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
+  const [state] = await query<any[]>("SELECT yahoo_quote_json FROM sync_state WHERE instrument_id=?", [inst.id]);
+  const quote = state?.yahoo_quote_json ? JSON.parse(state.yahoo_quote_json) : null;
   const barSource = await getBarSource(inst.id);
   const [bar] = barSource
     ? await query<any[]>(
@@ -66,6 +68,8 @@ export async function getQuote(symbol: string) {
     name: inst.name,
     exchange: inst.exchange,
     currency: inst.currency,
+    quote,
+    price: quote?.price ?? null,
     latestBar: bar ?? null,
     dividendSummary: divSummary ?? null,
     ratios: ratioMap,
@@ -263,8 +267,17 @@ export async function getFinancials(symbol: string, statementType?: string, peri
   if (statementType) { cond.push("statement_type = ?"); params.push(statementType.toUpperCase()); }
   if (periodType) { cond.push("period_type = ?"); params.push(periodType.toUpperCase()); }
   const rows = await query<any[]>(
-    `SELECT statement_type, period_type, period_end, field_name, value, currency, source, value_basis
-     FROM financial_statements WHERE ${cond.join(" AND ")}
+    `SELECT statement_type, period_type, period_end, field_name, value, currency, source, value_basis,
+            p.run_id,p.capture_id,p.object_digest,p.commit_index,p.observed_at
+     FROM financial_statements f LEFT JOIN yahoo_versions p ON p.id=f.yahoo_version_id AND p.is_projection=1
+     LEFT JOIN yahoo_versions e ON e.id=p.evidence_id AND e.is_projection=0
+       AND e.run_id=p.run_id AND e.capture_id=p.capture_id AND e.object_digest=p.object_digest
+       AND e.commit_index=p.commit_index AND e.observed_at=p.observed_at
+     WHERE ${cond.join(" AND ")}
+       AND (f.yahoo_version_id IS NULL OR (p.available_at IS NOT NULL
+         AND (p.evidence_id IS NULL OR e.available_at IS NOT NULL)
+         AND NOT EXISTS (SELECT 1 FROM json_each(p.flags_json) WHERE value IN ('conflict','unconfirmed','unverified'))
+         AND NOT EXISTS (SELECT 1 FROM json_each(e.flags_json) WHERE value IN ('conflict','unconfirmed','unverified'))))
      ORDER BY period_end DESC, field_name LIMIT ${Math.max(1, Math.min(limit * 40, 5000))}`,
     params
   );
@@ -279,7 +292,11 @@ export async function getFinancials(symbol: string, statementType?: string, peri
       fields: {},
       fieldSources: {},
       fieldValueBases: {},
+      fieldEvidence: {},
       source: r.source,
+    };
+    if (r.run_id != null) entry.fieldEvidence[r.field_name] = {
+      runId: r.run_id, captureId: r.capture_id, digest: r.object_digest, seq: r.commit_index, observedAt: r.observed_at,
     };
     entry.fields[r.field_name] = r.value;
     entry.fieldSources[r.field_name] = r.source;
@@ -287,7 +304,21 @@ export async function getFinancials(symbol: string, statementType?: string, peri
     if (entry.source !== r.source) entry.source = "mixed";
     pivoted.set(key, entry);
   }
-  return { symbol: inst.symbol, periods: [...pivoted.values()] };
+  // A withdrawn field has no statement row left to carry its warning.
+  const prefix = [String(inst.yahoo_symbol || inst.symbol).toUpperCase(), statementType?.toUpperCase(),
+    statementType ? periodType?.toUpperCase() : undefined].filter(Boolean).join("|") + "|";
+  const quality = await query<any[]>(
+    `SELECT DISTINCT p.entity_key AS field, CASE
+       WHEN EXISTS (SELECT 1 FROM json_each(p.flags_json) WHERE value='conflict')
+         OR EXISTS (SELECT 1 FROM json_each(e.flags_json) WHERE value='conflict')
+       THEN 'conflict' ELSE 'unverified' END AS reason
+     FROM yahoo_versions p LEFT JOIN yahoo_versions e ON e.id=p.evidence_id
+     WHERE p.is_projection=1 AND p.entity_key BETWEEN ? AND ?
+       AND (p.available_at IS NULL OR p.flags_json <> '[]' OR
+         (p.evidence_id IS NOT NULL AND (e.available_at IS NULL OR e.flags_json <> '[]')))
+     ORDER BY field LIMIT 5000`, [prefix, prefix + "\u{10ffff}"]
+  );
+  return { symbol: inst.symbol, periods: [...pivoted.values()], quality };
 }
 
 export async function getRatios(symbol: string) {
@@ -374,7 +405,7 @@ export async function getOptions(symbol: string, expiration?: string) {
   let extra = "";
   if (expiration) { extra = "AND expiration = ?"; params.push(expiration); }
   const rows = await query<any[]>(
-    `SELECT contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, updated_at
+    `SELECT contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, updated_at, yahoo_observed_at_ms
      FROM options WHERE instrument_id = ? ${extra} ORDER BY expiration ASC, contract_symbol ASC`,
     params
   );

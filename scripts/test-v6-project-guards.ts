@@ -85,7 +85,7 @@ test("daily and intraday rows respect [period1, period2) without coercing bad ti
   assert.deepEqual(db.prepare("SELECT trade_date,close FROM daily_bars").all().map(r => [r.trade_date, r.close]),
     [["2024-01-02", "10"]]);
   assert.deepEqual(db.prepare("SELECT ts,close FROM intraday_bars").all().map(r => [r.ts, r.close]),
-    [["2024-01-02T00:00:00.000Z", "10"]]);
+    [["2024-01-02 00:00:00", "10"]]);
   assert.equal(db.prepare("SELECT last_bar_date FROM sync_state").get()?.last_bar_date, "2024-01-02");
 });
 
@@ -138,6 +138,24 @@ test("invalid captures never create instruments or business rows and cannot repo
     if (db.prepare("SELECT total_changes() AS n").get()?.n !== before || result.status === "complete") violations.push(reason);
   }
   assert.deepEqual(violations, []);
+});
+
+test("a metadata-only standard field beside a valued archive field is not a corrupt statement", async t => {
+  const { db, add, replay } = archive(t);
+  const meta = { symbol: ["AAPL"], type: ["trailingTotalRevenue"] };
+  const batch = (row: unknown) => add("statements", { timeseries: { result: [
+    row,
+    { meta: { symbol: ["AAPL"], type: ["trailingGrossProfit"] }, trailingGrossProfit: [
+      { asOfDate: "2024-01-02", periodType: "TTM", currencyCode: "USD", reportedValue: { raw: 20 } },
+    ] },
+  ] } }, { ...window, type: "trailingTotalRevenue,trailingGrossProfit" });
+  const id = await batch({ meta });
+  assert.equal((await replay(id)).status, "limited");
+  assert.equal(db.prepare("SELECT count(*) n FROM financial_statements").get()?.n, 0);
+  await add("chart", chart("1d", [start], [11]), { ...window, interval: "1d" });
+  assert.equal((await replay()).status, "complete");
+  assert.equal((await replay(await batch({ meta, trailingTotalRevenue: "bad" }))).status, "failed");
+  assert.equal((await replay(await batch({ meta: { ...meta, symbol: ["MSFT"] } }))).status, "failed");
 });
 
 test("financial projection excludes foreign identities and both sides of the requested window", async (t) => {
@@ -302,4 +320,80 @@ test("financial replay keeps newer observations and quarantines ambiguous mappin
   const ambiguous = await financial(999, "2026-01-03T00:00:00Z");
   assert.notEqual((await replay(ambiguous)).status, "complete");
   assert.equal(revenue(), "100");
+});
+
+test("a mixed daily page publishes only closed sessions", async t => {
+  const { db, add, replay } = archive(t);
+  const data = chart("1d", [start, start + day], [11, 22]);
+  Object.assign(data.chart.result[0].meta, { currentTradingPeriod: {
+    regular: { start: start + day, end: start + day + 21600 },
+  } });
+  await add("chart", data, { ...window, interval: "1d" }, { fetchedAt: "2024-01-03T01:00:00Z" });
+  assert.equal((await replay()).status, "complete");
+  assert.deepEqual(db.prepare("SELECT close FROM daily_bars ORDER BY trade_date").all().map(row => row.close), ["11"]);
+});
+
+test("direct price projection records the capture receipt even without resume", async t => {
+  const { db, add, replay } = archive(t);
+  const id = await add("chart", chart("1d", [start], [42]), { ...window, interval: "1d" });
+  assert.equal((await replay(id)).status, "complete");
+  const link = db.prepare(`SELECT r.capture_id,b.yahoo_observed_at_ms FROM yahoo_projection_receipts r
+    JOIN daily_bars b ON b.instrument_id=r.instrument_id JOIN yahoo_capture_refs c ON c.object_digest=r.digest
+    AND c.run_id=r.run_id AND c.capture_id=r.capture_id`).get();
+  assert.equal(link?.capture_id, id);
+  assert.equal(link?.yahoo_observed_at_ms, Date.parse(fetchedAt));
+});
+
+test("a new quote can fill an absent Investing name without keeping a ticker placeholder", async t => {
+  const { db, add, replay } = archive(t);
+  const prior = config.primaryProvider;
+  t.after(() => { config.primaryProvider = prior; });
+  config.primaryProvider = "investing";
+  await add("quote", { quoteResponse: { result: [{ symbol: "AAPL", longName: "Apple", regularMarketPrice: 42 }] } });
+  assert.equal((await replay()).status, "complete");
+  assert.equal(db.prepare("SELECT name FROM instruments").get()?.name, "Apple");
+});
+
+test("a malformed replacement cannot drop previous option strikes or publish a null price", async t => {
+  const { add, replay, db } = archive(t);
+  const leg = (strike: number, lastPrice: unknown) => ({
+    contractSymbol: "AAPL240102C" + String(strike * 1000).padStart(8, "0"), expiration: start, strike, lastPrice,
+  });
+  const snapshot = (calls: unknown[], time: string) => add("options", {
+    optionChain: { result: [{ underlyingSymbol: "AAPL", expirationDates: [start],
+      options: [{ expirationDate: start, calls, puts: [] }] }] },
+  }, {}, { variant: "root", fetchedAt: time });
+  const first = await snapshot([leg(10, 1), leg(20, 2)], fetchedAt);
+  assert.equal((await replay(first)).status, "complete");
+  const bad = await snapshot([leg(10, "bad")], "2026-12-24T00:00:00Z");
+  assert.equal((await replay(bad)).status, "failed");
+  assert.deepEqual(db.prepare("SELECT last_price FROM options ORDER BY strike").all().map(r => r.last_price), ["1", "2"]);
+});
+
+test("a historical backfill can fill gaps without relabeling a newer price", async t => {
+  const { add, replay, db } = archive(t);
+  const save = async (dates: number[], currency: string, time: string) => {
+    const data = chart("1d", dates, dates.map(() => currency === "USD" ? 99 : 11));
+    Object.assign(data.chart.result[0].meta, { currency });
+    const id = await add("chart", data, { ...window, interval: "1d" }, { fetchedAt: time });
+    assert.equal((await replay(id)).status, "complete");
+  };
+  await save([start + day], "USD", fetchedAt);
+  await save([start, start + day], "EUR", "2026-12-22T00:00:00Z");
+  assert.deepEqual(db.prepare("SELECT close FROM daily_bars ORDER BY trade_date").all().map(r => r.close), ["11", "99"]);
+  assert.equal(db.prepare("SELECT currency FROM instruments").get()?.currency, "USD");
+});
+
+test("an option response missing an advertised strike cannot replace a complete expiry", async t => {
+  const { add, replay, db } = archive(t);
+  const snapshot = (strikes: number[], time: string) => add("options", { optionChain: { result: [{
+    underlyingSymbol: "AAPL", expirationDates: [start], strikes: [10, 20],
+    options: [{ expirationDate: start, puts: [], calls: strikes.map(strike => ({
+      contractSymbol: "AAPL240102C" + String(strike * 1000).padStart(8, "0"), expiration: start, strike,
+    })) }],
+  }] } }, {}, { variant: "root", fetchedAt: time });
+  assert.equal((await replay(await snapshot([10, 20], fetchedAt))).status, "complete");
+  const incomplete = await replay(await snapshot([10], "2026-12-24T00:00:00Z"));
+  assert.match(incomplete.reasons.join(" "), /strike/i);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM options").get()?.n, 2);
 });

@@ -1,11 +1,14 @@
 import { config } from "../config.js";
 // Reads and writes both go through the unified backend: the SQLite path performs no MySQL I/O.
-import { query } from "../storage/sqlite.js";
+import { query, sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
+import { quantizeBindings } from "../storage/quantize.js";
+import { toSqliteParams } from "../storage/values.js";
 import { execute, executeBatch, replaceBatch, upsertUpdates, type Statement } from "../storage/write.js";
 import { priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
 import { fetchInvestingSnapshot, type InvestingSnapshot } from "../providers/investing.js";
 import { needsInvestingIdentity, type Provider } from "../providers/priority.js";
 import { canonicalizeRatioValue } from "../providers/ratios.js";
+import { matchesOptionRoot } from "../providers/yahoo-contracts.js";
 import {
   extractCalendarEvents,
   extractDividendsFromSummary,
@@ -25,7 +28,7 @@ import {
   fetchYahooFundamentals,
   fetchYahooIntradayBars,
   fetchYahooNews,
-  fetchYahooOptions,
+  fetchYahooOptionChain,
   fetchYahooSummary,
 } from "../providers/yahoo.js";
 import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
@@ -394,12 +397,14 @@ export async function ensureInstrument(
 async function syncBars(instrument: InstrumentRow, from: string, to: string): Promise<number> {
   const bars = await fetchYahooBars(instrument.yahoo_symbol ?? instrument.symbol, "1d", from, to);
   if (bars.length === 0) return 0;
-  const barColumns = "instrument_id, trade_date, open, high, low, close, adj_close, volume, source";
-  const barUpdates = upsertUpdates(["open", "high", "low", "close", "adj_close", "volume"]);
+  const observedAt = Date.now();
+  const barColumns = "instrument_id, trade_date, open, high, low, close, adj_close, volume, source, yahoo_observed_at_ms";
+  const barUpdates = upsertUpdates(["open", "high", "low", "close", "adj_close", "volume", "yahoo_observed_at_ms"]);
   const stmts = bars.map((b) => ({
     sql:
-      `INSERT INTO daily_bars (${barColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` +
-      ` ON CONFLICT (instrument_id, trade_date, source) DO UPDATE SET ${barUpdates}`,
+      `INSERT INTO daily_bars (${barColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` +
+      ` ON CONFLICT (instrument_id, trade_date, source) DO UPDATE SET ${barUpdates}` +
+      ` WHERE daily_bars.yahoo_observed_at_ms IS NULL OR excluded.yahoo_observed_at_ms > daily_bars.yahoo_observed_at_ms`,
     params: [
       instrument.id,
       b.date,
@@ -410,6 +415,7 @@ async function syncBars(instrument: InstrumentRow, from: string, to: string): Pr
       b.adjClose,
       b.volume,
       b.source,
+      observedAt,
     ],
     // DECIMAL(18,4) columns, quantized once at the storage boundary.
     decimals: [
@@ -439,7 +445,7 @@ export async function saveFinancials(
 ): Promise<void> {
   const observed = fields.filter((f) => f.value != null);
   if (observed.length === 0) return;
-  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis"]);
+  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis", "yahoo_version_id"]);
   const stmtColumns =
     "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source, value_basis";
   const stmts = observed.map((f) => ({
@@ -623,13 +629,17 @@ export async function saveNews(instrumentId: number, news: NewsItem[]): Promise<
 
 export async function saveYahooOptionsSnapshot(
   instrumentId: number,
-  legs: OptionLeg[]
+  legs: OptionLeg[],
+  observedAt = Date.now(),
 ): Promise<void> {
+  // Reject duplicates even if observation ordering skips the entire expiry.
+  if (new Set(legs.map(leg => leg.contractSymbol.toUpperCase())).size !== legs.length) {
+    throw new Error("Yahoo option contract symbols must be unique within a snapshot");
+  }
   const optionColumns =
-    "instrument_id, contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, source";
-  const optionInsert = `INSERT INTO options (${optionColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')`;
+    "instrument_id, contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, source, yahoo_observed_at_ms";
+  const optionInsert = `INSERT INTO options (${optionColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yahoo', ?)`;
   const statements = legs.map((leg) => ({
-    sql: optionInsert,
     params: [
       instrumentId,
       leg.contractSymbol,
@@ -644,6 +654,7 @@ export async function saveYahooOptionsSnapshot(
       leg.impliedVol,
       leg.inTheMoney ? 1 : 0,
       leg.currency,
+      observedAt,
     ],
     decimals: [
       { index: 4, column: "options.strike" },
@@ -653,14 +664,33 @@ export async function saveYahooOptionsSnapshot(
       { index: 10, column: "options.implied_vol" },
     ],
   }));
-  await replaceBatch(
-    {
-      sql: "DELETE FROM options WHERE instrument_id = ? AND source = 'yahoo'",
-      params: [instrumentId],
-    },
-    statements,
-    "options snapshot"
-  );
+  const db = await sqliteDatabase();
+  withSqliteTransaction(db, () => {
+    // Compact fetches only the near-term chain. An explicit empty full snapshot
+    // is the only operation that can retire every expiry and fence old replays.
+    const current = db.prepare("SELECT yahoo_options_snapshot_ms FROM instruments WHERE id=?").get(instrumentId);
+    if (current?.yahoo_options_snapshot_ms != null && current.yahoo_options_snapshot_ms >= observedAt) return;
+    if (!legs.length) {
+      db.prepare(`DELETE FROM options WHERE instrument_id=? AND source='yahoo'
+        AND (yahoo_observed_at_ms IS NULL OR yahoo_observed_at_ms<=?)`).run(instrumentId, observedAt);
+      db.prepare("UPDATE instruments SET yahoo_options_snapshot_ms=? WHERE id=?").run(observedAt, instrumentId);
+      return;
+    }
+    const latest = db.prepare(`SELECT MAX(yahoo_observed_at_ms) AS ms FROM options
+      WHERE instrument_id=? AND expiration=? AND source='yahoo'`);
+    const clear = db.prepare("DELETE FROM options WHERE instrument_id=? AND expiration=? AND source='yahoo'");
+    const replace = new Set(legs.map(leg => leg.expiration));
+    for (const expiry of replace) {
+      const previous = latest.get(instrumentId, expiry)?.ms;
+      if (previous != null && previous >= observedAt) replace.delete(expiry);
+      else clear.run(instrumentId, expiry);
+    }
+    const insert = db.prepare(optionInsert);
+    for (const [index, statement] of statements.entries()) {
+      if (!replace.has(legs[index].expiration)) continue;
+      insert.run(...toSqliteParams(quantizeBindings(statement.params, statement.decimals), "options snapshot"));
+    }
+  });
 }
 
 export async function saveYahooSectorMembersSnapshot(
@@ -860,13 +890,15 @@ async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInt
   // An explicit end date includes its entire UTC day. Stop at now for a live sync.
   const bars = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from);
   if (!bars.length) return 0;
-  const intradayCols = "instrument_id, ts, bar_interval, open, high, low, close, volume, source";
-  const intradayUpd = upsertUpdates(["open", "high", "low", "close", "volume"]);
+  const observedAt = Date.now();
+  const intradayCols = "instrument_id, ts, bar_interval, open, high, low, close, volume, source, yahoo_observed_at_ms";
+  const intradayUpd = upsertUpdates(["open", "high", "low", "close", "volume", "yahoo_observed_at_ms"]);
   const stmts = bars.map((b) => ({
     sql:
-      `INSERT INTO intraday_bars (${intradayCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')` +
-      ` ON CONFLICT (instrument_id, bar_interval, ts) DO UPDATE SET ${intradayUpd}`,
-    params: [instrument.id, b.ts.replace("T", " ").replace("Z", ""), interval, b.open, b.high, b.low, b.close, b.volume],
+      `INSERT INTO intraday_bars (${intradayCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo', ?)` +
+      ` ON CONFLICT (instrument_id, bar_interval, ts) DO UPDATE SET ${intradayUpd}` +
+      ` WHERE intraday_bars.yahoo_observed_at_ms IS NULL OR excluded.yahoo_observed_at_ms > intraday_bars.yahoo_observed_at_ms`,
+    params: [instrument.id, b.ts.replace("T", " ").replace("Z", ""), interval, b.open, b.high, b.low, b.close, b.volume, observedAt],
     decimals: [
       { index: 3, column: "intraday_bars.open" },
       { index: 4, column: "intraday_bars.high" },
@@ -882,9 +914,26 @@ async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInt
 
 // ── full sync ───────────────────────────────────────────────────
 
+// Race only the read. A late HTTP response cannot enter the persistence path,
+// and the caller can release its run lease before returning a paused result.
+async function investingSnapshot(symbol: string, signal?: AbortSignal) {
+  if (!signal) return fetchInvestingSnapshot(symbol);
+  signal.throwIfAborted();
+  let interrupt!: () => void;
+  const stop = new Promise<null>(resolve => {
+    interrupt = () => resolve(null);
+    signal.addEventListener("abort", interrupt, { once: true });
+  });
+  try {
+    return await Promise.race([fetchInvestingSnapshot(symbol), stop]);
+  } finally {
+    signal.removeEventListener("abort", interrupt);
+  }
+}
+
 export async function syncOne(
   symbol: string,
-  opts: { full: boolean; intraday?: IntradayInterval | null; skipYahoo?: boolean }
+  opts: { full: boolean; intraday?: IntradayInterval | null; skipYahoo?: boolean; deferSyncState?: boolean; signal?: AbortSignal }
 ): Promise<{
   symbol: string;
   status: SyncStatus;
@@ -938,6 +987,25 @@ export async function syncOne(
   if (summary) {
     try {
       const modules = summary.modules;
+      const price = modules.price;
+      if (price?.symbol && price.symbol.toUpperCase() !== (instrument.yahoo_symbol ?? symbol).toUpperCase()) {
+        throw new Error("mismatched Yahoo quote symbol");
+      }
+      const regular = yahooNum(price?.regularMarketPrice);
+      if (Number.isFinite(regular)) {
+        const observedAt = new Date().toISOString();
+        const quote = JSON.stringify({
+          source: "yahoo", observedAt, price: regular, bid: yahooNum(price.bid), ask: yahooNum(price.ask),
+          currency: price.currency ?? null, marketTime: yahooNum(price.regularMarketTime),
+        });
+        await execute({
+          sql: `INSERT INTO sync_state(instrument_id,last_quote_at,yahoo_quote_json) VALUES (?,datetime(?),?)
+            ON CONFLICT(instrument_id) DO UPDATE SET last_quote_at=excluded.last_quote_at,
+              yahoo_quote_json=excluded.yahoo_quote_json, updated_at=CURRENT_TIMESTAMP
+            WHERE sync_state.yahoo_quote_json IS NULL OR json_extract(sync_state.yahoo_quote_json,'$.observedAt') < ?`,
+          params: [instrument.id, observedAt, quote, observedAt],
+        }, "compact Yahoo quote");
+      }
     await saveRatios(instrument.id, extractRatiosFromSummary(modules, symbol, today));
 
     // dividends from yahoo
@@ -1010,11 +1078,12 @@ export async function syncOne(
   }
 
   // 3. investing snapshot (financials, ratios, dividends, forecast, profile, holders, earnings)
-  const snapshot = await fetchInvestingSnapshot(instrument.yahoo_symbol ?? symbol)
+  const snapshot = await investingSnapshot(instrument.yahoo_symbol ?? symbol, opts.signal)
     .catch((e) => {
       failed("investingSnapshot", e);
       return null;
     });
+  opts.signal?.throwIfAborted();
   if (snapshot) {
     try {
     await saveFinancials(instrument.id, snapshot.financials);
@@ -1146,8 +1215,23 @@ export async function syncOne(
 
   // 6. options (snapshot of near-term chain)
   if (!opts.skipYahoo) try {
-    const legs = await fetchYahooOptions(instrument.yahoo_symbol ?? symbol);
-    await saveYahooOptionsSnapshot(instrument.id, legs);
+    const ticker = instrument.yahoo_symbol ?? symbol;
+    const chain = await fetchYahooOptionChain(ticker);
+    const { legs, expirations } = chain;
+    const strikes = new Set(legs.map(leg => leg.strike));
+    if (chain.symbol.toUpperCase() !== ticker.toUpperCase() || (expirations.length && !legs.length) ||
+        chain.strikes.some(strike => !strikes.has(strike)) || legs.some(leg => {
+          const id = /^(.+)(\d{6})([CP])(\d{8})$/.exec(leg.contractSymbol);
+          return !id || !matchesOptionRoot(ticker, id[1]) || !expirations.includes(leg.expiration) ||
+            id[2] !== leg.expiration.slice(2).replaceAll("-", "") || id[3] !== leg.optionType[0] ||
+            leg.strike <= 0 || leg.strike !== Number(id[4]) / 1000 ||
+            [leg.lastPrice, leg.bid, leg.ask, leg.impliedVol].some(value => value != null && !Number.isFinite(value)) ||
+            [leg.volume, leg.openInterest].some(value => value != null && (!Number.isSafeInteger(value) || value < 0)) ||
+            (leg.inTheMoney != null && typeof leg.inTheMoney !== "boolean");
+        })) {
+      throw new Error("incomplete or mismatched Yahoo option chain");
+    }
+    if (legs.length) await saveYahooOptionsSnapshot(instrument.id, legs, Date.parse(chain.asOf));
     result.options = legs.length;
     components.options = { status: "ok", count: result.options };
   } catch (e) {
@@ -1164,20 +1248,23 @@ export async function syncOne(
     }
   }
 
-  // 7. sync state
-  const lastBarDate = await query<any[]>(
-    "SELECT MAX(trade_date) AS d FROM daily_bars WHERE instrument_id = ? AND source = 'yahoo'",
-    [instrument.id]
-  );
+  // sync_stock publishes aggregate state after projection. CLI compatibility
+  // still records its incremental attempt even when Yahoo is already projected.
   const status = summarizeSyncStatus(components);
-  await persistSyncState(
-    instrument.id,
-    opts.full,
-    status,
-    lastBarDate[0]?.d ?? null,
-    warnings,
-    components.yahooSummary.status === "ok"
-  );
+  if (!opts.deferSyncState) {
+    const lastBarDate = await query<any[]>(
+      "SELECT MAX(trade_date) AS d FROM daily_bars WHERE instrument_id = ? AND source = 'yahoo'",
+      [instrument.id]
+    );
+    await persistSyncState(
+      instrument.id,
+      opts.full,
+      status,
+      lastBarDate[0]?.d ?? null,
+      warnings,
+      false // The quote upsert above owns last_quote_at, including stale-response suppression.
+    );
+  }
 
   return {
     ...result,
@@ -1289,26 +1376,7 @@ async function syncSectorEtf(
   let barsN = 0;
   try {
     const from = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-    const bars = await fetchYahooBars(instrument.yahoo_symbol ?? etf, "1d", from, today);
-    if (bars.length) {
-      const etfCols = "instrument_id, trade_date, open, high, low, close, adj_close, volume, source";
-      const etfUpd = upsertUpdates(["open", "high", "low", "close", "adj_close", "volume"]);
-      const stmts = bars.map((b) => ({
-        sql:
-          `INSERT INTO daily_bars (${etfCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')` +
-          ` ON CONFLICT (instrument_id, trade_date, source) DO UPDATE SET ${etfUpd}`,
-        params: [instrument.id, b.date, b.open, b.high, b.low, b.close, b.adjClose, b.volume],
-        decimals: [
-          { index: 2, column: "daily_bars.open" },
-          { index: 3, column: "daily_bars.high" },
-          { index: 4, column: "daily_bars.low" },
-          { index: 5, column: "daily_bars.close" },
-          { index: 6, column: "daily_bars.adj_close" },
-        ],
-      }));
-      for (let i = 0; i < stmts.length; i += 500) await executeBatch(stmts.slice(i, i + 500), "daily_bars");
-      barsN = bars.length;
-    }
+    barsN = await syncBars(instrument, from, today);
     components.bars = { status: "ok", count: barsN };
   } catch (e) {
     failed("bars", e);

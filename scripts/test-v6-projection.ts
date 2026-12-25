@@ -50,7 +50,7 @@ test("project_without_second_fetch", async () => {
        fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run("run","c1","task","quote","symbol:AAPL","quote","GET","query1.finance.yahoo.com","/v7/finance/quote","{}",null,
-        "2026-12-23T00:00:00.000Z",200,"application/json",capture.byteLength,capture.digest,"","[]",0,null);
+        "2026-12-23T00:00:00.000Z",200,"application/json",ref.bytes,ref.digest,"","[]",0,null);
     db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
       .run("run", "c1", ref.digest, 0, 1, new Date().toISOString());
     const result = await project(db, "run", "c1");
@@ -60,12 +60,40 @@ test("project_without_second_fetch", async () => {
     assert.ok(input.id);
     assert.equal(input.runIds.join(","), "run");
     assert.equal(input.objects[0].dataset, "quote");
+    // Older archives could mark a shared object as evidence when a 403 arrived first.
+    db.exec("UPDATE yahoo_objects SET kind='evidence'");
+    assert.equal(freezeInput(db, ["run"]).id, input.id);
+    db.exec("DELETE FROM yahoo_library");
+    assert.throws(() => freezeInput(db, ["run"]), /library/i);
     conn.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
+
+test("a missing or swapped capture reference cannot become a frozen research input", async t => {
+  const dir = mkdtempSync(resolve(tmpdir(), "yahoo-input-integrity-"));
+  const conn = openDatabase(resolve(dir, "archive.db"));
+  t.after(() => { conn.close(); rmSync(dir, { recursive: true, force: true }); });
+  applySqliteMigrations(conn);
+  const { db } = conn;
+  const time = capture.fetchedAt;
+  const original = await stageObject(dir, capture);
+  const other = await stageObject(dir, { ...capture, bodyText: capture.bodyText.replace("42", "43") });
+  db.prepare("INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at) VALUES ('r','{}','test','success',?,?)")
+    .run(time, time);
+  db.prepare(`INSERT INTO yahoo_captures
+    (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,fetched_at,http_status,
+     content_type,byte_length,digest,body_text,redacted_paths_json)
+    VALUES ('r','c','task','quote','symbol:AAPL','quote','GET','fixture','/','{}',?,200,'application/json',?,?,'','[]')`)
+    .run(time, original.bytes, original.digest);
+  assert.throws(() => freezeInput(db, ["r"]), /reference/i);
+  db.prepare("INSERT INTO yahoo_objects VALUES (?,?,?,?,?)").run(other.digest, other.bytes, other.kind, dir, time);
+  db.prepare("INSERT INTO yahoo_capture_refs VALUES ('r','c',?,0,1,?)").run(other.digest, time);
+  assert.throws(() => freezeInput(db, ["r"]), /digest/i);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM yahoo_inputs").get().n, 0);
+});
 
 test("summary_chart_series_replay_is_deterministic", async () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-projection-full-"));
@@ -113,7 +141,7 @@ test("summary_chart_series_replay_is_deterministic", async () => {
       db.prepare(`INSERT INTO yahoo_captures
         (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,request_body,fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run("run", id, capture.taskKey, dataset, scopeKey, variant, "GET", capture.host, capture.path, JSON.stringify(query), null, capture.fetchedAt, 200, "application/json", capture.byteLength, capture.digest, "", "[]", 0, null);
+        .run("run", id, capture.taskKey, dataset, scopeKey, variant, "GET", capture.host, capture.path, JSON.stringify(query), null, capture.fetchedAt, 200, "application/json", ref.bytes, ref.digest, "", "[]", 0, null);
       db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
         .run("run", id, ref.digest, 0, index + 1, new Date().toISOString());
     }
@@ -171,7 +199,7 @@ test("frozen_input_binds_library_and_excludes_evidence", async () => {
       db.prepare(`INSERT INTO yahoo_captures
         (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,request_body,fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run("run", "c1", "task", "quote", "symbol:AAPL", "quote", "GET", "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null, cap.fetchedAt, 200, "application/json", cap.byteLength, cap.digest, "", "[]", 0, null);
+        .run("run", "c1", "task", "quote", "symbol:AAPL", "quote", "GET", "query1.finance.yahoo.com", "/v7/finance/quote", "{}", null, cap.fetchedAt, 200, "application/json", ref.bytes, ref.digest, "", "[]", 0, null);
       db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
         .run("run", "c1", ref.digest, 0, 1, new Date().toISOString());
       const errorRef = await stageObject(resolve(tmp, `${name}-objects`), { ...cap, id: "c-error", status: 404, bodyText: "not found", byteLength: 9 });

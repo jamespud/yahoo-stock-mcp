@@ -1,6 +1,6 @@
 import { seriesTasks } from "../providers/yahoo-catalog.js";
 import type { Capture, Manifest, YahooTask } from "../providers/yahoo-contracts.js";
-import { captureSource, recordVersion } from "./yahoo-quality.js";
+import { captureSource, recordVersion, seriesComparison } from "./yahoo-quality.js";
 import {
   observationKey,
   readObservations,
@@ -142,6 +142,8 @@ export function recordSeries(
       const valid = !page.hasError && !capture.error && (r.basis === "shares" || !!r.currency);
       recordVersion(db, {
         source, entityKey, observedAt,
+        comparison: valid && r.basis !== "shares"
+          ? seriesComparison(r.symbol, r.key, r.date, r.period, r.basis, r.currency, r.unit) : undefined,
         availableAt: valid ? observedAt : null,
         value: r.valueText ?? String(r.value),
         flags: valid ? [] : ["unverified"],

@@ -11,6 +11,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SqliteConnection } from "./database.js";
 import { openDatabase, withTransaction } from "./database.js";
+import { migrateYahooFinancialEvidence } from "../services/yahoo-quality.js";
 
 /** Package root when compiled to dist/storage/migrations.js (``../..``) or run from src/storage. */
 const PACKAGE_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -129,6 +130,7 @@ function runMigrations(conn: SqliteConnection, migrations: SqliteMigration[], in
     try {
       const apply = () => {
         conn.db.exec(migration.sql);
+        if (migration.version === "0032_yahoo_projection_evidence") migrateYahooFinancialEvidence(conn.db);
         conn.db
           .prepare("INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)")
           .run(migration.version, migration.name, migration.checksum);
