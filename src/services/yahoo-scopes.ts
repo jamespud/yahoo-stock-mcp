@@ -1,4 +1,4 @@
-import { buildCatalogTasks, probeTasksForMarket } from "../providers/yahoo-catalog.js";
+import { buildCatalogTasks, withTradingHours, probeTasksForMarket } from "../providers/yahoo-catalog.js";
 import {
   type Manifest,
   type YahooTask,
@@ -19,7 +19,7 @@ function probeMarkets(manifest: Manifest): string[] {
   return [...new Set(values.map((value) => value.trim().toUpperCase()).filter(Boolean))];
 }
 
-export function planScopes(manifest: Manifest, nowMs: number): ScopePlan[] {
+export function planScopes(manifest: Manifest, nowMs: number, scheduled = false): ScopePlan[] {
   const normalized = validateManifest(manifest);
   const base: Manifest = { ...normalized };
   const symbols = normalized.symbols ?? [];
@@ -47,6 +47,7 @@ export function planScopes(manifest: Manifest, nowMs: number): ScopePlan[] {
   const seen = new Set<string>();
   const push = (kind: ScopeKind, key: string, scopeManifest: Manifest, tasks: YahooTask[]) => {
     if (seen.has(key)) return;
+    if (scheduled) tasks = withTradingHours(tasks, scopeManifest, nowMs);
     if (!tasks.length) throw new Error(`required Yahoo scope ${key} has no tasks after filtering`);
     seen.add(key);
     plans.push({ kind, key, manifest: scopeManifest, tasks });

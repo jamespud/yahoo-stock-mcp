@@ -427,6 +427,17 @@ export function probeTasksForMarket(marketRaw: string, lang = "en-US", nowMs = D
   ];
 }
 
+// A scheduled stock refresh needs the exchange's own session evidence
+// even when the user only requested quotes. This is a regular billed task.
+export function withTradingHours(tasks: YahooTask[], manifest: Manifest, now: number) {
+  const region = manifest.universe?.[0] ?? manifest.regions?.[0];
+  if (!region || tasks.some(t => t.dataset === "market" && t.variant === "time")) return tasks;
+  if (manifest.depth === 0 || manifest.datasets?.every(d => d === "stream")) return tasks;
+  const scope = manifest.universe?.length ? "universe:" + region.toUpperCase() : undefined;
+  const clock = regionTasks(region, manifest, now, scope).find(t => t.dataset === "market" && t.variant === "time")!;
+  return [clock, ...tasks];
+}
+
 export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[], marketOverride?: string): YahooTask[] {
   const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   planYahooFull,
@@ -8,6 +8,8 @@ import {
   validateManifest,
   type RunYahooOptions,
 } from "./yahoo-full.service.js";
+import { planRefresh, scopeRefresh } from "./yahoo-refresh-clock.js";
+import { taskLayer } from "../providers/yahoo-catalog.js";
 import { planScopes } from "./yahoo-scopes.js";
 import {
   createGroup,
@@ -17,9 +19,10 @@ import {
   updateGroupResult,
   type Outcome,
 } from "../storage/yahoo-scopes.js";
-import { checkWarehouse, buildWarehouse } from "../quant/warehouse.js";
+import { checkWarehouse } from "../quant/warehouse.js";
 import { getYahooRun, insertYahooRun } from "../storage/yahoo-full.js";
-import { freezeInput } from "../storage/yahoo-input.js";
+import { finishStock } from "./yahoo-stock-refresh.js";
+import { warehouseOutput } from "./yahoo-output-job.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 import { project } from "./yahoo-project.js";
 import { type Manifest, type RunReport } from "../providers/yahoo-contracts.js";
@@ -29,6 +32,7 @@ export { probe, type ProbeResult } from "./yahoo-probe.js";
 
 export interface CommandOptions extends RunYahooOptions {
   dryRun?: boolean;
+  scheduledPreview?: boolean;
 }
 
 export interface CommandResult {
@@ -78,7 +82,15 @@ async function applyOutputs(
         if (!exitCode) exitCode = 2;
         continue;
       }
-      const projected = await project(db, report.runId, scopeKey);
+      const calendar = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(report.runId);
+      const refresh = JSON.parse(calendar?.calendar_json ?? "{}").refresh;
+      if (refresh && (scopeKey.startsWith("market:") || !refresh.initial) && refresh.layers.includes(0) &&
+          !db.prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND layer>0 AND dataset!='symbol-seed'").get(report.runId)) {
+        parts.push({ id: `project:${report.runId}`, status: "complete", required: false, reasons: ["directory only, no new stock data due"] });
+        continue;
+      }
+      const target = db.prepare("SELECT instrument_id FROM yahoo_stock_refresh WHERE run_id=?").get(report.runId);
+      const projected = await project(db, report.runId, scopeKey, target?.instrument_id ?? undefined);
       parts.push({
         id: `project:${report.runId}`,
         status: projected.status,
@@ -87,36 +99,6 @@ async function applyOutputs(
       });
       if (projected.status === "failed") exitCode = 1;
       else if ((projected.status === "paused" || projected.status === "limited") && exitCode === 0) exitCode = 2;
-    }
-  }
-  if (outputs.includes("analytics")) {
-    if (runs.some(({ report }) => report.status === "paused")) {
-      parts.push({
-        id: "analytics",
-        status: "paused",
-        required: true,
-        reasons: ["archive paused before warehouse build"],
-      });
-      if (!exitCode) exitCode = 2;
-    } else {
-      try {
-        const db = await sqliteDatabase();
-        const input = freezeInput(
-          db,
-          runs.map(({ report }) => report.runId),
-        );
-        const built = await buildWarehouse(input.id);
-        parts.push({ id: built.id, status: built.status, required: true, reasons: built.reasons });
-        if (built.status === "failed") exitCode = 1;
-      } catch (error) {
-        parts.push({
-          id: "analytics",
-          status: "failed",
-          required: true,
-          reasons: [String(error instanceof Error ? error.message : error)],
-        });
-        exitCode = 1;
-      }
     }
   }
   return { parts, exitCode };
@@ -269,8 +251,65 @@ export async function execute(
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     options = { ...options, signal, timeBudgetMs: undefined };
   }
+  let analytics = false;
+  let preflightId: string | undefined;
+  if ("resume" in input && !options.dryRun) {
+    const db = await sqliteDatabase();
+    const saved = db.prepare("SELECT * FROM yahoo_preflights WHERE id=?").get(input.resume);
+    if (saved?.request_id) input = { resume: saved.request_id };
+    else if (saved) {
+      preflightId = input.resume;
+      input = JSON.parse(saved.manifest_json);
+    }
+  }
   if ("resume" in input) {
     if (options.dryRun) throw new Error("dryRun cannot resume a run");
+    const existing = await warehouseOutput(input.resume, options.signal);
+    if (existing) return existing;
+    const entries = await readGroupEntries(input.resume);
+    const probe = !entries.length && (await sqliteDatabase()).prepare("SELECT 1 FROM yahoo_scope_results WHERE run_id=? AND kind='probe'").get(input.resume);
+    analytics = !probe && (entries.length
+      ? entries.some(entry => entry.manifest.outputs?.includes("analytics"))
+      : !!(await getYahooRun(input.resume)).manifest.outputs?.includes("analytics"));
+  } else {
+    analytics = !!validateManifest(input).outputs?.includes("analytics");
+  }
+  if (analytics && !(await checkWarehouse(options.signal))) {
+    if (options.signal?.aborted && !options.dryRun) {
+      const id = "resume" in input ? input.resume : preflightId ?? randomUUID();
+      if (!("resume" in input) && !preflightId) {
+        const db = await sqliteDatabase();
+        const frozen = { ...input, maxRequests: options.maxRequests ?? input.maxRequests, maxBytes: options.maxBytes ?? input.maxBytes };
+        db.prepare("INSERT INTO yahoo_preflights(id,manifest_json) VALUES(?,?)").run(id, JSON.stringify(frozen));
+      }
+      return { id, resumeId: id, status: "paused", exitCode: 2,
+        parts: [{id: "preflight", status: "paused", required: true, reasons: ["warehouse preflight interrupted"]}] };
+    }
+    return {
+      id: "resume" in input ? input.resume : preflightId ?? "",
+      status: "failed",
+      parts: [],
+      exitCode: 1,
+      reasons: ["analytics output requires the optional warehouse runtime before any network request"],
+    };
+  }
+  if (preflightId) {
+    const planned = options.onPlanned;
+    const db = await sqliteDatabase();
+    options = { ...options, onPlanned(id) {
+      if (!db.prepare("UPDATE yahoo_preflights SET request_id=? WHERE id=? AND request_id IS NULL").run(id, preflightId).changes)
+        throw new Error("analytics preflight already resumed");
+      planned?.(id);
+    }};
+  }
+  const result = await executeArchive(input, options);
+  if (options.dryRun) return result;
+  if (!analytics) return finishStock(result, options.signal);
+  return (await warehouseOutput(result.id, options.signal, result)) ?? result;
+}
+
+async function executeArchive(input: Manifest | { resume: string }, options: CommandOptions): Promise<CommandResult> {
+  if ("resume" in input) {
     const entries = await readGroupEntries(input.resume);
     if (entries.length) return executeGroup(entries, input.resume, options);
     const db = await sqliteDatabase();
@@ -310,19 +349,15 @@ export async function execute(
   if (options.maxRequests != null) validated.maxRequests = options.maxRequests;
   if (options.maxBytes != null) validated.maxBytes = options.maxBytes;
   const now = options.now ?? Date.now;
-  const scopes = planScopes(validated, now());
+  const refresh = options.refresh;
+  const scopes = planScopes(validated, now(), !!refresh || options.scheduledPreview).filter(scope => {
+    if (!refresh || refresh.initial) return true;
+    if (scope.kind === "universe") return !!scopeRefresh(refresh,scope.manifest)?.layers.length;
+    return scope.tasks.some(t => refresh.layers.includes(taskLayer(t)));
+  });
   if (!scopes.length) throw new Error("manifest produced no Yahoo scopes");
-  if (validated.outputs?.includes("analytics") && !(await checkWarehouse())) {
-    return {
-      id: "",
-      status: "failed",
-      parts: [],
-      exitCode: 1,
-      reasons: ["analytics output requires the optional warehouse runtime before any network request"],
-    };
-  }
   if (options.dryRun) {
-    const plan = planYahooFull(validated, now());
+    const plan = planYahooFull(validated, now(), scopes.flatMap(scope => scope.tasks));
     return {
       ...plan,
       id: plan.catalogVersion,
@@ -334,7 +369,7 @@ export async function execute(
         requests: scope.tasks.length,
         datasets: [...new Set(scope.tasks.map((task) => task.dataset))],
       })),
-      analyticsAvailable: validated.outputs?.includes("analytics") ? await checkWarehouse() : undefined,
+      analyticsAvailable: validated.outputs?.includes("analytics") ? true : undefined,
     };
   }
   if (scopes.length === 1 && scopes[0].kind !== "probe") {
@@ -362,13 +397,13 @@ export async function execute(
     undefined,
     undefined,
     (db, scope, groupId, runId) => {
-      insertYahooRun(db, runId, prepareRun(db, scope.manifest, start, groupId));
+      insertYahooRun(db, runId, prepareRun(db, scope.manifest, start, groupId, options.refresh));
     },
     options.onPlanned,
   );
   const entries = await readGroupEntries(group.id);
   for (const entry of entries) {
-    if (entry.kind !== "probe") await options.onCreated?.(entry.runId);
+    if (entry.kind !== "probe") await options.onCreated?.(entry.runId, entry.manifest);
   }
   return executeGroup(entries, group.id, options);
 }
@@ -385,46 +420,46 @@ export async function schedule(input: Manifest, options: CommandOptions, cycles 
   const key = createHash("sha256")
     .update(JSON.stringify({ ...manifest, maxRequests: undefined, maxBytes: undefined }))
     .digest("hex");
-  const prior = db.prepare("SELECT resume_id,next_at FROM yahoo_schedules WHERE schedule_key=?").get(key);
-  let id = prior?.resume_id as string | undefined;
-  let due = Number(prior?.next_at ?? 0);
-  const save = db.prepare(`INSERT INTO yahoo_schedules(schedule_key,resume_id,next_at,cycles)
-    VALUES(?,?,?,?) ON CONFLICT(schedule_key) DO UPDATE SET resume_id=excluded.resume_id,
-    next_at=excluded.next_at,cycles=cycles+excluded.cycles`);
-  const claim = db.prepare(`INSERT INTO yahoo_schedules(schedule_key,resume_id,next_at,cycles)
-    VALUES(?,?,0,0) ON CONFLICT(schedule_key) DO UPDATE SET resume_id=excluded.resume_id,next_at=0
-    WHERE resume_id IS NULL AND next_at<=?`);
+  const current = db.prepare("SELECT resume_id,next_at,triggers_json FROM yahoo_schedules WHERE schedule_key=?");
+  const save = db.prepare(`UPDATE yahoo_schedules SET resume_id=?,next_at=?,cycles=cycles+1 WHERE schedule_key=? AND resume_id=?`);
+  const claim = db.prepare(`INSERT INTO yahoo_schedules(schedule_key,resume_id,next_at,cycles,triggers_json)
+    VALUES(?,?,0,0,?) ON CONFLICT(schedule_key) DO UPDATE SET resume_id=excluded.resume_id,next_at=0,triggers_json=excluded.triggers_json
+    WHERE resume_id IS NULL AND triggers_json IS ?`);
   class AlreadyScheduled extends Error {}
   let result: CommandResult | undefined;
   for (let cycle = 0; cycle < cycles; cycle++) {
-    if (!id && now() < due && !cycle) {
-      return { id: key, status: "paused", exitCode: 2, retryAt: new Date(due).toISOString(), parts: [] };
+    const prior = current.get(key);
+    const id = prior?.resume_id as string | undefined;
+    const previous = JSON.parse(prior?.triggers_json ?? "null");
+    const decision = planRefresh(db,manifest,now(),previous);
+    if (!id && !decision.layers.length) {
+      if (!cycle) return { id: key, status: "paused", exitCode: 2, retryAt: new Date(decision.next).toISOString(), parts: [] };
+      // New disclosure evidence can arrive before the next timed trigger.
+      await wait(Math.min(60_000, Math.max(0,decision.next-now())),undefined,{signal:options.signal});
+      cycle--;
+      continue;
     }
-    if (due > now() && !id) await wait(due - now(), undefined, { signal: options.signal });
+    const refresh = { initial: !previous, layers: decision.layers, versions: decision.versions, closedMarkets: decision.closedMarkets, windowMarkets: decision.windowMarkets,
+      markets: [...(manifest.regions ?? []), ...(manifest.universe ?? [])] };
     try {
       result = await execute(id ? { resume: id } : manifest, {
-        ...options,
-        drainDepth: true,
-        onPlanned: (value) => {
-          // This runs in the transaction that creates every scope and its budget.
-          if (!claim.run(key, value, now()).changes) throw new AlreadyScheduled();
+        ...options, refresh, drainDepth: true,
+        onPlanned(value) {
+          if (!claim.run(key, value, JSON.stringify(decision.state), prior?.triggers_json ?? null).changes)
+            throw new AlreadyScheduled();
         },
       });
     } catch (error) {
-      if (
-        !(error instanceof AlreadyScheduled) &&
-        !(error instanceof Error && error.message.startsWith("yahoo run already in progress:"))
-      )
-        throw error;
-      const current = db.prepare("SELECT resume_id FROM yahoo_schedules WHERE schedule_key=?").get(key);
-      return { id: String(current?.resume_id ?? key), status: "paused", exitCode: 2, parts: [] };
+      if (!(error instanceof AlreadyScheduled) &&
+          !(error instanceof Error && error.message.startsWith("yahoo run already in progress:"))) throw error;
+      return { id: String(current.get(key)?.resume_id ?? key), status: "paused", exitCode: 2, parts: [] };
     }
     const reports = result.reports ?? (result.report ? [result.report] : []);
-    const paused = result.status === "paused" || reports.some((r) => r.status === "paused");
-    id = paused ? result.id : undefined;
-    const retry = reports.map((r) => Date.parse(r.retryAt ?? "")).filter((t) => t > now());
-    due = paused ? (retry.length ? Math.min(...retry) : 0) : now() + 86_400_000;
-    save.run(key, id ?? null, due, 1);
+    const paused = result.status === "paused" || reports.some(r => r.status === "paused");
+    const retry = reports.map(r => Date.parse(r.retryAt ?? "")).filter(t => t > now());
+    const next = planRefresh(db,manifest,now(),id ? previous : decision.state);
+    const due = paused ? (retry.length ? Math.min(...retry) : 0) : next.layers.length ? now() : next.next;
+    save.run(paused ? result.id : null,due,key,id ?? result.id);
     if (result.exitCode === 1 || (paused && !due) || (!paused && manifest.streamSeconds)) break;
     if (paused && cycle + 1 < cycles) await wait(Math.max(0, due - now()), undefined, { signal: options.signal });
   }

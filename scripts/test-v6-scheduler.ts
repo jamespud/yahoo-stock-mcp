@@ -8,7 +8,12 @@ test("oldest_background_survives_restart", () => {
   const second = { id: "second", market: "US", layer: 4, dueAt: now - 5_000, priority: 0, queuedAt: now - 5_000, background: true };
   const fresh = { id: "fresh", market: "US", layer: 4, dueAt: now, priority: 0, queuedAt: now, background: true };
   const picked: Array<string | null> = [];
-  for (let slot = 1; slot <= 20; slot++) picked.push(choose([oldest, second, fresh], slot, now)?.id ?? null);
+  const pending = [oldest, second, fresh];
+  for (let slot = 1; slot <= 20; slot++) {
+    const selected = choose([...pending, { ...fresh, id: "interactive", background: false }], slot, now);
+    picked.push(selected?.id ?? null);
+    if (selected?.background) pending.splice(pending.indexOf(selected),1);
+  }
   assert.deepEqual([picked[9], picked[19]], ["oldest", "second"]);
   const expiredSubscription = { id: "expired", market: "US", layer: 4, dueAt: now, priority: 0, queuedAt: now, background: true, until: now - 1 };
   assert.equal(choose([expiredSubscription], 21, now), null);
@@ -52,7 +57,7 @@ test("tick persists slot and respects host retry isolation", async () => {
     assert.equal(state.last_job_id, "task-1");
     assert.equal(state.last_market, "US");
     assert.equal(state.last_priority, 7);
-    assert.equal(state.last_calendar_version, "catalog-v1");
+    assert.equal(state.last_calendar_version, "unknown");
   } finally {
     await closeStorageBackend();
     if (previous === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;

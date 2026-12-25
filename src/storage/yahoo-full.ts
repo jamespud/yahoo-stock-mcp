@@ -102,6 +102,7 @@ interface NewRun {
   fields?: FieldCatalog;
   plannedSeries?: ReadonlyMap<string, string[]>;
   workSnapshot?: string;
+  calendar?: object;
 }
 
 export function insertYahooRun(db: any, id: string, input: NewRun) {
@@ -131,6 +132,7 @@ export function insertYahooRun(db: any, id: string, input: NewRun) {
       pinSeriesPlan(db, id, symbol, due);
     }
   }
+  if (input.calendar) db.prepare("UPDATE yahoo_runs SET calendar_json=? WHERE id=?").run(JSON.stringify(input.calendar),id);
   insertTasks(db, id, input.tasks);
 }
 

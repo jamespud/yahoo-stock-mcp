@@ -3,6 +3,7 @@ import { currentCatalog, keysDue, pinnedKeys, registrySummary, type TemplateEvid
 import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-template-parser.js";
 import { readSeriesPage, retryOmissions } from "./yahoo-backfill.js";
 import { businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
+import { marketSessions, recordSessions, scopeRefresh, sessionAt, type Refresh } from "./yahoo-refresh-clock.js";
 import { tick } from "./yahoo-scheduler.js";
 import { screenPage, searchPage } from "./yahoo-pages.js";
 import { createHash } from "node:crypto";
@@ -10,6 +11,7 @@ import {
   CATALOG_VERSION,
   isDiagnostic,
   buildCatalogTasks,
+  withTradingHours,
   taskLayer,
   applyScopeFilters,
   batchFinancialKeys,
@@ -66,8 +68,10 @@ export interface DiscoveredCandidate {
 }
 
 export interface RunYahooOptions {
+  refresh?: Refresh;
+  stockChart?: {from: string; intraday?: string};
   transport?: Pick<YahooCaptureTransport, "capture" | "beforeRequest" | "signal">;
-  onCreated?: (id: string) => Promise<void>;
+  onCreated?: (id: string, scope: Manifest) => Promise<void>;
   signal?: AbortSignal;
   now?: () => number;
   timeBudgetMs?: number;
@@ -427,7 +431,8 @@ function errorFromBody(capture: Capture): { code?: string; description?: string 
   return { code: first.code ?? first.name, description: first.description ?? first.message ?? JSON.stringify(first) };
 }
 
-export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string) {
+export function prepareRun(db: any, manifest: Manifest, start: number, workSnapshot?: string, schedule?: Refresh) {
+  const refresh = scopeRefresh(schedule, manifest);
   const fields = currentCatalog(db,manifest.strategy);
   const keys = [...fields.keys()];
   const plannedSeries = new Map<string, string[]>();
@@ -435,10 +440,32 @@ export function prepareRun(db: any, manifest: Manifest, start: number, workSnaps
     plannedSeries.set(symbol, manifest.strategy === "incremental"
       ? keysDue(db, symbol.toUpperCase(), keys, start) : keys);
   }
-  const tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
+  const market = manifest.universe?.[0]?.toUpperCase();
+  const prior = market && refresh?.versions[market];
+  let tasks = buildCatalogTasks(manifest, start, symbol => plannedSeries.get(symbol)!);
+  if (refresh) tasks = withTradingHours(tasks, manifest, start);
+  if (refresh && !refresh.initial) {
+    if (market && prior && !refresh.layers.includes(0)) {
+      const directory = tasks.find(t => t.dataset === "screener" && t.request.method === "POST")!;
+      const members = db.prepare("SELECT * FROM yahoo_members WHERE version_id=? AND market=? AND (valid_until IS NULL OR valid_until>?)").all(prior,market,start);
+      tasks = members.length ? universeSeedChildren(directory, members) : [directory];
+    } else if (market && !prior && !refresh.layers.includes(0)) {
+      // A limited directory is not a frozen universe. Recheck membership
+      // under the same budget before any symbol dispatch.
+      tasks = tasks.filter(t => t.dataset === "screener" && t.request.method === "POST");
+    } else tasks = tasks.filter(t => refresh.layers.includes(taskLayer(t)));
+  }
+  const markets = new Set([...(manifest.universe ?? []), ...(manifest.regions ?? []), ...(refresh?.markets ?? [])]);
+  const versions = Object.fromEntries([...markets].map(value => {
+    const region = value.toUpperCase();
+    const closed = refresh?.closedMarkets.includes(region)
+      ? db.prepare("SELECT version FROM yahoo_market_sessions WHERE market=? AND observed_at<=? AND closes<=? ORDER BY closes DESC LIMIT 1").get(region,start,start)
+      : undefined;
+    return [region, closed?.version ?? sessionAt(db,region,start)?.version ?? "unknown"];
+  }));
   if (!tasks.length) throw new Error("manifest produced no Yahoo tasks");
   return {
-    manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries,
+    manifest, catalogVersion: CATALOG_VERSION, tasks, fields, plannedSeries, calendar: { versions, refresh },
     now: new Date(start).toISOString(),
     workSnapshot,
   };
@@ -457,11 +484,21 @@ export async function runYahooFull(
   } else {
     const manifest = validateManifest(input);
     const db = await sqliteDatabase();
-    runId = (await createYahooRun(prepareRun(db,manifest,now(),options.snapshotKey), options.onPlanned)).id;
+    const plan = prepareRun(db, manifest, now(), options.snapshotKey, options.refresh);
+    if (options.stockChart) {
+      const { from, intraday } = options.stockChart;
+      plan.tasks = plan.tasks.flatMap(task => {
+        if (task.dataset !== "chart") return [task];
+        if (task.request.query?.interval !== "1d")
+          return task.request.query?.interval === intraday ? [task] : [];
+        return applyScopeFilters([task], { from });
+      });
+    }
+    runId = (await createYahooRun(plan, options.onPlanned)).id;
   }
   const owner = await acquireYahooRun(runId);
   try {
-    if (!("runId" in input)) await options.onCreated?.(runId);
+    if (!("runId" in input)) await options.onCreated?.(runId, input);
     return await executeRun(runId, owner, { ...options, signal }, now);
   } finally {
     await releaseYahooRun(runId, owner);
@@ -472,6 +509,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   let run = await getYahooRun(runId);
   if (run.catalogVersion !== CATALOG_VERSION) throw new Error("Yahoo catalog version changed. Start a new capture.");
   const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
+  const calendar = (await sqliteDatabase()).prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
+  const refresh: Refresh | undefined = JSON.parse(calendar?.calendar_json ?? "{}").refresh;
   const pendingWork = options.continuingSlice || await recoverYahooQueue(runId);
   if (!drain && !pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
   if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
@@ -566,13 +605,22 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const pinned = pinnedKeys(db, runId);
       const start = Date.parse(run.startedAt);
       const keys = manifest.strategy === "incremental" ? keysDue(db, symbol.toUpperCase(), pinned, start) : pinned;
+      const market = seedMarket || "US";
+      const previous = refresh?.versions[market];
+      const known = previous && db.prepare("SELECT 1 FROM yahoo_members WHERE version_id=? AND id=? AND symbol=?")
+        .get(previous,task.request.query?.memberId ?? "",symbol);
+      const selected = refresh && !refresh.initial && known ? refresh.layers : undefined;
+      if (selected && !selected.some(layer => layer > 0)) {
+        await markYahooTask(runId, task, "complete", "not-due", null);
+        continue;
+      }
       const expanded = buildCatalogTasks({
         symbols: [symbol], lang: manifest.lang, streamSeconds: manifest.streamSeconds,
-        depth: manifest.depth ?? (manifest.streamSeconds ? 4 : manifest.datasets?.length ? 3 : 1),
+        depth: manifest.depth ?? (manifest.streamSeconds ? 4 : manifest.datasets?.length || selected ? 3 : 1),
         datasets: manifest.datasets, from: manifest.from, to: manifest.to,
         strategy: manifest.strategy, includeDiscovery: discover,
-      }, start, () => keys, seedMarket || undefined);
-      if (manifest.depth == null && !manifest.datasets?.length && !manifest.streamSeconds) {
+      }, start, () => keys, seedMarket || undefined).filter(t => !selected || selected.includes(taskLayer(t)));
+      if (!selected && manifest.depth == null && !manifest.datasets?.length && !manifest.streamSeconds) {
         const enqueue = db.prepare("INSERT OR IGNORE INTO yahoo_depth_queue(run_id,symbol,market,layer) VALUES (?,?,?,?)");
         for (const layer of [2,3]) enqueue.run(runId,symbol,seedMarket || "US",layer);
       }
@@ -905,6 +953,16 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
     let onCommit: (() => void) | undefined;
     if (status === "complete") {
+      if (task.dataset === "market" && task.variant === "time") {
+        const sessions = marketSessions(inferredRegion.toUpperCase(), jsonOf(capture));
+        if (!sessions.length && refresh) {
+          status = "limited";
+          issue = "missing verified market session, close refresh unavailable";
+          terminal = "unverified-session";
+        } else {
+          onCommit = () => recordSessions(db, sessions, now());
+        }
+      }
       if (task.dataset === "options" && task.variant === "root") children.push(...optionExpiryChildren(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = task.dataset === "screener"

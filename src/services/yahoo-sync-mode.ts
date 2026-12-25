@@ -68,7 +68,7 @@ export async function rememberSelection(
 // it under an explicit limit, even if the archive finished below that limit.
 export async function syncCompatibility(report: RunReport, explicitBudget: boolean) {
   const run = await getYahooRun(report.runId);
-  const results: BatchSyncItemResult[] = [];
+  const results: SyncResult[] = [];
   if (explicitBudget || run.maxRequests != null || run.maxBytes != null) {
     return { status: "skipped", reason: "budget", results };
   }
@@ -84,7 +84,9 @@ export async function syncCompatibility(report: RunReport, explicitBudget: boole
   }
 }
 
-async function projectRegistered(runId: string, results: BatchSyncItemResult[]) {
+type SyncResult = BatchSyncItemResult & { projection?: Awaited<ReturnType<typeof project>> };
+
+async function projectRegistered(runId: string, results: SyncResult[]) {
   const db = await sqliteDatabase();
   const rows = db.prepare(`SELECT instrument_id, symbol, full_sync, intraday FROM yahoo_compat_sync
     WHERE run_id=? ORDER BY instrument_id`).all(runId);
@@ -93,32 +95,33 @@ async function projectRegistered(runId: string, results: BatchSyncItemResult[]) 
   // Claim each symbol separately, without holding a write lock over network I/O.
   const claim = db.prepare(`UPDATE yahoo_compat_sync SET status='running'
     WHERE run_id=? AND instrument_id=? AND status IN ('pending','running')`);
-  const finish = db.prepare("UPDATE yahoo_compat_sync SET status=? WHERE run_id=? AND instrument_id=?");
-  const current = db.prepare("SELECT status FROM yahoo_compat_sync WHERE run_id=? AND instrument_id=?");
+  const finish = db.prepare("UPDATE yahoo_compat_sync SET status=?,projection_json=? WHERE run_id=? AND instrument_id=?");
+  const current = db.prepare("SELECT status,projection_json FROM yahoo_compat_sync WHERE run_id=? AND instrument_id=?");
   const registered = db.prepare("SELECT symbol, COALESCE(NULLIF(yahoo_symbol,''), symbol) AS yahoo_symbol FROM instruments WHERE id=? AND symbol=?");
   for (const row of rows) {
     const id = row.instrument_id;
     if (claim.run(runId, id).changes) {
       let status: BatchSyncItemResult["status"] = "failed";
+      let projection: SyncResult["projection"];
       const instrument = registered.get(id, row.symbol) as any;
       if (instrument) {
         try {
           const yahooSymbol = String(instrument.yahoo_symbol ?? instrument.symbol ?? row.symbol);
-          const result = await project(db, runId, `symbol:${yahooSymbol.toUpperCase()}`);
-          if (result.status === "failed") {
+          projection = await project(db, runId, `symbol:${yahooSymbol.toUpperCase()}`, Number(id));
+          if (projection.status === "failed") {
             status = "failed";
           } else {
             const investing = await syncOne(row.symbol, { full: false, skipYahoo: true });
-            status = investing.status;
+            status = projection.status !== "complete" && investing.status === "success" ? "partial" : investing.status;
           }
         } catch (error) {
           console.error(`[${row.symbol}] compatibility projection failed`, error);
         }
       }
-      finish.run(status, runId, id);
+      finish.run(status, projection ? JSON.stringify(projection) : null, runId, id);
     }
-    const { status } = current.get(runId, id);
-    results.push({ symbol: row.symbol, status });
+    const { status, projection_json } = current.get(runId, id);
+    results.push({ symbol: row.symbol, status, ...(projection_json ? { projection: JSON.parse(projection_json) } : {}) });
   }
   return { status: summarizeBatchSyncStatus(results.map(r => r.status)), results };
 }

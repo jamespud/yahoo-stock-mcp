@@ -2,10 +2,10 @@
 
 import { readFileSync } from "node:fs";
 import { validateManifest } from "./services/yahoo-full.service.js";
-import { execute as executeYahooCommand, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
+import { execute as executeYahooCommand, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
-import type { Manifest, RunReport } from "./providers/yahoo-contracts.js";
-import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
+import type { Manifest } from "./providers/yahoo-contracts.js";
+import { syncAll, syncOne, summarizeBatchSyncStatus, syncSectors, type IntradayInterval } from "./services/sync.service.js";
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
 import { openDatabase } from "./storage/database.js";
@@ -90,7 +90,7 @@ Examples:
 const SCHEDULE_HELP = `Run explicit bounded foreground Yahoo scheduling slices.
 
 Usage:
-  ${NAME} schedule --manifest <path> --max-requests N | --max-bytes B [--cycles N]
+  ${NAME} schedule --manifest <path> --max-requests N | --max-bytes B [--cycles N] [--dry-run]
 
 Continuous scheduling requires an explicit market or universe scope and at
 least one budget ceiling. Server startup never starts a scheduler.`;
@@ -247,6 +247,10 @@ function parseArgs(args: string[]): SyncArgs {
       opts.intraday = iv as IntradayInterval;
     } else if (cmd === "sync") throw new Error("unknown sync option: " + a);
   }
+  if (cmd === "schedule" && !opts.help) {
+    const allowed = new Set(["--manifest", "--max-requests", "--max-bytes", "--cycles", "--sqlite", "--dry-run"]);
+    for (const key of seen) if (!allowed.has(key)) throw new Error("unknown schedule option: " + key);
+  }
   if (cmd === "sync" && !opts.help) {
     if (opts.full && opts.incremental) {
       throw new Error("--full and --incremental are mutually exclusive");
@@ -394,7 +398,9 @@ async function main() {
         process.exitCode = 1;
         return;
       }
-      const last = await schedule(raw, {maxRequests,maxBytes}, cycles);
+      const last = dryRun
+        ? await executeYahooCommand(raw, {maxRequests, maxBytes, dryRun: true, scheduledPreview: true})
+        : await schedule(raw, {maxRequests,maxBytes}, cycles);
       console.log(JSON.stringify(last, null, 2));
       process.exitCode = last?.exitCode ?? 1;
       break;
@@ -525,20 +531,31 @@ async function main() {
         break;
       }
       const budgeted = maxRequests !== undefined || maxBytes !== undefined;
-      const printReport = async (report: RunReport) => {
-        const compatibility = await syncCompatibility(report, budgeted);
-        console.log(JSON.stringify({ ...report, compatibility }, null, 2));
-        if (report.tasks.failed || !["success", "skipped"].includes(compatibility.status)) process.exitCode = 1;
-        else if (report.status !== "success") process.exitCode = ["limited", "paused"].includes(report.status) ? 2 : 1;
+      const printReport = async (executed: CommandResult, compact: string[] = []) => {
+        const reports = executed.reports ?? (executed.report ? [executed.report] : []);
+        const phases = [];
+        for (const report of reports) phases.push(await syncCompatibility(report, budgeted));
+        const results = phases.flatMap(phase => phase.results);
+        // A mixed --all may also contain compact-only targets. They have no
+        // archive child, so only refresh them once, outside an explicit budget.
+        if (!budgeted && !reports.some(r => r.status === "paused")) {
+          for (const ticker of compact) {
+            const {status} = await syncOne(ticker, {full, intraday});
+            results.push({symbol:ticker, status});
+          }
+        }
+        const compatibility = results.length
+          ? {status: summarizeBatchSyncStatus(results.map(r => r.status)), results}
+          : phases[0];
+        const failed = results.some(result => result.status === "failed");
+        const limited = !failed && results.some(result => result.status === "partial") && executed.exitCode === 0;
+        const exitCode = failed ? 1 : limited ? 2 : executed.exitCode;
+        const status = failed ? "failed" : limited ? "limited" : executed.status;
+        console.log(JSON.stringify({ ...executed, compatibility, exitCode, status }, null, 2));
+        process.exitCode = exitCode;
       };
       if (resume) {
-        const executed = await executeYahooCommand({ resume }, { maxRequests, maxBytes });
-        if (!executed.report || executed.parts.length > 1) {
-          console.log(JSON.stringify(executed, null, 2));
-          process.exitCode = executed.exitCode;
-        } else {
-          await printReport((executed.report ?? executed) as RunReport);
-        }
+        await printReport(await executeYahooCommand({ resume }, { maxRequests, maxBytes }));
         break;
       }
       if (!manifest && !all && !symbol && !universe && !market) {
@@ -564,19 +581,20 @@ async function main() {
         if (streamSeconds !== undefined) input.streamSeconds = streamSeconds;
         const validated = validateManifest(input);
         if (dryRun) {
-          console.log(JSON.stringify(await executeYahooCommand(validated, { dryRun: true }), null, 2));
+          const result = await executeYahooCommand(validated, { dryRun: true });
+          console.log(JSON.stringify(result, null, 2));
+          process.exitCode = result.exitCode;
           break;
         }
         const executed = await executeYahooCommand(validated, {
-          onCreated: id => rememberSelection(targets, { id, full, intraday }),
+          onCreated: async (id, scope) => {
+            const selected = targets.filter(t => scope.symbols?.some(s => s.toUpperCase() === t.yahooSymbol.toUpperCase()));
+            // Explicit outputs own their projection. Never queue a hidden second one.
+            await rememberSelection(selected, validated.outputs || validated.maxRequests || validated.maxBytes
+              ? undefined : { id, full, intraday });
+          },
         });
-        if (!executed.report || executed.parts.length > 1) {
-          console.log(JSON.stringify(executed, null, 2));
-          process.exitCode = executed.exitCode;
-        } else {
-          const report = (executed.report ?? executed) as RunReport;
-          await printReport(report);
-        }
+        await printReport(executed, all ? targets.filter(t => t.mode === "compact").map(t => t.symbol) : []);
         break;
       }
       if (strategy) throw new Error("--strategy requires Yahoo all mode");

@@ -3,8 +3,10 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { resolveTargets } from "../services/yahoo-sync-mode.js";
 import { execute as executeYahooCommand, probe as probeYahooCommand } from "../services/yahoo-command.js";
-import { checkWarehouse, buildWarehouse, queryWarehouse } from "../quant/warehouse.js";
-import { syncOne, syncSectors } from "../services/sync.service.js";
+import { buildSlice } from "../services/yahoo-output-job.js";
+import { checkWarehouse, queryWarehouse } from "../quant/warehouse.js";
+import { refreshStock } from "../services/yahoo-stock-refresh.js";
+import { syncSectors } from "../services/sync.service.js";
 import {
   catalogForQuery,
   planYahooFull,
@@ -464,7 +466,7 @@ server.tool(
 
 server.tool(
   "sync_stock",
-  "Sync a stock from providers into the local SQLite database. full = complete history from 2000; incremental = only new data.",
+  "Refresh one stock from archived Yahoo responses and independent Investing data. Resume a paused refresh with sync_yahoo using resumeId.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     mode: z.enum(["incremental", "full"]).default("incremental"),
@@ -472,8 +474,7 @@ server.tool(
   },
   async ({ symbol, mode, intraday }) =>
     guard(async () => {
-      const r = await syncOne(symbol, { full: mode === "full", intraday: intraday ?? null });
-      return { synced: symbol, mode, syncedIntraday: intraday ?? null, ...r };
+      return refreshStock(symbol, mode, intraday, { timeBudgetMs: 20_000 });
     })
 );
 
@@ -627,10 +628,10 @@ server.tool(
     request: z.record(z.unknown()).optional(),
   },
   async ({ operation, inputId, jobId, generationId, request }) => guard(async () => {
-    if (operation === "check") return { available: await checkWarehouse() };
+    if (operation === "check") return { available: await checkWarehouse(AbortSignal.timeout(20_000)) };
     if (operation === "build") {
       if (!inputId) throw new Error("inputId is required for build");
-      return buildWarehouse(inputId, jobId);
+      return buildSlice(inputId, jobId, AbortSignal.timeout(20_000));
     }
     if (!generationId) throw new Error("generationId is required for query");
     return queryWarehouse(generationId, request ?? {});

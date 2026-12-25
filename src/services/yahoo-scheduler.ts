@@ -32,10 +32,8 @@ export function choose(jobs: Job[], slot: number, nowMs: number): Job | null {
   const eligible = jobs.filter((job) => job.dueAt <= nowMs && (job.until === undefined || job.until > nowMs));
   if (!eligible.length) return null;
   if (slot % SLOTS_PER_WORKER === 0) {
-    const background = eligible.filter((job) => job.background)
-      .sort((a, b) => a.queuedAt - b.queuedAt || a.priority - b.priority || a.layer - b.layer);
-    const backgroundIndex = Math.floor(slot / SLOTS_PER_WORKER) - 1;
-    if (background.length) return background[backgroundIndex % background.length] ?? background[0];
+    const background = oldestBackground(eligible);
+    if (background) return background;
   }
   return interactive(eligible) ?? oldestBackground(eligible);
 }
@@ -47,7 +45,7 @@ export async function tick(nowMs: number, signal?: AbortSignal, runId?: string):
   // financial and short-retention jobs out of the scheduling window.
   const rows = [0, 1, 2, 3, 4].flatMap(layer => db.prepare(
     `SELECT t.task_key,t.layer,t.dataset,t.scope_key,t.query_json,t.updated_at,r.started_at,r.manifest_json,r.retry_at_ms,
-            r.catalog_version,h.retry_at_ms host_retry_at_ms
+            r.calendar_json,h.retry_at_ms host_retry_at_ms
      FROM yahoo_tasks t JOIN yahoo_runs r ON r.id = t.run_id
      LEFT JOIN yahoo_host_retry_at h ON h.host = t.host
      LEFT JOIN yahoo_host_retry_at cooldown ON cooldown.host=t.retry_host
@@ -94,7 +92,8 @@ export async function tick(nowMs: number, signal?: AbortSignal, runId?: string):
     const slot = Number(state?.slot ?? 0) + 1;
     const job = choose(jobs, slot, nowMs);
     if (!job) return null;
-    const calendarVersion = String(rows.find((row) => String(row.task_key) === job.id)?.catalog_version ?? "unknown");
+    const calendar = JSON.parse(rows.find(row => row.task_key === job.id)?.calendar_json ?? "{}");
+    const calendarVersion = calendar.versions?.[job.market] ?? "unknown";
     db.prepare(
       `INSERT INTO yahoo_scheduler_state
        (id,slot,last_job_id,last_market,last_layer,last_priority,last_due_at,last_until,last_calendar_version,updated_at)
