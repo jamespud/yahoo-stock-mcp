@@ -107,11 +107,18 @@ export async function importV5(source: string, target: string, dryRun = false): 
     try {
       assertStable();
       checkWal(db, walBytes);
+      const legacy = all.slice(0, 7);
+      if (legacy.length !== 7 || legacy.some((m, i) => !m.version.startsWith(`000${i + 1}_`))) {
+        throw new Error("missing legacy SQLite migrations 0001–0007");
+      }
       const applied = db.prepare("SELECT version,checksum FROM schema_migrations ORDER BY version").all();
-      if (applied.length !== 7 || applied.some((r, i) => r.version !== all[i].version || r.checksum !== all[i].checksum)) {
-        throw new Error("source is not a v5 archive with valid 0001–0007 migration checksums");
+      if (!applied.length || applied.length > legacy.length ||
+          applied.some((r, i) => r.version !== legacy[i].version || r.checksum !== legacy[i].checksum)) {
+        throw new Error("source must have a contiguous migration history from 0001 through at most 0007 with valid checksums");
       }
       checkDatabase(db);
+      // Only the private copy advances to v5. Archives before 0004 lack the capture tables.
+      if (applied.length < legacy.length) conn.migrate(legacy.slice(applied.length));
       const stats = db.prepare("SELECT COUNT(*) n, SUM(length(CAST(body_text AS BLOB))) bytes FROM yahoo_captures").get()!;
       const captures = Number(stats.n);
       const leaves = Number(db.prepare("SELECT COUNT(*) n FROM yahoo_leaves").get()!.n);
@@ -125,7 +132,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
       if (space.bavail * space.bsize < estimatedBytes - bytes) throw new Error("insufficient space for offline import");
       const cut = all.findIndex((m) => m.version === "0014_retire_yahoo_leaves");
       if (cut < 0) throw new Error("missing leaf retirement migration");
-      conn.migrate(all.slice(0, cut));
+      conn.migrate(all.slice(legacy.length, cut));
       const keys = db.prepare("SELECT run_id,id FROM yahoo_captures ORDER BY run_id,fetched_at,id").all();
       const getCapture = db.prepare(`SELECT c.*,t.dataset AS task_dataset FROM yahoo_captures c
         LEFT JOIN yahoo_tasks t ON t.run_id=c.run_id AND t.task_key=c.task_key
