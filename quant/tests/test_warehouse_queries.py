@@ -1,3 +1,4 @@
+import json
 import sqlite3
 
 import pytest
@@ -39,6 +40,28 @@ def _db():
         """
     )
     return db
+
+
+def test_daily_conflict_checked_after_visibility_before_pagination():
+    db = _db()
+    for key, volume, available in [("1", 100, 2), ("2", 100, 2), ("3", 101, 3)]:
+        row = {"symbol": "Z", "date": "2025-01-02", "closed": True, "close": 10, "volume": volume,
+               "observedAt": 2, "availableAt": available, "captureId": key}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','daily','US','2025-01',?,?)",
+                   (key, json.dumps(row)))
+    assert [r["symbol"] for r in query(db, "g1", {"query": "daily", "asOfMs": 2})["rows"]] == ["A", "Z"]
+    with pytest.raises(ValueError, match="Conflicting Yahoo revisions"):
+        query(db, "g1", {"query": "daily", "asOfMs": 3, "limit": 1})
+
+
+def test_daily_observations_respect_partition_market_and_verification():
+    db = _db()
+    for key, market, close, verified in [("a", "HK", 25, True), ("b", "US", 30, False)]:
+        row = {"symbol": "A", "date": "2025-01-02", "closed": True, "close": close,
+               "observedAt": 1, "availableAt": 1, "verified": verified}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','daily',?,'2025-01',?,?)",
+                   (market, key, json.dumps(row)))
+    assert sorted(r["close"] for r in query(db, "g1", {"query": "daily"})["rows"]) == [10, 25]
 
 
 def test_four_queries_respect_evidence():

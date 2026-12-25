@@ -19,6 +19,16 @@ ALLOWED_KEYS = {
     "query", "kind", "dataset", "market", "fromMs", "toMs", "asOfMs", "symbols",
     "cursor", "limit", "expectedCount", "requireLatest",
 }
+_DAILY_VALUES = ("open", "high", "low", "close", "volume", "adjustedClose", "currency", "adjustment")
+_DAILY_CONFLICT = "Conflicting Yahoo revisions at the same observation time"
+
+
+def check_daily_observation(seen: dict, row: dict, partition_market: str = "") -> None:
+    """Allow repeated evidence, but never break a value tie by capture ID or availability."""
+    key = (row.get("market", partition_market), row["symbol"], row["date"], row.get("observedAt", row.get("availableAt")))
+    values = tuple(row.get(field) for field in _DAILY_VALUES)
+    if seen.setdefault(key, values) != values:
+        raise ValueError(_DAILY_CONFLICT)
 
 
 def _sqlite_row_matches(kind: str, row: dict[str, Any], request: dict[str, Any], partition_market: str = "") -> bool:
@@ -38,7 +48,12 @@ def _sqlite_row_matches(kind: str, row: dict[str, Any], request: dict[str, Any],
     if request.get("asOfMs") is not None:
         if available_at is None or int(available_at) > int(request["asOfMs"]):
             return False
-    if kind == "daily" and row.get("closed") is not True:
+        observed_at = row.get("observedAt", available_at)
+        if observed_at is None or int(observed_at) > int(request["asOfMs"]):
+            return False
+    if kind == "daily" and (row.get("closed") is not True or row.get("interval", "1d") != "1d"
+                            or row.get("verified") is False or row.get("evidence", "observed") != "observed"
+                            or (row.get("close") or 0) <= 0):
         return False
     if kind == "financials" and (row.get("verified") is not True or row.get("conflicted") is True):
         return False
@@ -247,14 +262,28 @@ def _duckdb_query(
                 params.append(int(as_of))
             elif kind != "news":
                 where.append("FALSE")
+            if "observedAt" in columns:
+                where.append("observedAt <= ?")
+                params.append(int(as_of))
+        if kind in {"daily", "financials"}:
+            where.append("availableAt IS NOT NULL" if "availableAt" in columns else "FALSE")
+            if "observedAt" in columns:
+                where.append("observedAt IS NOT NULL")
         if kind == "daily":
-            if "closed" in columns:
-                where.append("closed IS TRUE")
-            if "close" in columns:
-                where.append("close > 0")
-        if kind == "financials":
+            where.append("closed IS TRUE AND close > 0" if {"closed", "close"} <= columns else "FALSE")
             if "verified" in columns:
-                where.append("verified IS TRUE")
+                where.append("verified IS NOT FALSE")
+            if "conflicted" in columns:
+                where.append("conflicted IS NOT TRUE")
+            if "evidence" in columns:
+                where.append("evidence = 'observed'")
+            if "interval" in columns:
+                where.append("\"interval\" = '1d'")
+            if "close_ms" in columns:
+                where.append("close_ms <= observedAt AND close_ms <= availableAt"
+                             if {"observedAt", "availableAt"} <= columns else "FALSE")
+        if kind == "financials":
+            where.append("verified IS TRUE" if "verified" in columns else "FALSE")
             if "conflicted" in columns:
                 where.append("(conflicted IS NULL OR conflicted IS FALSE)")
         if kind == "members" and as_of is not None and "validUntil" in columns:
@@ -263,7 +292,40 @@ def _duckdb_query(
         base_sql = " AND ".join(base_where) if base_where else "TRUE"
         where_sql = " AND ".join(where) if where else "TRUE"
         expiry_column = "expiration" if "expiration" in columns else ("expiry" if "expiry" in columns else None)
-        if kind == "options" and expiry_column and {"symbol", "contract"}.issubset(columns):
+        if kind in {"daily", "financials"}:
+            # Rank only after the as-of and quality filters. A later revision
+            # must never displace the last known good value at an earlier time.
+            keys = (["market", "symbol", "date"] if kind == "daily" else
+                    ["market", "symbol", "source", "sourcePath", "field", "periodEnd",
+                     "periodType", "unit", "currency", "valueBasis"])
+            if kind == "financials" and "identity" in columns:
+                keys = ["market", "symbol", "source", "identity"]
+            business_key = ", ".join(f'"{k}"' for k in keys if k in columns)
+            rank = ", ".join(f'"{k}" DESC' for k in
+                             ("observedAt", "availableAt", "revision", "captureId", "rowKey") if k in columns)
+            eligible = (f"(SELECT * FROM {relation} WHERE {where_sql} "
+                        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {business_key} ORDER BY {rank}) = 1)")
+            base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
+            if kind == "daily" and "close" in columns and "availableAt" in columns:
+                # Count sessions and check every visible observation before the
+                # window function can hide a conflict (including on later pages).
+                clock = "observedAt" if "observedAt" in columns else "availableAt"
+                values = ", ".join(f'"{k}"' for k in _DAILY_VALUES if k in columns)
+                total, conflict = con.execute(
+                    f"""SELECT COUNT(DISTINCT ROW({business_key})), BOOL_OR(variants > 1)
+                        FROM (SELECT {business_key}, COUNT(DISTINCT ROW({values})) AS variants
+                              FROM {relation} WHERE {where_sql}
+                              GROUP BY {business_key}, "{clock}")""", params,
+                ).fetchone()
+                if conflict:
+                    raise ValueError(_DAILY_CONFLICT)
+            else:
+                total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
+            rows = con.execute(
+                f"SELECT * FROM {eligible} ORDER BY {business_key} LIMIT ? OFFSET ?",
+                [*params, limit, cursor],
+            ).fetchall()
+        elif kind == "options" and expiry_column and {"symbol", "contract"}.issubset(columns):
             order_columns = [name for name in ("observedAt", "availableAt", "rowKey") if name in columns]
             order_sql = ", ".join(f"{name} DESC" for name in order_columns) or "symbol DESC"
             projected = ", ".join(f'"{name}"' for name in sorted(columns))
@@ -288,9 +350,10 @@ def _duckdb_query(
             baseline = eligible_relation(base_sql)
             total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
             base_total = int(con.execute(f"SELECT COUNT(*) FROM {baseline}", base_params).fetchone()[0])
-            order_column = "rowKey" if "rowKey" in columns else ("symbol" if "symbol" in columns else "1")
+            # Each cursor page runs in a fresh worker. Order by the complete
+            # contract key so parallel window scans cannot reshuffle ties.
             rows = con.execute(
-                f"SELECT * FROM {eligible} ORDER BY {order_column} LIMIT ? OFFSET ?",
+                f"SELECT * FROM {eligible} ORDER BY symbol, {expiry_column}, contract LIMIT ? OFFSET ?",
                 [*params, limit, cursor],
             ).fetchall()
         else:
@@ -325,15 +388,37 @@ def _duckdb_query(
 
 
 def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, request: dict[str, Any], limit: int, cursor: int, through: int) -> dict[str, Any]:
-    rows = conn.execute(
+    raw_rows = conn.execute(
         "SELECT row_json,market FROM yahoo_partition_rows WHERE generation_id = ? AND dataset = ? ORDER BY row_key",
         (generation_id, QUERY_DATASETS[kind]),
     ).fetchall()
-    decoded_all = [json.loads(row[0]) for row in rows]
-    decoded = [
-        row for row, partition_market in ((json.loads(item[0]), str(item[1])) for item in rows)
-        if _sqlite_row_matches(kind, row, request, partition_market)
-    ]
+    matches = []
+    for raw, market in raw_rows:
+        row = json.loads(raw)
+        if _sqlite_row_matches(kind, row, request, market):
+            matches.append((row, market))
+    decoded = [row for row, _ in matches]
+    if kind in {"daily", "financials"}:
+        if kind == "financials":
+            from .partitions import _mark_conflicts
+            _mark_conflicts(decoded)
+        versions = {}
+        observations = {}
+        for row, partition_market in matches:
+            if row.get("conflicted"):
+                continue
+            if kind == "daily":
+                check_daily_observation(observations, row, partition_market)
+                key = (row.get("market", partition_market), row["symbol"], row["date"])
+            else:
+                key = (row.get("market", ""), row["symbol"])
+                key += tuple(str(row.get(k) or "") for k in (
+                    "source", "identity", "sourcePath", "field", "periodEnd", "periodType", "unit", "currency", "valueBasis",
+                ))
+            rank = (row.get("observedAt") or row.get("availableAt") or 0, row.get("availableAt") or 0)
+            if key not in versions or rank > versions[key][0]:
+                versions[key] = (rank, row)
+        decoded = [versions[key][1] for key in sorted(versions)]
     if kind == "options":
         latest: dict[tuple[str, str, str], dict[str, Any]] = {}
         for row in decoded:
@@ -375,7 +460,7 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
         "through": through,
         "rows": page,
         "gaps": gaps,
-        "excludedCount": max(0, len(decoded_all) - len(decoded)),
+        "excludedCount": max(0, len(raw_rows) - len(decoded)),
         "missingCount": missing,
         "sourceVersions": ["yahoo-archive-v6"],
         "nextCursor": next_cursor,

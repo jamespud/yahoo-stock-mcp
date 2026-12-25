@@ -3,7 +3,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,18 +22,42 @@ def input_id_for(
     versions: list[dict[str, Any]] | None = None,
     standard: list[dict[str, Any]] | None = None,
 ) -> str:
+    return _manifest_id(library_id, through, schema, objects, members, quality, versions, standard)
+
+
+# Original Node v1 writers used en-US localeCompare. For the printable ASCII
+# identifiers in those archives, punctuation precedes digits, then letters,
+# with case compared only after all primary weights (lowercase first).
+_LEGACY_ORDER = """ _-,;:!?.'"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"""
+_LEGACY_WEIGHTS = str.maketrans({ch: i for i, ch in enumerate(_LEGACY_ORDER)})
+
+
+def _legacy_key(value: str) -> tuple[str, tuple[bool, ...]]:
+    if not value.isascii() or not value.isprintable():
+        raise ValueError("input manifest id mismatch: unsupported legacy collation")
+    return value.lower().translate(_LEGACY_WEIGHTS), tuple(ch.isupper() for ch in value)
+
+
+def _manifest_id(library_id, through, schema, objects, members, quality, versions, standard, *, legacy=False) -> str:
+    # Canonical ordering is independent of locale, including when several
+    # runs have the same per-run commit index and capture ID.
+    text = _legacy_key if legacy else str
     payload = {
         "libraryId": library_id,
         "through": through,
         "schema": schema,
-        "objects": sorted(objects, key=lambda item: (int(item["seq"]), str(item["captureId"]))),
-        "members": sorted(members or [], key=lambda item: (str(item.get("market", "")), str(item.get("id", "")))),
-        "quality": sorted(quality or [], key=lambda item: (
-            str(item.get("runId", "")), str(item.get("symbol", "")), str(item.get("seriesKey", "")),
+        "objects": sorted(objects, key=lambda item: (
+            int(item["seq"]), text(item["captureId"]), "" if legacy else item["runId"],
         )),
-        "versions": sorted(versions or [], key=lambda item: str(item.get("id", ""))),
+        "members": sorted(members or [], key=lambda item: (
+            text(item["market"]), text(item["id"]), "" if legacy else item.get("versionId", ""),
+        )),
+        "quality": sorted(quality or [], key=lambda item: (
+            text(item["runId"]), text(item["symbol"]), text(item["seriesKey"]),
+        )),
+        "versions": sorted(versions or [], key=lambda item: text(item["id"])),
         "standard": sorted(standard or [], key=lambda item: (
-            str(item.get("runId", "")), int(item.get("instrumentId", 0)),
+            text(item["runId"]), int(item["instrumentId"]),
         )),
     }
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()[:32]
@@ -127,9 +150,16 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
     quality = read_refs("quality_json")
     versions = read_refs("versions_json")
     standard = read_refs("standard_json")
-    expected = input_id_for(str(raw["library_id"]), through, schema, objects, members, quality, versions, standard)
-    if expected != input_id:
-        raise ValueError(f"input manifest id mismatch: {input_id}")
+    args = (str(raw["library_id"]), through, schema, objects, members, quality, versions, standard)
+    if input_id_for(*args) != input_id:
+        # Legacy v1 used stable sort, so exact (seq, captureId) ties were
+        # ordered by the run list passed to freezeInput. Only the comparator
+        # changes here: every field and every reference is still hashed.
+        run_order = {run_id: index for index, run_id in enumerate(run_ids)}
+        original = sorted(objects, key=lambda obj: run_order.get(obj["runId"], len(run_ids)))
+        if _manifest_id(library_id, through, schema, original, members, quality, versions, standard,
+                        legacy=True) != input_id:
+            raise ValueError(f"input manifest id mismatch: {input_id}")
     for obj in objects:
         if obj["seq"] <= 0:
             raise ValueError("input object sequence must be positive")

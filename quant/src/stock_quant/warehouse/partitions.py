@@ -8,9 +8,11 @@ import os
 import re
 import shutil
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from .inputs import open_input, verify_object
 
@@ -41,13 +43,23 @@ def _iso_ms(value: str | None) -> int | None:
     if not value:
         return None
     try:
-        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+        observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return int(observed.timestamp() * 1000) if observed.tzinfo else None
     except ValueError:
         return None
 
 
 def _safe(value: str) -> str:
-    return SAFE_SEGMENT_RE.sub("_", value.strip()) or "unknown"
+    if not value or value in {".", ".."} or SAFE_SEGMENT_RE.search(value):
+        raise ValueError("unsafe partition key")
+    return value
+
+
+def _validate_job_id(value: str) -> None:
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", value)
+            or value.endswith(".") or value.lower() == "latest"
+            or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", value)):
+        raise ValueError("invalid warehouse job id")
 
 
 def _market(meta: dict[str, Any], symbol: str, scope: str, query: dict[str, Any]) -> str:
@@ -93,77 +105,160 @@ def _record(dataset: str, market: str, period: str, row_key: str, row: dict[str,
     }
 
 
+MARKET_CALENDARS = {"US": "XNYS", "HK": "XHKG", "JP": "XTKS", "UK": "XLON",
+                    "CA": "XTSE", "AU": "XASX", "DE": "XFRA", "KR": "XKRX", "CN": "XSHG"}
+EXCHANGE_MARKETS = {
+    "NMS": "US", "NYQ": "US", "NGM": "US", "NCM": "US", "ASE": "US", "PCX": "US",
+    "NASDAQ": "US", "NYSE": "US", "XNAS": "US", "HKG": "HK", "JPX": "JP", "TYO": "JP",
+    "LSE": "UK", "TOR": "CA", "ASX": "AU", "GER": "DE", "KSC": "KR", "SHH": "CN",
+    **{name: market for market, name in MARKET_CALENDARS.items()},
+}
+
+
+@lru_cache(maxsize=64)
+def _sessions(name: str, year: int):
+    from ..calendar import generate_calendar
+
+    try:
+        schedule = generate_calendar(calendar_name=name, exchange=name, start_date=date(year, 1, 1),
+                                     end_date=date(year, 12, 31))
+    except (ValueError, OverflowError):
+        return None, {}
+    return schedule.timezone, {session.date: session.intervals for session in schedule.sessions}
+
+
+def _daily_bounds(dt: datetime, name: str | None, zone: str | None):
+    if not name:
+        return dt.date(), None, None, None
+    timezone_name, sessions = _sessions(name, dt.year)
+    if not timezone_name or (zone and zone != timezone_name):
+        return dt.date(), None, None, None
+    # Some archives use UTC midnight as a date label instead of an open timestamp.
+    day = dt.date() if dt.time() == time.min else dt.astimezone(ZoneInfo(timezone_name)).date()
+    if day.year != dt.year:
+        _, sessions = _sessions(name, day.year)
+    intervals = sessions.get(day)
+    if not intervals:
+        return day, timezone_name, None, None
+    return day, timezone_name, intervals[0].start, intervals[-1].end
+
+
+def _session_fields(day: date, zone: str | None, start: datetime | None, end: datetime | None,
+                    calendar: str | None, observed_at: int | None) -> dict:
+    end_ms = int(end.timestamp() * 1000) if end else None
+    return {
+        "date": day.isoformat(), "period": day.isoformat()[:7],
+        "startAt": start.isoformat().replace("+00:00", "Z") if start else None,
+        "endAt": end.isoformat().replace("+00:00", "Z") if end else None,
+        "close_ms": end_ms, "timezone": zone, "calendar": calendar if end else None,
+        "closed": end_ms is not None and observed_at is not None and end_ms <= observed_at,
+    }
+
+
+def _in_window(query: dict, timestamp_ms: int) -> bool:
+    # Yahoo request bounds are UTC seconds, including an explicit epoch 0.
+    for field in ("period1", "period2"):
+        if field not in query:
+            continue
+        bound = _finite(query[field])
+        if bound is None or not bound.is_integer():
+            return False
+        limit = int(bound) * 1000
+        if field == "period1" and timestamp_ms < limit:
+            return False
+        if field == "period2" and timestamp_ms >= limit:
+            return False
+    return True
+
+
 def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
-    result = body.get("chart", {}).get("result", [{}])[0]
-    if not isinstance(result, dict):
+    chart = body.get("chart") or {}
+    results = chart.get("result")
+    if chart.get("error") or not isinstance(results, list) or not results or not isinstance(results[0], dict):
         return []
+    result = results[0]
     meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
     symbol = str(meta.get("symbol") or "").upper()
-    if not symbol and capture["scope_key"].startswith("symbol:"):
-        symbol = capture["scope_key"][7:].upper()
+    scope = capture["scope_key"]
+    if not symbol or not scope.startswith("symbol:") or scope[7:].upper() != symbol:
+        return []
     timestamps = result.get("timestamp")
     quotes = (result.get("indicators", {}).get("quote") or [{}])[0]
     if not symbol or not isinstance(timestamps, list) or not isinstance(quotes, dict):
         return []
     adj = (result.get("indicators", {}).get("adjclose") or [{}])[0].get("adjclose", [])
     query = capture["query"]
-    interval = str(query.get("interval") or "1d")
-    daily = interval in {"1d", "5d", "1wk", "1mo", "3mo"}
+    interval = str(query.get("interval") or meta.get("dataGranularity") or "")
+    granularity = meta.get("dataGranularity")
+    if granularity and granularity != interval and (interval, granularity) != ("60m", "1h"):
+        return []
+    daily = interval == "1d"
     dataset = "daily" if daily else "intraday"
     market = _market(meta, symbol, str(capture["scope_key"]), query)
+    exchange = str(meta.get("exchangeName") or "").upper()
+    if exchange:
+        market = EXCHANGE_MARKETS.get(exchange, market)
+    calendar = MARKET_CALENDARS.get(market)
+    if exchange and exchange not in EXCHANGE_MARKETS:
+        calendar = None
+    if not exchange and not (query.get("market") or query.get("region") or symbol.endswith(tuple(MARKET_BY_SUFFIX))
+                             or str(meta.get("currency") or "").upper() in MARKET_BY_CURRENCY):
+        calendar = None
     currency = str(meta.get("currency") or "USD").upper()
-    observed_at = _iso_ms(capture.get("fetched_at")) or 0
+    observed_at = _iso_ms(capture.get("fetched_at"))
     records: list[dict[str, Any]] = []
     duration_ms = {"1m": 60_000, "2m": 120_000, "5m": 300_000, "15m": 900_000,
-                   "30m": 1_800_000, "60m": 3_600_000, "1h": 3_600_000}.get(interval, 0)
+                   "30m": 1_800_000, "60m": 3_600_000, "90m": 5_400_000, "1h": 3_600_000}.get(interval, 0)
+    if not daily and not duration_ms:
+        return []
+    def point(values, index):
+        return _finite(values[index]) if isinstance(values, list) and index < len(values) else None
+
     for index, raw_ts in enumerate(timestamps):
         ts_ms = _timestamp(raw_ts)
-        if ts_ms is None:
+        if ts_ms is None or not _in_window(query, ts_ms):
             continue
-        close = _finite(quotes.get("close", [None] * (index + 1))[index] if index < len(quotes.get("close", [])) else None)
+        close = point(quotes.get("close"), index)
         if close is None or close <= 0:
             continue
-        open_value = _finite(quotes.get("open", [None] * (index + 1))[index] if index < len(quotes.get("open", [])) else None)
-        high = _finite(quotes.get("high", [None] * (index + 1))[index] if index < len(quotes.get("high", [])) else None)
-        low = _finite(quotes.get("low", [None] * (index + 1))[index] if index < len(quotes.get("low", [])) else None)
-        volume = _finite(quotes.get("volume", [None] * (index + 1))[index] if index < len(quotes.get("volume", [])) else None)
-        adjusted = _finite(adj[index]) if index < len(adj) else None
+        open_value = point(quotes.get("open"), index)
+        high = point(quotes.get("high"), index)
+        low = point(quotes.get("low"), index)
+        volume = point(quotes.get("volume"), index)
+        adjusted = point(adj, index)
         dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-        day = dt.date().isoformat()
-        start_at = dt.isoformat().replace("+00:00", "Z")
         if daily:
-            start_ms = int(datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp() * 1000)
-            end_ms = start_ms + 86_400_000
+            session_day, zone, start, end = _daily_bounds(dt, calendar, meta.get("exchangeTimezoneName"))
         else:
-            start_ms = ts_ms
-            end_ms = ts_ms + (duration_ms or 86_400_000)
-        start_iso = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        end_iso = datetime.fromtimestamp(end_ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            session_day = dt.date()
+            zone = meta.get("exchangeTimezoneName")
+            start = dt
+            end = datetime.fromtimestamp((ts_ms + duration_ms) / 1000, tz=timezone.utc)
+        session = _session_fields(session_day, zone, start, end, calendar if daily else None, observed_at)
+        complete = all(v is not None and v > 0 for v in (open_value, high, low))
+        verified = complete and session["closed"]
         row = {
+            **session,
             "symbol": symbol,
             "market": market,
-            "date": day,
-            "period": day[:7],
             "interval": interval,
             "timestampMs": ts_ms,
-            "startAt": start_iso,
-            "endAt": end_iso,
-            "open": open_value if open_value is not None else close,
-            "high": high if high is not None else close,
-            "low": low if low is not None else close,
+            "open": open_value,
+            "high": high,
+            "low": low,
             "close": close,
             "volume": int(volume) if volume is not None and volume >= 0 else None,
             "adjustedClose": adjusted,
             "currency": currency,
-            "adjustment": "split_and_dividend_adjusted" if adjusted is not None else "price_return_unadjusted",
-            "closed": end_ms <= observed_at,
+            "adjustment": "price_return_unadjusted",
+            "verified": verified,
             "observedAt": observed_at,
-            "availableAt": observed_at,
-            "evidence": "observed",
+            "availableAt": observed_at if verified else None,
+            "evidence": "observed" if verified else "none",
             "source": "yahoo",
             "sourceVersion": "yahoo-archive-v6",
         }
-        records.append(_record(dataset, market, day[:7], f"{symbol}:{ts_ms}", row))
+        records.append(_record(dataset, market, row["period"], f"{symbol}:{ts_ms}", row))
     return records
 
 
@@ -218,69 +313,151 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
     return records
 
 
+def _mark_conflicts(rows: list[dict]) -> None:
+    # A run can contain overlapping captures with slightly different fetch
+    # times. Equal-time disagreements across runs are ambiguous as well.
+    for clock in ("runId", "observedAt"):
+        groups: dict[tuple, list[dict]] = {}
+        for row in rows:
+            if row.get(clock) is None:
+                continue
+            key = (row.get("market"), row.get("source"), row["symbol"], row[clock])
+            if "field" in row:
+                key += tuple(row.get(k) for k in ("field", "periodEnd", "periodType", "currency", "unit", "valueBasis"))
+            else:
+                key += (row.get("identity"),)
+            groups.setdefault(key, []).append(row)
+        for group in groups.values():
+            if len({row["value"] for row in group}) > 1 or any(row.get("conflicted") for row in group):
+                for row in group:
+                    row["conflicted"] = True
+
+
+def _financial_history(records: list[dict], versions: list[dict]) -> list[dict]:
+    """Use only the ledger entries frozen for the series present in this input."""
+    by_entity: dict[str, list[dict]] = {}
+    for version in versions:
+        if _finite(version.get("valueText")) is not None:
+            by_entity.setdefault(version["entityKey"], []).append(version)
+    result = []
+    groups: dict[str, list[dict]] = {}
+    for record in records:
+        row = record["row"]
+        if not row["validObservation"]:
+            result.append(record)
+            continue
+        groups.setdefault(row["identity"], []).append(record)
+    for group in groups.values():
+        template = group[0]
+        history = by_entity.get(template["row"]["entityKey"], [])
+        captures = {(r["row"]["observedAt"], r["row"]["revision"]): r for r in group}
+        # An unrelated ledger entry must not upgrade an unversioned body.
+        keys = {(v.get("observedAt"), v.get("revision"), _finite(v.get("valueText"))) for v in history}
+        unmatched = [r for r in group if (r["row"]["observedAt"], r["row"]["revision"],
+                                         r["row"]["numericValue"]) not in keys]
+        if len(unmatched) == len(group):
+            result.extend(group)
+            continue
+        result.extend(unmatched)
+        for version in history:
+            value = _finite(version.get("valueText"))
+            if value is None:
+                continue
+            observed = version.get("observedAt")
+            available = version.get("availableAt")
+            flags = version.get("flags") or []
+            capture = captures.get((observed, version.get("revision")))
+            row = (capture or template)["row"]
+            conflict = "conflict" in flags or (capture is not None and value != row["numericValue"])
+            verified = (not conflict and bool(version.get("id")) and bool(version.get("revision"))
+                        and all(type(t) is int and t >= 0 for t in (observed, available))
+                        and not {"unverified", "unconfirmed"}.intersection(flags))
+            revision = {
+                **row, "observedAt": observed, "availableAt": available if verified else None,
+                "verified": verified, "evidence": "observed" if verified else "none",
+                "revision": version.get("revision"), "versionId": version.get("id"),
+                "value": version["valueText"], "numericValue": value, "conflicted": conflict,
+                "runId": row["runId"] if capture else None, "captureId": row["captureId"] if capture else None,
+            }
+            result.append({**template, "row": revision})
+    _mark_conflicts([record["row"] for record in result])
+    return result
+
+
+def _valid_series_item(field: str, item: dict, period: str) -> bool:
+    # Match readObservations / matchesDataId in yahoo-observations.ts.
+    eq = re.fullmatch(r"(EQ[A-Z0-9]+)_(\d+M|TTM)", field)
+    data_id = item.get("dataIdV2")
+    if eq:
+        return item.get("periodType") == eq[2] and data_id in (None, eq[1])
+    for prefix, expected in (("annual", "12M"), ("quarterly", "3M"), ("trailing", "TTM")):
+        if field.startswith(prefix):
+            return period == expected and (field != prefix + "TotalRevenue" or data_id in (None, "EQT07"))
+    return False
+
+
 def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
-    observed_at = _iso_ms(capture.get("fetched_at")) or 0
+    observed_at = _iso_ms(capture.get("fetched_at"))
     scope_symbol = capture["scope_key"][7:].upper() if capture["scope_key"].startswith("symbol:") else ""
-    raw_results = body.get("timeseries", {}).get("result")
-    if not isinstance(raw_results, list):
-        raw_results = []
-    records: list[dict[str, Any]] = []
-    for result in raw_results:
+    path = capture.get("path", "")
+    records = []
+    series = body.get("timeseries") or {}
+    query = capture["query"]
+    requested = set(str(query.get("type") or "").split(","))
+    for result in series.get("result") or []:
         if not isinstance(result, dict):
             continue
-        meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
-        symbol = str((meta.get("symbol") or [""])[0] if isinstance(meta.get("symbol"), list) else meta.get("symbol") or scope_symbol).upper()
-        if not symbol:
+        meta = result.get("meta") or {}
+        symbol = meta.get("symbol") or scope_symbol
+        symbol = str(symbol[0] if isinstance(symbol, list) else symbol).upper()
+        if not symbol or (scope_symbol and symbol != scope_symbol):
             continue
-        currency_meta = str((meta.get("currencyCode") or (meta.get("currencyCode") or [None])[0] if isinstance(meta.get("currencyCode"), list) else "") or "")
-        for type_name, observations in result.items():
-            if type_name == "meta" or not isinstance(observations, list):
+        currency_meta = meta.get("currencyCode") or ""
+        if isinstance(currency_meta, list):
+            currency_meta = currency_meta[0]
+        for field, observations in result.items():
+            if not isinstance(observations, list):
                 continue
             for item in observations:
                 if not isinstance(item, dict):
                     continue
                 period_end = str(item.get("asOfDate") or "")
-                if not re.match(r"^\d{4}-\d{2}-\d{2}$", period_end):
+                period_ms = _iso_ms(period_end + "T00:00:00Z")
+                if period_ms is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_end):
                     continue
-                reported = _finite((item.get("reportedValue") or {}).get("raw"))
-                restated = _finite((item.get("restatedValue") or {}).get("raw"))
-                value = restated if restated is not None else reported
-                if value is None:
-                    continue
-                value_text = str(int(value)) if float(value).is_integer() else str(value)
-                basis = "restated" if restated is not None else "reported"
-                currency = str(item.get("currencyCode") or currency_meta or "USD").upper()
-                period_type = str(item.get("periodType") or ("3M" if type_name.endswith("_3M") else "12M" if type_name.endswith("_12M") else "ANN"))
-                market = _market({"currency": currency}, symbol, str(capture["scope_key"]), capture["query"])
-                period_ms = _iso_ms(period_end + "T00:00:00Z") or 0
-                identity = (symbol, type_name, period_end, period_type, currency, basis)
-                row = {
-                    "identity": "|".join(identity),
-                    "symbol": symbol,
-                    "market": market,
-                    "field": type_name,
-                    "periodEnd": period_end,
-                    "periodType": period_type,
-                    "value": value_text,
-                    "numericValue": value,
-                    "currency": currency,
-                    "valueBasis": basis,
-                    "verified": True,
-                    "conflicted": False,
-                    "timestampMs": period_ms,
-                    "observedAt": observed_at,
-                    "availableAt": observed_at,
-                    "evidence": "observed",
-                    "source": "yahoo",
-                }
-                records.append(_record("financials", market, period_end[:7], row["identity"], row))
-    conflicts: dict[str, set[str]] = {}
-    for record in records:
-        row = record["row"]
-        conflicts.setdefault(row["identity"], set()).add(row["value"])
-    for record in records:
-        if len(conflicts.get(record["row"]["identity"], set())) > 1:
-            record["row"]["conflicted"] = True
+                currency = str(item.get("currencyCode") or currency_meta or "").upper()
+                unit = str(item.get("unit") or "")
+                default_period = next((period for prefix, period in (
+                    ("annual", "12M"), ("quarterly", "3M"), ("trailing", "TTM")
+                ) if field.startswith(prefix)), field.split("_")[-1])
+                period = str(item.get("periodType") or default_period)
+                market = _market({"currency": currency}, symbol, capture["scope_key"], capture["query"])
+                for basis in ("restated", "reported"):
+                    raw = item.get(basis + "Value")
+                    value = _finite(raw.get("raw")) if isinstance(raw, dict) else None
+                    if value is None:
+                        continue
+                    value_text = str(int(value)) if value.is_integer() else str(value)
+                    entity = "|".join((symbol, path, field, period_end, period, currency, basis))
+                    identity = entity + "|" + unit
+                    valid = (not series.get("error") and capture.get("task_status") in (None, "complete")
+                             and observed_at is not None and bool(path) and bool(capture.get("digest"))
+                             and meta.get("symbol") == [symbol] and symbol == scope_symbol
+                             and field in requested and isinstance(meta.get("type"), list) and field in meta["type"]
+                             and _valid_series_item(field, item, period) and _in_window(query, period_ms))
+                    # A raw observation, even if structurally valid, has no
+                    # verified availability until joined to the frozen ledger.
+                    row = {
+                        "identity": identity, "symbol": symbol, "market": market, "field": field,
+                        "periodEnd": period_end, "periodType": period, "unit": unit, "currency": currency,
+                        "value": value_text, "numericValue": value, "valueBasis": basis,
+                        "validObservation": valid, "verified": False, "conflicted": False, "timestampMs": period_ms,
+                        "observedAt": observed_at, "availableAt": None, "entityKey": entity,
+                        "evidence": "none", "source": "yahoo",
+                        "sourcePath": path, "runId": capture.get("run_id"), "captureId": capture.get("capture_id"),
+                        "revision": capture.get("digest"),
+                    }
+                    records.append(_record("financials", market, period_end[:7], identity, row))
     return records
 
 
@@ -337,6 +514,7 @@ def _members(
                 "first_seen": item.get("firstSeen"),
                 "valid_until": item.get("validUntil"),
                 "created_at": item.get("observedAt"),
+                "available_at": item.get("availableAt"),
             }
             for item in frozen
             if isinstance(item, dict)
@@ -368,7 +546,8 @@ def _members(
         ]
     for member in source:
         first_seen = int(member["first_seen"] or 0)
-        observed_at = _iso_ms(str(member.get("created_at") or "")) or first_seen
+        observed_at = member["created_at"] if frozen is not None else _iso_ms(member["created_at"])
+        available_at = member.get("available_at", observed_at)
         row = {
             "id": str(member.get("id") or ""),
             "symbol": str(member.get("symbol") or "").upper(),
@@ -379,8 +558,8 @@ def _members(
             "validUntil": int(member["valid_until"]) if member.get("valid_until") is not None else None,
             "timestampMs": first_seen,
             "observedAt": observed_at,
-            "availableAt": observed_at,
-            "evidence": "observed",
+            "availableAt": available_at,
+            "evidence": "observed" if observed_at is not None and available_at is not None else "none",
             "source": "yahoo",
             "versionId": str(member.get("version_id") or ""),
         }
@@ -405,9 +584,18 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             raise ValueError(f"input manifest not found: {input_id}")
         manifest = open_input(conn, str(row[0]), input_id)
     records: list[dict[str, Any]] = []
+    financials = []
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(yahoo_captures)")}
+    path_column = "path" if "path" in columns else "''"
+    # Legacy imports may have no task table or task row. A known failed
+    # task, however, must never be promoted just because HTTP returned 200.
+    task_status = "NULL"
+    if "task_key" in columns and conn.execute("PRAGMA table_info(yahoo_tasks)").fetchone():
+        task_status = """(SELECT t.status FROM yahoo_tasks t
+                          WHERE t.run_id = yahoo_captures.run_id AND t.task_key = yahoo_captures.task_key)"""
     for obj in manifest["objects"]:
         capture_row = conn.execute(
-            """SELECT run_id,id,dataset,scope_key,variant,http_status,fetched_at,query_json
+            f"""SELECT run_id,id,dataset,scope_key,variant,http_status,fetched_at,query_json,{path_column},{task_status}
                FROM yahoo_captures WHERE run_id = ? AND id = ?""",
             (obj["runId"], obj["captureId"]),
         ).fetchone()
@@ -415,6 +603,8 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             raise ValueError(f"capture metadata missing: {obj['runId']}/{obj['captureId']}")
         status = int(capture_row[5] or 0)
         if status < 200 or status >= 300:
+            continue
+        if capture_row[2] == "chart" and capture_row[9] not in (None, "complete"):
             continue
         path = verify_object(conn, obj["digest"])
         body = _json_object(gzip.decompress(path.read_bytes()).decode("utf-8"))
@@ -429,6 +619,8 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             "http_status": status,
             "fetched_at": str(capture_row[6]),
             "query": _json_object(str(capture_row[7] or "{}")) or {},
+            "path": str(capture_row[8]),
+            "task_status": capture_row[9],
             "digest": obj["digest"],
         }
         dataset = capture["dataset"]
@@ -437,38 +629,156 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
         elif dataset == "options":
             records.extend(_extract_options(capture, body))
         elif dataset in {"series", "statements"}:
-            records.extend(_extract_financials(capture, body))
+            financials.extend(_extract_financials(capture, body))
         elif dataset in {"search", "news"}:
             records.extend(_extract_news(capture, body))
+    records.extend(_financial_history(financials, manifest.get("versions", [])))
     records.extend(_members(conn, manifest["runIds"], manifest.get("members")))
     return records
 
 
-def _parent_manifest(conn: sqlite3.Connection, parent_id: str | None) -> dict[str, Any]:
-    if not parent_id:
-        return {}
-    try:
-        row = conn.execute(
-            "SELECT manifest_json FROM yahoo_warehouse_manifests WHERE generation_id = ?",
-            (parent_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return {}
+def _parent_manifest(conn: sqlite3.Connection, parent_id: str, library_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT manifest_json,manifest_digest,root_path FROM yahoo_warehouse_manifests WHERE generation_id = ?",
+        (parent_id,),
+    ).fetchone()
     if row is None:
-        return {}
-    try:
-        parsed = json.loads(str(row[0]))
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        raise ValueError("parent warehouse manifest missing")
+    parent = json.loads(row[0])
+    if (parent.get("id") != parent_id or parent.get("libraryId") != library_id
+            or parent.get("rootPath") != row[2] or parent.get("schema") != 1):
+        raise ValueError("parent warehouse manifest identity mismatch")
+    lines = sorted(f"{p['dataset']}/{p['market']}/{p['period']}:{p['digest']}" for p in parent["partitions"])
+    if parent["digest"] != row[1] or hashlib.sha256("\n".join(lines).encode()).hexdigest() != row[1]:
+        raise ValueError("parent warehouse manifest digest mismatch")
+    return parent
+
+
+def _parent_bytes(parent: dict, part: dict, relative: Path) -> bytes:
+    root = Path(parent["rootPath"]).resolve()
+    path = root / relative
+    if (part["format"] != "parquet" or part["relativePath"] != relative.as_posix()
+            or path.resolve() != path or not path.is_file()):
+        raise ValueError(f"parent partition unsafe or missing: {relative}")
+    data = path.read_bytes()
+    if len(data) != part["bytes"] or hashlib.sha256(data).hexdigest() != part["digest"]:
+        raise ValueError(f"parent partition is corrupt: {relative}")
+    return data
+
+
+def _canonical(row: Any) -> str:
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]) -> set[str]:
+    # Older builders fabricated OHLC values and treated capture time as
+    # financial availability. Replay the frozen ancestry once, since these
+    # fields cannot be repaired from the projected values alone.
+    rebuild = set()
+    for part in parent.get("partitions", []):
+        dataset = part["dataset"]
+        fields = json.loads(part["schema"])
+        if dataset == "financials" and "validObservation" not in fields:
+            rebuild.add(dataset)
+        if dataset in {"daily", "intraday"} and "verified" not in fields and (
+            dataset == "intraday" or "close_ms" in fields or "adjustment" in fields
+        ):
+            rebuild.update(("daily", "intraday"))
+    if not rebuild:
+        return rebuild
+    visited, inputs = set(), set()
+    while parent:
+        if parent["id"] in visited:
+            raise ValueError("cyclic warehouse ancestry")
+        visited.add(parent["id"])
+        input_id = parent["inputId"]
+        if input_id not in inputs:
+            frozen = open_input(conn, parent["libraryId"], input_id)
+            extracted.extend(r for r in extract_records(conn, input_id, frozen) if r["dataset"] in rebuild)
+            inputs.add(input_id)
+        if not parent.get("parentId"):
+            break
+        parent = _parent_manifest(conn, parent["parentId"], parent["libraryId"])
+    return rebuild
+
+
+def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: set[str]) -> list[dict]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parents = {(p["dataset"], p["market"], p["period"]): p for p in parent.get("partitions", [])}
+    if len(parents) != len(parent.get("partitions", [])):
+        raise ValueError("duplicate parent partition")
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for record in extracted:
+        key = (record["dataset"], record["market"], record["period"])
+        groups.setdefault(key, []).append(record["row"])
+    partitions = []
+    for key in sorted(groups.keys() | parents.keys()):
+        dataset, market, period = key
+        relative = Path("partitions") / _safe(dataset) / _safe(market) / f"{_safe(period)}.parquet"
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = parents.get(key)
+        data = _parent_bytes(parent, part, relative) if part else None
+        if dataset in rebuild:
+            if key not in groups:
+                continue
+            part = data = None
+        upgrade_daily = dataset == "daily" and part and "close_ms" not in json.loads(part["schema"])
+        if key in groups or upgrade_daily:
+            # Each input can cover only a subset of this business month. Keep
+            # every observation, collapsing only exact replays of the same row.
+            rows = groups.get(key, [])
+            if data is not None:
+                previous = pq.read_table(pa.BufferReader(data)).to_pylist()
+                if upgrade_daily:
+                    # Older builders classified weekly/monthly bars as daily
+                    # and used UTC midnight as the close. Re-evaluate the
+                    # archived trading date before combining schema versions.
+                    previous = [row for row in previous if row.get("interval") == "1d"]
+                    calendar = MARKET_CALENDARS.get(market)
+                    for row in previous:
+                        label = datetime.fromisoformat(row["date"]).replace(tzinfo=timezone.utc)
+                        bounds = _daily_bounds(label, calendar, None)
+                        row.update(_session_fields(*bounds, calendar, row.get("observedAt")))
+                        # A calendar alone cannot establish the provenance
+                        # of prices from a minimal legacy projection.
+                        row.update(verified=False, availableAt=None, evidence="none")
+                rows.extend(previous)
+            if not rows:
+                continue
+            if dataset == "financials":
+                _mark_conflicts(rows)
+            unique = {_canonical(row): row for row in rows}
+            ordered = sorted(unique)
+            rows = [unique[k] for k in ordered]
+            source_digest = hashlib.sha256(("[" + ",".join(ordered) + "]").encode()).hexdigest()
+            if not part or part.get("sourceDigest") != source_digest:
+                # Include fields added after an older parent was written.
+                names = sorted({name for row in rows for name in row})
+                table = pa.table({name: [row.get(name) for row in rows] for name in names})
+                pq.write_table(table, target, compression="zstd")
+                data = target.read_bytes()
+                partitions.append({
+                    "dataset": dataset, "market": market, "period": period, "rows": len(rows),
+                    "bytes": len(data), "digest": hashlib.sha256(data).hexdigest(),
+                    "format": "parquet", "relativePath": relative.as_posix(),
+                    "schema": json.dumps({field.name: str(field.type) for field in table.schema}, sort_keys=True),
+                    "sourceDigest": source_digest, "reused": False,
+                })
+                continue
+        assert data is not None and part is not None
+        target.write_bytes(data)
+        partitions.append({**part, "reused": True})
+    return partitions
 
 
 def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None, parent_id: str | None = None) -> dict[str, Any]:
-    """Build immutable Parquet files from a frozen input into a staging root.
-
-    Partitions whose source rows are unchanged from the parent generation are
-    copied and verified instead of rebuilt.
-    """
+    """Merge frozen observations with a verified parent in a private staging directory."""
+    _validate_job_id(job_id)
+    if parent_id is not None:
+        _validate_job_id(parent_id)
     db_path = os.environ.get("YAHOO_STOCK_MCP_SQLITE_PATH")
     own_conn = conn is None
     if own_conn:
@@ -481,136 +791,33 @@ def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None, pa
         if manifest_row is None:
             raise ValueError(f"input manifest not found: {input_id}")
         frozen = open_input(conn, str(manifest_row[0]), input_id)
-        parent = _parent_manifest(conn, parent_id)
-        parent_root = Path(str(parent.get("rootPath") or "")) if parent.get("rootPath") else None
-        parent_parts = {
-            (str(item.get("dataset")), str(item.get("market")), str(item.get("period"))): item
-            for item in parent.get("partitions", [])
-            if isinstance(item, dict)
-        }
+        parent = _parent_manifest(conn, parent_id, frozen["libraryId"]) if parent_id else {}
         extracted = extract_records(conn, input_id, frozen)
-        if db_path is None:
-            db_path = conn.execute("PRAGMA database_list").fetchone()[2]
-        root = _warehouse_root(str(db_path)) / ".staging" / _safe(job_id)
-        root.mkdir(parents=True, exist_ok=False)
+        rebuild = _replay_legacy(conn, parent, extracted)
+        db_path = db_path or conn.execute("PRAGMA database_list").fetchone()[2]
+        staging = _warehouse_root(str(db_path)) / ".staging"
+        if staging.is_symlink() or staging.resolve() != staging:
+            raise ValueError("unsafe warehouse staging directory")
+        root = staging / job_id
+        root.mkdir(mode=0o700, parents=True, exist_ok=False)
+        owned = root.stat()
         try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError as exc:
-            raise RuntimeError("warehouse extra requires pyarrow") from exc
-        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        for record in extracted:
-            key = (str(record["dataset"]), str(record["market"]).upper(), str(record["period"]))
-            groups.setdefault(key, []).append(record)
-        partitions: list[dict[str, Any]] = []
-        digest_lines: list[str] = []
-        for (dataset, market, period), items in sorted(groups.items()):
-            items.sort(key=lambda item: str(item["rowKey"]))
-            rows = [item["row"] for item in items]
-            source_digest = hashlib.sha256(
-                json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
-            relative = Path("partitions") / _safe(dataset) / _safe(market) / f"{_safe(period)}.parquet"
-            target = root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            reused = False
-            parent_part = parent_parts.get((dataset, market, period))
-            if (
-                parent_root is not None
-                and parent_part
-                and parent_part.get("sourceDigest") == source_digest
-                and parent_part.get("format") == "parquet"
-            ):
-                source_path = (parent_root / str(parent_part.get("relativePath") or "")).resolve()
-                if parent_root.resolve() in source_path.parents and source_path.is_file():
-                    source_data = source_path.read_bytes()
-                    if (
-                        hashlib.sha256(source_data).hexdigest() == parent_part.get("digest")
-                        and len(source_data) == int(parent_part.get("bytes", -1))
-                    ):
-                        shutil.copyfile(source_path, target)
-                        reused = True
-            if not reused:
-                table = pa.Table.from_pylist(rows)
-                pq.write_table(table, target, compression="zstd")
-            data = target.read_bytes()
-            digest = hashlib.sha256(data).hexdigest()
-            schema = json.dumps({k: str(v) for k, v in json.loads(str(parent_part.get("schema", "{}"))).items()}, sort_keys=True) if reused and parent_part else None
-            if schema is None or schema == "{}":
-                table = pa.Table.from_pylist(rows)
-                schema = json.dumps({field.name: str(field.type) for field in table.schema}, sort_keys=True)
-            partitions.append({
-                "dataset": dataset,
-                "market": market,
-                "period": period,
-                "rows": len(rows),
-                "bytes": len(data),
-                "digest": digest,
-                "format": "parquet",
-                "relativePath": relative.as_posix(),
-                "schema": schema,
-                "sourceDigest": source_digest,
-                "reused": reused,
-            })
-            digest_lines.append(f"{dataset}/{market}/{period}:{digest}")
-        # Carry forward every unaffected parent partition. A child input often
-        # contains only the newly revised scope; dropping the rest would make
-        # the new generation silently lose older markets and periods.
-        for (dataset, market, period), parent_part in sorted(parent_parts.items()):
-            if (dataset, market, period) in groups:
-                continue
-            if parent_root is None or parent_part.get("format") != "parquet":
-                raise ValueError(f"parent partition is unavailable: {dataset}/{market}/{period}")
-            relative = Path(str(parent_part.get("relativePath") or ""))
-            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
-                raise ValueError(f"parent partition path is unsafe: {relative}")
-            source_path = (parent_root / relative).resolve()
-            if parent_root.resolve() not in source_path.parents or not source_path.is_file():
-                raise ValueError(f"parent partition is missing: {relative}")
-            source_data = source_path.read_bytes()
-            if (
-                hashlib.sha256(source_data).hexdigest() != parent_part.get("digest")
-                or len(source_data) != int(parent_part.get("bytes", -1))
-            ):
-                raise ValueError(f"parent partition is corrupt: {relative}")
-            target = (root / relative).resolve()
-            if root.resolve() not in target.parents:
-                raise ValueError(f"parent partition escapes staging root: {relative}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target)
-            digest = hashlib.sha256(target.read_bytes()).hexdigest()
-            partitions.append({
-                "dataset": dataset,
-                "market": market,
-                "period": period,
-                "rows": int(parent_part.get("rows", 0)),
-                "bytes": len(source_data),
-                "digest": digest,
-                "format": "parquet",
-                "relativePath": relative.as_posix(),
-                "schema": str(parent_part.get("schema") or "{}"),
-                "sourceDigest": parent_part.get("sourceDigest"),
-                "reused": True,
-            })
-            digest_lines.append(f"{dataset}/{market}/{period}:{digest}")
-        manifest_digest = hashlib.sha256("\n".join(sorted(digest_lines)).encode("utf-8")).hexdigest()
-        manifest = {
-            "id": job_id,
-            "inputId": input_id,
-            "libraryId": frozen["libraryId"],
-            "through": frozen["through"],
-            "parentId": parent_id,
-            "schema": 1,
-            "stagingRoot": str(root),
-            "digest": manifest_digest,
-            "state": "staged",
-            "partitions": partitions,
-        }
-        (root / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        return manifest
+            partitions = _write_partitions(root, parent, extracted, rebuild)
+            lines = sorted(f"{p['dataset']}/{p['market']}/{p['period']}:{p['digest']}" for p in partitions)
+            manifest = {
+                "id": job_id, "inputId": input_id, "libraryId": frozen["libraryId"],
+                "through": frozen["through"], "parentId": parent_id, "schema": 1,
+                "stagingRoot": str(root), "digest": hashlib.sha256("\n".join(lines).encode()).hexdigest(),
+                "state": "staged", "partitions": partitions,
+            }
+            (root / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+            )
+            return manifest
+        except BaseException:
+            if root.resolve() == root and root.exists() and os.path.samestat(owned, root.stat()):
+                shutil.rmtree(root)
+            raise
     finally:
         if own_conn and conn is not None:
             conn.close()

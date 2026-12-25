@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
-import { checkWarehouse, buildWarehouse, queryWarehouse } from "../src/quant/warehouse.js";
-import { freezeInput } from "../src/storage/yahoo-input.js";
+import { checkWarehouse, buildWarehouse, queryWarehouse, runWorker } from "../src/quant/warehouse.js";
+import { freezeInput, inputIdFor } from "../src/storage/yahoo-input.js";
+import { recordVersion } from "../src/services/yahoo-quality.js";
 import { stageObject } from "../src/storage/yahoo-objects.js";
 import type { Capture } from "../src/providers/yahoo-contracts.js";
 
@@ -37,21 +38,29 @@ function makeCapture(id: string, dataset: string, scopeKey: string, variant: str
   };
 }
 
-test("required_analytics_is_preflighted", async (t) => {
-  if (process.env.REQUIRE_WAREHOUSE_TESTS !== "1" && !(await checkWarehouse())) {
-    t.skip("optional warehouse runtime unavailable");
-    return;
+async function persistCaptures(db: ReturnType<typeof openDatabase>["db"], objectRoot: string, runId: string, captures: Capture[]) {
+  for (const [index, capture] of captures.entries()) {
+    const ref = await stageObject(objectRoot, capture);
+    db.prepare("INSERT OR IGNORE INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
+      .run(ref.digest, ref.bytes, ref.kind, objectRoot, new Date().toISOString());
+    db.prepare(
+      `INSERT INTO yahoo_captures
+       (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,request_body,
+        fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(runId, capture.id, capture.taskKey, capture.dataset, capture.scopeKey, capture.variant,
+      capture.method, capture.host, capture.path, JSON.stringify(capture.query), null, capture.fetchedAt,
+      capture.status, capture.contentType, capture.byteLength, capture.digest, "", "[]", 0, null);
+    db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
+      .run(runId, capture.id, ref.digest, 0, index + 1, new Date().toISOString());
   }
-  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-warehouse-"));
-  const previousDb = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
-  const previousRoot = process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT;
-  const previousPython = process.env.YAHOO_STOCK_MCP_PYTHON;
-  try {
-    const dbPath = resolve(tmp, "warehouse.db");
-    const objectRoot = resolve(tmp, "objects");
-    const warehouseRoot = resolve(tmp, "warehouse");
+}
+
+warehouseTest(
+  "required_analytics_is_preflighted",
+  async (dbPath, warehouseRoot) => {
+    const objectRoot = dbPath + "-objects";
     const conn = openDatabase(dbPath);
-    applySqliteMigrations(conn, loadSqliteMigrations());
     const db = conn.db;
     db.prepare(
       `INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
@@ -68,7 +77,7 @@ test("required_analytics_is_preflighted", async (t) => {
           puts: [{ contractSymbol: "AAPL250117P00010000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 8, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
       }),
       makeCapture("financials", "series", "symbol:AAPL", "history:annualTotalRevenue", {
-        timeseries: { result: [{ meta: { symbol: ["AAPL"], currencyCode: ["USD"] }, annualTotalRevenue: [
+        timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["annualTotalRevenue"], currencyCode: ["USD"] }, annualTotalRevenue: [
           { asOfDate: "2024-09-30", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 100 }, restatedValue: { raw: 101 } },
         ] }] },
       }, { type: "annualTotalRevenue" }),
@@ -81,21 +90,7 @@ test("required_analytics_is_preflighted", async (t) => {
         fetchedAt: "2026-12-23T00:10:00.000Z",
       },
     ];
-    for (const [index, capture] of captures.entries()) {
-      const ref = await stageObject(objectRoot, capture);
-      db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
-        .run(ref.digest, ref.bytes, ref.kind, objectRoot, new Date().toISOString());
-      db.prepare(
-        `INSERT INTO yahoo_captures
-         (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,request_body,
-          fetched_at,http_status,content_type,byte_length,digest,body_text,redacted_paths_json,dynamic,error)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-      ).run("run", capture.id, capture.taskKey, capture.dataset, capture.scopeKey, capture.variant,
-        capture.method, capture.host, capture.path, JSON.stringify(capture.query), null, capture.fetchedAt,
-        capture.status, capture.contentType, capture.byteLength, capture.digest, "", "[]", 0, null);
-      db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
-        .run("run", capture.id, ref.digest, 0, index + 1, new Date().toISOString());
-    }
+    await persistCaptures(db, objectRoot, "run", captures);
     db.prepare(
       `INSERT INTO yahoo_member_versions(id,run_id,scope_key,raw_unique,total,matched,member_complete,rank_complete,gaps_json,created_at)
        VALUES ('mv','run','universe:US',1,1,1,1,0,'[]','2026-12-23T00:00:00Z')`
@@ -104,13 +99,23 @@ test("required_analytics_is_preflighted", async (t) => {
       `INSERT INTO yahoo_members(version_id,id,symbol,market,exchange,asset,first_seen,valid_until)
        VALUES ('mv','AAPL','AAPL','US','NMS','EQUITY',1700000000000,NULL)`
     ).run();
+    const series = captures.find(c => c.id === "financials")!;
+    for (const [basis, value] of [["reported", 100], ["restated", 101]] as const) {
+      db.prepare(`INSERT INTO yahoo_observations
+        (run_id,capture_id,symbol,series_key,as_of_date,period,currency,basis,value,identity_key,is_backfill,fetched_at)
+        VALUES ('run',?,'AAPL','annualTotalRevenue','2024-09-30','12M','USD',?,?,?,0,?)`)
+        .run(series.id, basis, value, basis, series.fetchedAt);
+      recordVersion(db, {
+        entityKey: ["AAPL", series.path, "annualTotalRevenue", "2024-09-30", "12M", "USD", basis].join("|"),
+        revision: series.digest, value: String(value), observedAt: Date.parse(series.fetchedAt),
+        availableAt: Date.parse(series.fetchedAt),
+      });
+    }
     const input = freezeInput(db, ["run"]);
+    assert.equal(input.versions.length, 2);
     assert.equal(input.objects.length, 4);
     conn.close();
 
-    process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
-    process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT = warehouseRoot;
-    delete process.env.YAHOO_STOCK_MCP_PYTHON;
     assert.equal(await checkWarehouse(), true);
     const built = await buildWarehouse(input.id);
     assert.equal(built.status, "complete", built.reasons.join("; "));
@@ -121,7 +126,8 @@ test("required_analytics_is_preflighted", async (t) => {
     assert.equal((daily.rows as any[]).length, 2);
     assert.equal((daily.rows as any[])[0].close, 11);
     const financials = await queryWarehouse(built.id, { ...common, query: "financials" });
-    assert.equal((financials.rows as any[])[0].value, "101");
+    assert.deepEqual((financials.rows as any[]).map(row => [row.valueBasis, row.value]).sort(),
+      [["reported", "100"], ["restated", "101"]]);
     const options = await queryWarehouse(built.id, { ...common, query: "options" });
     assert.equal((options.rows as any[]).length, 2);
     const laterOptions = await queryWarehouse(built.id, {
@@ -180,20 +186,238 @@ test("required_analytics_is_preflighted", async (t) => {
     writeFileSync(tamperedPath, tampered);
     await assert.rejects(queryWarehouse(built.id, { ...common, query: "daily" }), /digest mismatch/);
 
-    process.env.YAHOO_STOCK_MCP_PYTHON = resolve(tmp, "missing-python");
+    process.env.YAHOO_STOCK_MCP_PYTHON = resolve(warehouseRoot, "missing-python");
     assert.equal(await checkWarehouse(), false);
     const resumedCommitted = await buildWarehouse(input.id, built.id);
     assert.equal(resumedCommitted.status, "complete");
     const unavailable = await buildWarehouse(input.id, "new-failed-job");
     assert.equal(unavailable.status, "failed");
     assert.match(unavailable.reasons.join(" "), /runtime unavailable/);
-  } finally {
-    if (previousDb === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
-    else process.env.YAHOO_STOCK_MCP_SQLITE_PATH = previousDb;
-    if (previousRoot === undefined) delete process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT;
-    else process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT = previousRoot;
-    if (previousPython === undefined) delete process.env.YAHOO_STOCK_MCP_PYTHON;
-    else process.env.YAHOO_STOCK_MCP_PYTHON = previousPython;
-    rmSync(tmp, { recursive: true, force: true });
   }
+);
+
+function warehouseTest(name: string, run: (dbPath: string, root: string) => Promise<void>) {
+  test(name, async (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), "yahoo-v6-increment-"));
+    const dbPath = join(tmp, "test.db");
+    const root = join(tmp, "warehouse");
+    const env = { ...process.env };
+    try {
+      process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
+      process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT = root;
+      delete process.env.YAHOO_STOCK_MCP_PYTHON;
+      const conn = openDatabase(dbPath);
+      try {
+        applySqliteMigrations(conn, loadSqliteMigrations());
+      } finally {
+        conn.close();
+      }
+      if (process.env.REQUIRE_WAREHOUSE_TESTS !== "1" && !(await checkWarehouse())) {
+        t.skip("optional warehouse runtime unavailable");
+        return;
+      }
+      await run(dbPath, root);
+    } finally {
+      for (const key of ["YAHOO_STOCK_MCP_SQLITE_PATH", "YAHOO_STOCK_MCP_WAREHOUSE_ROOT", "YAHOO_STOCK_MCP_PYTHON"]) {
+        if (env[key] === undefined) delete process.env[key];
+        else process.env[key] = env[key];
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
+
+function bar(symbol: string, close: number, fetchedAt: string): Capture {
+  return {
+    ...makeCapture(symbol, "chart", "symbol:" + symbol, "history:1d", {
+      chart: { result: [{ meta: { symbol, currency: "USD", exchangeName: "NMS" }, timestamp: [1704205800],
+        indicators: { quote: [{ open: [10], high: [30], low: [9], close: [close], volume: [100] }] } }] },
+    }, { interval: "1d" }),
+    fetchedAt,
+  };
+}
+
+async function freezeRun(dbPath: string, runId: string, captures: Capture[]) {
+  const conn = openDatabase(dbPath);
+  try {
+    conn.db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES (?,'{}','test','success',?,?)`).run(runId, captures[0].fetchedAt, captures[0].fetchedAt);
+    await persistCaptures(conn.db, dbPath + "-objects", runId, captures);
+    return freezeInput(conn.db, [runId]).id;
+  } finally {
+    conn.close();
+  }
+}
+
+warehouseTest("same-month subset increments preserve both symbols and historical versions", async (dbPath) => {
+  const t1 = "2024-01-02T21:01:00Z", t2 = "2024-01-03T21:01:00Z", t3 = "2024-01-04T21:01:00Z";
+  const inputs = [
+    await freezeRun(dbPath, "initial", [bar("AAPL", 11, t1), bar("MSFT", 20, t1)]),
+    await freezeRun(dbPath, "apple", [bar("AAPL", 12, t2)]),
+    await freezeRun(dbPath, "microsoft", [bar("MSFT", 21, t3)]),
+  ];
+  for (const [i, input] of inputs.entries()) {
+    const result = await buildWarehouse(input, "gen-" + i);
+    assert.equal(result.status, "complete", result.reasons.join(" "));
+  }
+  async function prices(generation: string, at: string) {
+    const page = await queryWarehouse(generation, { query: "daily", market: "US", asOfMs: Date.parse(at) });
+    return (page.rows as any[]).map(row => [row.symbol, row.close]);
+  }
+  assert.deepEqual(await prices("gen-2", t3), [["AAPL", 12], ["MSFT", 21]]);
+  assert.deepEqual(await prices("gen-2", t2), [["AAPL", 12], ["MSFT", 20]]);
+  assert.deepEqual(await prices("gen-2", t1), [["AAPL", 11], ["MSFT", 20]]);
+  assert.deepEqual(await prices("gen-1", t3), [["AAPL", 12], ["MSFT", 20]]);
+  assert.deepEqual(await prices("gen-0", t3), [["AAPL", 11], ["MSFT", 20]]);
+});
+
+warehouseTest("unsafe job IDs cannot remove staging siblings or generations", async (_, root) => {
+  const staging = join(root, ".staging");
+  const generations = join(root, "generations");
+  for (const dir of [staging, generations]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "keep"), "untouched");
+  }
+  for (const id of [".", "..", "../other", "a/b", "a\\b", "a:b", "latest", "job.", "", "  "]) {
+    const result = await buildWarehouse("absent", id);
+    assert.equal(result.status, "failed");
+    for (const dir of [staging, generations]) assert.ok(existsSync(join(dir, "keep")), id);
+    assert.match(result.reasons.join(" "), /invalid warehouse job id/);
+    await assert.rejects(runWorker("build", id, "absent"), /invalid warehouse job id/);
+  }
+});
+
+warehouseTest("failed jobs leave pre-existing and symlinked directories alone", async (dbPath, root) => {
+  const input = await freezeRun(dbPath, "one", [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+  const staging = join(root, ".staging");
+  const other = join(root, "unrelated");
+  mkdirSync(join(staging, "occupied"), { recursive: true });
+  writeFileSync(join(staging, "occupied", "keep"), "safe");
+  assert.equal((await buildWarehouse(input, "occupied")).status, "failed");
+  assert.equal(readFileSync(join(staging, "occupied", "keep"), "utf8"), "safe");
+  mkdirSync(other);
+  symlinkSync(other, join(root, "generations"), "junction");
+  assert.equal((await buildWarehouse(input, "escape")).status, "failed");
+  assert.deepEqual(readdirSync(other), []);
+  assert.deepEqual(readdirSync(staging), ["occupied"]);
+});
+
+warehouseTest("publication rollback cleans only this job and permits retry", async (dbPath, root) => {
+  const input = await freezeRun(dbPath, "one", [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+  const previous = await buildWarehouse(input, "previous");
+  assert.equal(previous.status, "complete", previous.reasons.join(" "));
+  const writer = openDatabase(dbPath);
+  try {
+    writer.db.exec(`CREATE TRIGGER abort_publish BEFORE INSERT ON yahoo_generations
+      WHEN NEW.id='retry' BEGIN SELECT RAISE(ABORT,'forced rollback'); END`);
+  } finally {
+    writer.close();
+  }
+  const failed = await buildWarehouse(input, "retry");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.reasons.join(" "), /forced rollback/);
+  assert.deepEqual(readdirSync(join(root, "generations")), ["previous"]);
+  assert.deepEqual(readdirSync(join(root, ".staging")), []);
+  assert.equal((await queryWarehouse("latest", { query: "daily" })).generationId, "previous");
+  const recovery = openDatabase(dbPath);
+  try {
+    recovery.db.exec("DROP TRIGGER abort_publish");
+  } finally {
+    recovery.close();
+  }
+  const retry = await buildWarehouse(input, "retry");
+  assert.equal(retry.status, "complete", retry.reasons.join(" "));
+});
+
+test("input IDs use locale-independent ordering for mixed Yahoo series and tied capture keys", () => {
+  const obj = {
+    captureId: "c1", runId: "run-1", digest: createHash("sha256").update('{"ok":true}').digest("hex"),
+    seq: 1, dataset: "quote",
+  };
+  const quality = ["EQ001_12M", "EQ001A_3M", "annualAccountsPayable", "shares_out", "quarterlyRevenue"]
+    .map(seriesKey => ({
+      runId: "run-1", symbol: "AAPL", seriesKey, status: "verified", httpStatus: 200,
+      checkedAt: "2026-01-01T00:00:00Z", historyEnd: null,
+    }));
+  assert.equal(inputIdFor("lib-1", 1, [obj], [], quality), "51744a85083d75c11c219ea432ea6264");
+  const other = { ...obj, runId: "run-2" };
+  assert.equal(inputIdFor("lib-1", 1, [other, obj], [], quality.toReversed()),
+    inputIdFor("lib-1", 1, [obj, other], [], quality));
+});
+
+warehouseTest("Node freezes mixed series and tied captures for strict Python verification", async (dbPath) => {
+  const conn = openDatabase(dbPath);
+  let inputId: string;
+  try {
+    for (const run of ["run-z", "run-A"]) {
+      conn.db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+        VALUES (?,'{}','test','success','2026-01-01','2026-01-01')`).run(run);
+      await persistCaptures(conn.db, dbPath + "-objects", run, [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+      for (const key of ["EQ001_12M", "EQ001A_3M", "annualAccountsPayable", "shares_out", "季度", "𠀀", "Ｚ"]) {
+        conn.db.prepare(`INSERT INTO yahoo_field_capabilities
+          (run_id,symbol,series_key,status,checked_at,http_status) VALUES (?,'AAPL',?,'verified','2026-01-01',200)`)
+          .run(run, key);
+      }
+    }
+    inputId = freezeInput(conn.db, ["run-z", "run-A"]).id;
+    assert.equal(freezeInput(conn.db, ["run-A", "run-z"]).id, inputId);
+  } finally {
+    conn.close();
+  }
+  const result = await buildWarehouse(inputId, "mixed-series");
+  assert.equal(result.status, "complete", result.reasons.join(" "));
+  const writer = openDatabase(dbPath);
+  try {
+    writer.db.prepare("UPDATE yahoo_inputs SET quality_json = '[]' WHERE id = ?").run(inputId);
+  } finally {
+    writer.close();
+  }
+  const rejected = await buildWarehouse(inputId, "tampered-series");
+  assert.equal(rejected.status, "failed");
+  assert.match(rejected.reasons.join(" "), /input manifest id mismatch/);
+});
+
+warehouseTest("option pagination covers every contract once across the 500-row boundary", async (dbPath) => {
+  const contracts = Array.from({ length: 517 }, (_, i) => "AAPL270115C" + String(i + 1).padStart(8, "0"));
+  const input = await freezeRun(dbPath, "chain", [
+    makeCapture("chain", "options", "symbol:AAPL", "root", {
+      optionChain: { result: [{ underlyingSymbol: "AAPL", quote: { currency: "USD" }, options: [{
+        expirationDate: 1800057600,
+        calls: contracts.map((contractSymbol, i) => ({ contractSymbol, strike: i + 1, volume: 1 })).reverse(),
+      }] }] },
+    }),
+  ]);
+  const built = await buildWarehouse(input, "chain");
+  assert.equal(built.status, "complete", built.reasons.join(" "));
+  const request = { query: "options", limit: 500 };
+  const first = await queryWarehouse(built.id, request);
+  assert.ok(first.nextCursor);
+  const second = await queryWarehouse(built.id, { ...request, cursor: first.nextCursor });
+  assert.equal(second.nextCursor, null);
+  const rows = [...first.rows as any[], ...second.rows as any[]];
+  assert.equal(new Set(rows.map(row => row.contract)).size, contracts.length);
+  assert.deepEqual(rows.map(row => row.contract), contracts);
+  assert.ok(rows.every(row => row.expiryVolume === contracts.length));
+});
+
+warehouseTest("strict queries exclude incomplete bars and financials without frozen evidence", async (dbPath) => {
+  const chart = makeCapture("chart", "chart", "symbol:AAPL", "history:1d", {
+    chart: { result: [{ meta: { symbol: "AAPL", currency: "USD", dataGranularity: "1d" },
+      timestamp: [1704153600, 1704240000, 1704326400], indicators: {
+        quote: [{ open: [90, null, 93], high: [110, 111, 112], low: [80, 81, 82], close: [100, 101, 102] }],
+        adjclose: [{ adjclose: [80, 81, 82] }],
+      } }] },
+  }, { interval: "1d", period1: "1704153600", period2: "1704326400" });
+  const series = makeCapture("series", "series", "symbol:AAPL", "history:EQT07_12M", {
+    timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["EQT07_12M"] }, EQT07_12M: [
+      { asOfDate: "2024-09-30", periodType: "12M", dataIdV2: "EQT07", currencyCode: "USD", reportedValue: { raw: 100 } },
+    ] }] },
+  }, { type: "EQT07_12M" });
+  const input = await freezeRun(dbPath, "strict", [chart, series]);
+  const built = await buildWarehouse(input, "strict");
+  assert.equal(built.status, "complete", built.reasons.join(" "));
+  const daily = await queryWarehouse(built.id, { query: "daily" });
+  assert.deepEqual((daily.rows as any[]).map(row => [row.close, row.adjustedClose, row.adjustment]),
+    [[100, 80, "price_return_unadjusted"]]);
+  assert.deepEqual((await queryWarehouse(built.id, { query: "financials" })).rows, []);
 });

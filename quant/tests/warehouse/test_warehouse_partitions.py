@@ -4,9 +4,14 @@ import gzip
 import hashlib
 import json
 import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+import pytest
 
 from stock_quant.warehouse.inputs import input_id_for
-from stock_quant.warehouse.partitions import build
+from stock_quant.warehouse.partitions import _extract_chart, build, extract_records
+from stock_quant.warehouse.queries import query
 
 
 def _db(tmp_path):
@@ -18,7 +23,7 @@ def _db(tmp_path):
           schema INTEGER NOT NULL DEFAULT 1, run_ids_json TEXT NOT NULL,
           calendar_version TEXT NOT NULL, parser_version TEXT NOT NULL,
           mapping_version TEXT NOT NULL, created_at TEXT NOT NULL,
-          members_json TEXT NOT NULL DEFAULT '[]'
+          members_json TEXT NOT NULL DEFAULT '[]', versions_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE TABLE yahoo_input_objects (
           input_id TEXT NOT NULL, run_id TEXT NOT NULL, capture_id TEXT NOT NULL,
@@ -32,7 +37,7 @@ def _db(tmp_path):
         CREATE TABLE yahoo_captures (
           run_id TEXT NOT NULL, id TEXT NOT NULL, dataset TEXT NOT NULL,
           scope_key TEXT NOT NULL, variant TEXT NOT NULL, http_status INTEGER NOT NULL,
-          fetched_at TEXT NOT NULL, query_json TEXT NOT NULL, PRIMARY KEY (run_id, id)
+          fetched_at TEXT NOT NULL, query_json TEXT NOT NULL, path TEXT DEFAULT '/fixture', PRIMARY KEY (run_id, id)
         );
         CREATE TABLE yahoo_warehouse_manifests (
           generation_id TEXT PRIMARY KEY, input_id TEXT, root_path TEXT, manifest_path TEXT,
@@ -51,6 +56,16 @@ def _capture(conn, root, run_id: str, capture_id: str, symbol: str, close: float
             "indicators": {"quote": [{"open": [close - 1], "high": [close + 1], "low": [close - 2], "close": [close], "volume": [100]}]},
         }]}
     }).encode("utf-8")
+    digest = _object(conn, root, body)
+    conn.execute(
+        "INSERT INTO yahoo_captures VALUES (?,?,?,?,?,?,?,?,?)",
+        (run_id, capture_id, "chart", f"symbol:{symbol}", "history:1d", 200,
+         "2026-01-01T00:00:00Z", json.dumps({"interval": "1d"}), "/chart"),
+    )
+    return digest, len(body)
+
+
+def _object(conn, root, body):
     digest = hashlib.sha256(body).hexdigest()
     (root / "objects").mkdir(parents=True, exist_ok=True)
     (root / "objects" / f"{digest}.gz").write_bytes(gzip.compress(body))
@@ -58,19 +73,14 @@ def _capture(conn, root, run_id: str, capture_id: str, symbol: str, close: float
         "INSERT OR IGNORE INTO yahoo_objects VALUES (?,?,?,?,?)",
         (digest, len(body), "body", str(root), "2026-01-01T00:00:00Z"),
     )
-    conn.execute(
-        "INSERT INTO yahoo_captures VALUES (?,?,?,?,?,?,?,?)",
-        (run_id, capture_id, "chart", f"symbol:{symbol}", "history:1d", 200,
-         "2026-01-01T00:00:00Z", json.dumps({"interval": "1d"})),
-    )
-    return digest, len(body)
+    return digest
 
 
-def _freeze(conn, input_id: str, run_id: str, objects: list[tuple[str, str, str, int]]) -> None:
+def _freeze(conn, input_id: str, run_id: str, objects: list[tuple[str, str, str, int]], versions=None) -> None:
     conn.execute(
-        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO yahoo_inputs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (input_id, "lib-1", max(item[3] for item in objects), 1, json.dumps([run_id]),
-         "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z", "[]"),
+         "2026-12-24.v1", "2026-12-24.v1", "2026-12-24.v1", "2026-01-01T00:00:00Z", "[]", json.dumps(versions or [])),
     )
     for capture_id, digest, dataset, seq in objects:
         conn.execute(
@@ -110,3 +120,395 @@ def test_incremental_build_carries_forward_unaffected_parent_partitions(tmp_path
     assert by_market[("daily", "US", "2024-01")]["reused"] is False
     assert by_market[("daily", "JP", "2024-01")]["reused"] is True
     conn.close()
+
+
+def _chart(interval="1d", stamp="2024-07-03T13:30:00Z", fetched="2024-07-03T17:00:00Z", **meta):
+    return _extract_chart(
+        {"scope_key": "symbol:" + meta.get("symbol", "AAPL"), "query": {"interval": interval}, "fetched_at": fetched},
+        {"chart": {"result": [{
+            "meta": {"symbol": "AAPL", "currency": "USD", **meta},
+            "timestamp": [int(datetime.fromisoformat(stamp).timestamp())],
+            "indicators": {"quote": [{"open": [11], "high": [13], "low": [10], "close": [12]}]},
+        }]}},
+    )
+
+
+@pytest.mark.parametrize("interval", ["5d", "1wk", "1mo", "3mo"])
+def test_daily_excludes_other_intervals(interval):
+    assert not _chart(interval)
+    assert not _chart(dataGranularity=interval)
+
+
+def test_daily_uses_actual_session_bounds_and_observation_time():
+    row = _chart()[0]["row"]
+    assert (row["startAt"], row["endAt"]) == ("2024-07-03T13:30:00Z", "2024-07-03T17:00:00Z")
+    assert row["closed"] is True
+    assert _chart(fetched="2024-07-03T16:59:59Z")[0]["row"]["closed"] is False
+    assert _chart(stamp="2024-01-02T14:30:00Z", fetched="2024-01-02T20:59:59Z")[0]["row"]["closed"] is False
+    assert _chart(stamp="2024-01-02T14:30:00Z")[0]["row"]["endAt"] == "2024-01-02T21:00:00Z"
+    assert _chart(stamp="2024-07-03T01:30:00Z", symbol="0700.HK", currency="HKD")[0]["row"]["endAt"] == "2024-07-03T08:00:00Z"
+    assert _chart("5m")[0]["dataset"] == "intraday"
+
+
+def test_holidays_unknown_calendar_and_invalid_observation_never_close():
+    for records in (_chart(stamp="2024-07-04T13:30:00Z", fetched="2024-07-07T00:00:00Z"),
+                    _chart(currency="XYZ", fetched="2024-07-07T00:00:00Z"),
+                    _chart(exchangeName="UNKNOWN", fetched="2024-07-07T00:00:00Z"),
+                    _chart(fetched="invalid")):
+        assert not any(item["row"]["closed"] for item in records)
+
+
+def _one_input(conn, tmp_path):
+    digest, _ = _capture(conn, tmp_path, "r", "c", "AAPL", 12)
+    objects = [{"captureId": "c", "runId": "r", "digest": digest, "seq": 1, "dataset": "chart"}]
+    input_id = input_id_for("lib-1", 1, 1, objects)
+    _freeze(conn, input_id, "r", [("c", digest, "chart", 1)])
+    return input_id
+
+
+@pytest.mark.parametrize("job", [".", "..", "../escape", "a/b", "bad:id", "latest", "x.", ""])
+def test_worker_rejects_unsafe_job_ids_before_staging(tmp_path, monkeypatch, job):
+    root = tmp_path / "warehouse"
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(root))
+    conn = _db(tmp_path)
+    with pytest.raises(ValueError, match="invalid warehouse job id"):
+        build(job, _one_input(conn, tmp_path), conn)
+    assert not root.exists()
+
+
+def test_worker_rejects_staging_symlink(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (tmp_path / ".staging").symlink_to(outside, target_is_directory=True)
+    conn = _db(tmp_path)
+    with pytest.raises(ValueError, match="staging"):
+        build("job", _one_input(conn, tmp_path), conn)
+    assert not list(outside.iterdir())
+
+
+def _register(conn, manifest):
+    root = Path(manifest["stagingRoot"])
+    conn.execute("CREATE TABLE IF NOT EXISTS yahoo_generations(id TEXT PRIMARY KEY,input_id TEXT,through INTEGER)")
+    conn.execute("INSERT INTO yahoo_generations VALUES (?,?,?)",
+                 (manifest["id"], manifest["inputId"], manifest["through"]))
+    conn.execute(
+        "INSERT INTO yahoo_warehouse_manifests VALUES (?,?,?,?,?,?,?,?)",
+        (manifest["id"], manifest["inputId"], str(root), str(root / "manifest.json"),
+         json.dumps({**manifest, "rootPath": str(root)}), manifest["digest"], 1, "2026-01-01T00:00:00Z"),
+    )
+
+
+def test_corrupt_touched_parent_fails_and_only_cleans_owned_staging(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    input_id = _one_input(conn, tmp_path)
+    first = build("first", input_id, conn)
+    _register(conn, first)
+    parent_file = Path(first["stagingRoot"]) / first["partitions"][0]["relativePath"]
+    parent_file.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="corrupt|mismatch"):
+        build("child", input_id, conn, "first")
+    assert parent_file.read_bytes() == b"corrupt"
+    assert not (tmp_path / ".staging" / "child").exists()
+
+
+def _financial_input(conn, tmp_path, run, observations, versions=None, *, item=None, query_changes=None):
+    objects = []
+    request = {"type": "EQT07_12M", "period1": "0", "period2": "1704067200", **(query_changes or {})}
+    for seq, (stamp, value) in enumerate(observations, 1):
+        capture_id = f"c{seq}"
+        body = json.dumps({"timeseries": {"result": [{
+            "meta": {"symbol": ["AAPL"], "type": ["EQT07_12M"], "currencyCode": ["USD"]},
+            "EQT07_12M": [{"asOfDate": "2023-12-31", "periodType": "12M", "currencyCode": "USD",
+                           "restatedValue": {"raw": value}, "dataIdV2": "EQT07", **(item or {})}],
+        }]}}).encode()
+        new_digest = _object(conn, tmp_path, body)
+        conn.execute("INSERT INTO yahoo_captures VALUES (?,?,?,?,?,?,?,?,?)",
+                     (run, capture_id, "series", "symbol:AAPL", "series", 200, stamp, json.dumps(request), "/fixture"))
+        objects.append({"captureId": capture_id, "runId": run, "digest": new_digest, "seq": seq, "dataset": "series"})
+    if versions is None:
+        versions = []
+        for obj, (stamp, value) in zip(objects, observations):
+            observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+            versions.append({
+                "id": run + obj["captureId"], "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+                "revision": obj["digest"], "observedAt": observed, "availableAt": observed,
+                "valueText": str(value), "flags": [],
+            })
+    elif versions:
+        versions[0]["revision"] = objects[0]["digest"]
+    input_id = input_id_for("lib-1", len(objects), 1, objects, versions=versions)
+    _freeze(conn, input_id, run, [(r["captureId"], r["digest"], "series", r["seq"]) for r in objects], versions)
+    return input_id
+
+
+def test_financial_revisions_survive_increment_conflict_and_late_arrival(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    dates = [f"2024-01-0{i}T21:00:00Z" for i in range(1, 6)]
+    parent = None
+    for run, observations in [
+        ("old", [(dates[0], 100)]), ("new", [(dates[2], 110)]),
+        ("late", [(dates[1], 105)]), ("conflict", [(dates[3], 120), (dates[4], 130)]),
+    ]:
+        input_id = _financial_input(conn, tmp_path, run, observations)
+        _register(conn, build(run, input_id, conn, parent))
+        parent = run
+    for stamp, expected in zip(dates, ["100", "105", "110", "110", "110"]):
+        result = query(conn, "conflict", {"query": "financials", "asOfMs": int(datetime.fromisoformat(stamp).timestamp()*1000)})
+        assert [row["value"] for row in result["rows"]] == [expected]
+    assert all(item["row"]["conflicted"] for item in extract_records(conn, input_id))
+
+
+def test_financial_frozen_version_overrides_raw_capture_availability(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamp = "2024-01-02T21:00:00Z"
+    observed = int(datetime.fromisoformat(stamp).timestamp()*1000)
+    version = {"id": "v1", "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+               "observedAt": observed, "availableAt": observed + 1000,
+               "valueText": "100", "flags": []}
+    frozen = _financial_input(conn, tmp_path, "r", [(stamp, 100)], [version])
+    _register(conn, build("delayed", frozen, conn))
+    assert not query(conn, "delayed", {"query": "financials", "asOfMs": observed})["rows"]
+    assert query(conn, "delayed", {"query": "financials", "asOfMs": observed + 1000})["rows"][0]["value"] == "100"
+
+
+@pytest.mark.parametrize("flags,available", [(["unverified"], 1), (["conflict"], 1), ([], None)])
+def test_financial_flags_and_missing_availability_are_not_verified(tmp_path, monkeypatch, flags, available):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamp = "2024-01-02T21:00:00Z"
+    observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    version = {"id": "v1", "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+               "observedAt": observed, "availableAt": available, "valueText": "100", "flags": flags}
+    frozen = _financial_input(conn, tmp_path, "r", [(stamp, 100)], [version])
+    _register(conn, build("g1", frozen, conn))
+    assert not query(conn, "g1", {"query": "financials", "asOfMs": observed})["rows"]
+
+
+def test_frozen_member_availability_is_not_backdated_to_first_seen():
+    member = {"id": "a", "symbol": "AAPL", "market": "US", "firstSeen": 10,
+              "observedAt": 20, "availableAt": 30, "versionId": "mv"}
+    records = extract_records(sqlite3.connect(":memory:"), "id", {"runIds": [], "objects": [], "members": [member]})
+    assert (records[0]["row"]["observedAt"], records[0]["row"]["availableAt"]) == (20, 30)
+
+
+def test_conflicting_financial_snapshots_cannot_win_a_tie(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamp = "2024-01-02T21:00:00Z"
+    first = _financial_input(conn, tmp_path, "one", [(stamp, 100)])
+    _register(conn, build("one", first, conn))
+    second = _financial_input(conn, tmp_path, "two", [(stamp, 101)])
+    _register(conn, build("two", second, conn, "one"))
+    assert not query(conn, "two", {"query": "financials"})["rows"]
+    assert query(conn, "one", {"query": "financials"})["rows"][0]["value"] == "100"
+
+
+def test_sqlite_fallback_filters_intervals_and_selects_only_visible_revision():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE yahoo_generations(id,input_id,through);
+        INSERT INTO yahoo_generations VALUES ('g','i',1);
+        CREATE TABLE yahoo_partition_rows(generation_id,dataset,market,row_key,row_json);
+    """)
+    rows = [
+        ("daily", {"date": "2024-01-03", "interval": "1wk", "close": 9, "closed": True}),
+        ("daily", {"date": "2024-01-03", "interval": "1d", "close": 10, "closed": True}),
+        ("daily", {"date": "2024-01-03", "interval": "1d", "close": 11, "closed": True}),
+        ("financials", {"identity": "a", "value": "10", "verified": True}),
+        ("financials", {"identity": "a", "value": "11", "verified": True}),
+        ("financials", {"identity": "a", "value": "12", "verified": True, "observedAt": 7}),
+    ]
+    for index, (kind, row) in enumerate(rows, 1):
+        data = {"symbol": "AAPL", "availableAt": index, "observedAt": index, **row}
+        conn.execute("INSERT INTO yahoo_partition_rows VALUES ('g',?,'US',?,?)", (kind, index, json.dumps(data)))
+    assert [r["close"] for r in query(conn, "g", {"query": "daily", "asOfMs": 6})["rows"]] == [11]
+    assert [r["value"] for r in query(conn, "g", {"query": "financials", "asOfMs": 6})["rows"]] == ["11"]
+
+
+def test_financial_frozen_history_and_future_version_are_not_replaced_by_latest_body(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamp = "2024-01-03T21:00:00Z"
+    observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    versions = [
+        {"id": version, "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+         "revision": version, "observedAt": at, "availableAt": at + 100, "valueText": value, "flags": []}
+        for version, at, value in [("a", observed, "110"), ("b", observed - 1000, "100"), ("c", observed + 1000, "120")]
+    ]
+    frozen = _financial_input(conn, tmp_path, "r", [(stamp, 110)], versions)
+    _register(conn, build("g1", frozen, conn))
+    for cutoff, expected in [(observed, "100"), (observed + 100, "110"), (observed + 1100, "120")]:
+        rows = query(conn, "g1", {"query": "financials", "asOfMs": cutoff})["rows"]
+        assert [row["value"] for row in rows] == [expected]
+
+
+def test_ninety_minute_bars_stay_intraday():
+    bar = _chart("90m")[0]
+    assert bar["dataset"] == "intraday"
+    assert bar["row"]["endAt"] == "2024-07-03T15:00:00Z"
+
+
+def test_increment_keeps_legacy_daily_rows_but_rechecks_calendar_and_granularity(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    frozen = _one_input(conn, tmp_path)
+    parent = build("original", frozen, conn)
+    part = parent["partitions"][0]
+    path = Path(parent["stagingRoot"]) / part["relativePath"]
+    # A pre-fix partition used UTC midnight bounds and carried weekly bars.
+    legacy = {"symbol": "MSFT", "market": "US", "date": "2024-01-02", "timestampMs": 1704153600000,
+              "availableAt": 1704229200000, "observedAt": 1704229200000, "closed": False, "close": 23.0}
+    table = pa.Table.from_pylist([{**legacy, "interval": "1d"}, {**legacy, "interval": "1wk", "closed": True}])
+    pq.write_table(table, path)
+    part.update(rows=2, schema=json.dumps({f.name: str(f.type) for f in table.schema}),
+                bytes=path.stat().st_size, digest=hashlib.sha256(path.read_bytes()).hexdigest(), sourceDigest=None)
+    parent["digest"] = hashlib.sha256(f"daily/US/2024-01:{part['digest']}".encode()).hexdigest()
+    _register(conn, parent)
+    child = build("increment", frozen, conn, "original")
+    _register(conn, child)
+    assert child["partitions"][0]["rows"] == 2
+    rows = pq.read_table(Path(child["stagingRoot"]) / child["partitions"][0]["relativePath"]).to_pylist()
+    raw = next(r for r in rows if r["symbol"] == "MSFT")
+    assert raw["closed"] and raw["interval"] == "1d" and raw["close"] == 23
+    assert raw["verified"] is False and raw["availableAt"] is None and raw["evidence"] == "none"
+    assert [(r["symbol"], r["interval"]) for r in query(conn, "increment", {"query": "daily"})["rows"]] == [
+        ("AAPL", "1d"),
+    ]
+
+
+def test_fallback_financial_conflicts_do_not_hide_unrelated_fields():
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE yahoo_generations(id,input_id,through);
+        INSERT INTO yahoo_generations VALUES ('g','i',1);
+        CREATE TABLE yahoo_partition_rows(generation_id,dataset,market,row_key,row_json);
+    """)
+    for key, value in [("revenue", "10"), ("revenue", "11"), ("earnings", "5")]:
+        data = {"symbol": "AAPL", "identity": key, "value": value, "observedAt": 1, "availableAt": 1, "verified": True}
+        conn.execute("INSERT INTO yahoo_partition_rows VALUES ('g','financials','US',?,?)", (key, json.dumps(data)))
+    rows = query(conn, "g", {"query": "financials", "asOfMs": 1})["rows"]
+    assert [(row["identity"], row["value"]) for row in rows] == [("earnings", "5")]
+
+
+def _two_bars(symbol="AAPL", **quote_fields):
+    quote = {"open": [90, 91], "high": [105, 106], "low": [85, 86], "close": [100, 101], **quote_fields}
+    return {"chart": {"result": [{
+        "meta": {"symbol": symbol, "currency": "USD", "dataGranularity": "1d"},
+        "timestamp": [1704153600, 1704240000],
+        "indicators": {"quote": [quote], "adjclose": [{"adjclose": [80, 81]}]},
+    }]}}
+
+
+def _request(**params):
+    return {"scope_key": "symbol:AAPL", "query": {"interval": "1d", **params},
+            "fetched_at": "2024-01-05T00:00:00Z"}
+
+
+def test_chart_requires_matching_symbol_and_half_open_request_window():
+    capture = _request(period1="1704153600", period2="1704240000")
+    assert [r["row"]["close"] for r in _extract_chart(capture, _two_bars())] == [100]
+    assert not _extract_chart(capture, _two_bars("MSFT"))
+    assert not _extract_chart(capture, _two_bars(""))
+    assert not _extract_chart(_request(period1="bad"), _two_bars())
+    assert not _extract_chart(_request(period1=1704240001), _two_bars())
+
+
+def test_failed_chart_task_cannot_publish_successful_http_capture(tmp_path):
+    conn = _db(tmp_path)
+    frozen = _one_input(conn, tmp_path)
+    conn.executescript("""
+        ALTER TABLE yahoo_captures ADD COLUMN task_key TEXT DEFAULT 'chart';
+        CREATE TABLE yahoo_tasks(run_id TEXT,task_key TEXT,status TEXT);
+        INSERT INTO yahoo_tasks VALUES ('r','chart','failed'),('other','chart','complete');
+    """)
+    assert not extract_records(conn, frozen)
+    conn.execute("UPDATE yahoo_tasks SET status='complete' WHERE run_id='r'")
+    assert len(extract_records(conn, frozen)) == 1
+
+
+def test_adjusted_close_does_not_relabel_or_fill_raw_prices():
+    row = _extract_chart(_request(), _two_bars())[0]["row"]
+    assert (row["close"], row["adjustedClose"], row["adjustment"]) == (100, 80, "price_return_unadjusted")
+    incomplete = _extract_chart(_request(), _two_bars(open=[], low=[None], high=[]))[0]["row"]
+    assert [incomplete[k] for k in ("open", "high", "low", "close", "adjustedClose")] == [None, None, None, 100, 80]
+    assert incomplete["verified"] is False and incomplete["availableAt"] is None
+    missing_time = _extract_chart({**_request(), "fetched_at": ""}, _two_bars())[0]["row"]
+    assert missing_time["close"] == 100 and missing_time["verified"] is False
+    assert missing_time["availableAt"] is None and missing_time["evidence"] == "none"
+
+
+def test_hourly_alias_preserves_requested_interval():
+    records = _chart("60m", dataGranularity="1h")
+    assert len(records) == 1
+    assert records[0]["dataset"] == "intraday"
+    assert records[0]["row"]["interval"] == "60m"
+    assert records[0]["row"]["endAt"] == "2024-07-03T14:30:00Z"
+    assert not _chart("30m", dataGranularity="1h")
+
+
+@pytest.mark.parametrize("item,request_changes,versions", [
+    ({}, {}, []),
+    ({"periodType": "3M"}, {}, None),
+    ({"dataIdV2": "EQ2CG"}, {}, None),
+    ({}, {"period2": 1703980800}, None),
+    ({}, {"period1": 1703980801}, None),
+    ({}, {"type": "EQ2CG_12M"}, None),
+])
+def test_invalid_or_unversioned_financials_remain_raw_only(tmp_path, monkeypatch, item, request_changes, versions):
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    frozen = _financial_input(conn, tmp_path, "r", [("2024-01-02T21:00:00Z", 100)], versions,
+                              item=item, query_changes=request_changes)
+    generation = build("raw", frozen, conn)
+    _register(conn, generation)
+    rows = pq.read_table(Path(generation["stagingRoot"]) / generation["partitions"][0]["relativePath"]).to_pylist()
+    assert len(rows) == 1 and rows[0]["value"] == "100"
+    assert rows[0]["verified"] is False and rows[0]["evidence"] == "none"
+    assert rows[0]["availableAt"] is None
+    assert not query(conn, "raw", {"query": "financials"})["rows"]
+
+
+def test_null_ledger_value_does_not_erase_captured_number(tmp_path):
+    conn = _db(tmp_path)
+    stamp = "2024-01-02T21:00:00Z"
+    observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    version = {"id": "v1", "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+               "observedAt": observed, "availableAt": observed, "valueText": None, "flags": []}
+    frozen = _financial_input(conn, tmp_path, "r", [(stamp, 100)], [version])
+    rows = [r["row"] for r in extract_records(conn, frozen)]
+    assert [(row["value"], row["verified"]) for row in rows] == [("100", False)]
+
+
+def test_increment_rechecks_pre_fix_financial_evidence_from_frozen_input(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    frozen = _financial_input(conn, tmp_path, "financial", [("2024-01-02T21:00:00Z", 100)], [])
+    parent = build("original", frozen, conn)
+    part = parent["partitions"][0]
+    path = Path(parent["stagingRoot"]) / part["relativePath"]
+    row = pq.read_table(path).to_pylist()[0]
+    row.pop("validObservation", None)
+    row.update(verified=True, evidence="observed", availableAt=row["observedAt"])
+    table = pa.Table.from_pylist([row])
+    pq.write_table(table, path)
+    part.update(schema=json.dumps({f.name: str(f.type) for f in table.schema}),
+                bytes=path.stat().st_size, digest=hashlib.sha256(path.read_bytes()).hexdigest(), sourceDigest=None)
+    parent["digest"] = hashlib.sha256(f"financials/US/2023-12:{part['digest']}".encode()).hexdigest()
+    _register(conn, parent)
+    child = build("increment", _one_input(conn, tmp_path), conn, "original")
+    _register(conn, child)
+    assert not query(conn, "increment", {"query": "financials"})["rows"]
+    assert query(conn, "increment", {"query": "financials"})["excludedCount"] == 1
+    assert pq.read_table(path).to_pylist()[0]["verified"] is True

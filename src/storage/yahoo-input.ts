@@ -69,6 +69,13 @@ export interface InputManifest {
   watermarks?: Array<{ scopeKey: string; dataset: string; through: number }>;
 }
 
+// SQLite BINARY and Python's Unicode scalar ordering agree on valid UTF-8.
+// localeCompare depends on the host locale and even orders "_" differently.
+function compareText(left: string, right: string): number {
+  if (left === right) return 0;
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
+}
+
 export function inputIdFor(
   libraryId: string,
   through: number,
@@ -82,11 +89,11 @@ export function inputIdFor(
     libraryId,
     through,
     schema: 1,
-    objects: [...refs].sort((a, b) => a.seq - b.seq || a.captureId.localeCompare(b.captureId)),
-    members: [...members].sort((a, b) => a.market.localeCompare(b.market) || a.id.localeCompare(b.id)),
-    quality: [...quality].sort((a, b) => a.runId.localeCompare(b.runId) || a.symbol.localeCompare(b.symbol) || a.seriesKey.localeCompare(b.seriesKey)),
-    versions: [...versions].sort((a, b) => a.id.localeCompare(b.id)),
-    standard: [...standard].sort((a, b) => a.runId.localeCompare(b.runId) || a.instrumentId - b.instrumentId),
+    objects: [...refs].sort((a, b) => a.seq - b.seq || compareText(a.captureId, b.captureId) || compareText(a.runId, b.runId)),
+    members: [...members].sort((a, b) => compareText(a.market, b.market) || compareText(a.id, b.id) || compareText(a.versionId, b.versionId)),
+    quality: [...quality].sort((a, b) => compareText(a.runId, b.runId) || compareText(a.symbol, b.symbol) || compareText(a.seriesKey, b.seriesKey)),
+    versions: [...versions].sort((a, b) => compareText(a.id, b.id)),
+    standard: [...standard].sort((a, b) => compareText(a.runId, b.runId) || a.instrumentId - b.instrumentId),
   };
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
@@ -229,7 +236,7 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
     quality,
     versions,
     standard,
-    watermarks: [...watermarks.values()].sort((a, b) => a.scopeKey.localeCompare(b.scopeKey) || a.dataset.localeCompare(b.dataset)),
+    watermarks: [...watermarks.values()].sort((a, b) => compareText(a.scopeKey, b.scopeKey) || compareText(a.dataset, b.dataset)),
   };
   withSqliteTransaction(db, () => {
     db.prepare(
