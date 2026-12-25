@@ -39,7 +39,7 @@ class YahooStockAdapter:
                 if request.yahoo_v6.reader != "sqlite":
                     raise ValueError("YahooStockAdapter requires reader=sqlite")
                 input_id = request.yahoo_v6.version_id
-                manifest = frozen_input(connection, input_id)
+                manifest = frozen_input(connection, input_id, extracting=True)
                 records = extract_records(connection, input_id, manifest)
                 return daily_batch(
                     request, manifest,

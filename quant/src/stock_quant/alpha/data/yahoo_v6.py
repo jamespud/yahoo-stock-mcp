@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 from ...calendar import XNYS_DAILY_BOUNDS_VERSION, CalendarShardManifest, generate_long_calendar
-from ...warehouse.inputs import open_input
+from ...warehouse.inputs import open_input, read_input_manifest
 from ...warehouse.queries import check_daily_observation
 from ..contracts import StockDatasetRequest
 from ..errors import AlphaError, AlphaErrorCode
@@ -67,11 +67,11 @@ def read_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
         raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, str(error)) from error
 
 
-def frozen_input(conn: sqlite3.Connection, input_id: str) -> dict:
+def frozen_input(conn: sqlite3.Connection, input_id: str, *, extracting: bool = False) -> dict:
     library = conn.execute("SELECT library_id FROM yahoo_library WHERE id=1").fetchone()
     if not library or not library[0]:
         raise ValueError("Missing Yahoo library identity")
-    manifest = open_input(conn, library[0], input_id)
+    manifest = (read_input_manifest if extracting else open_input)(conn, library[0], input_id)
     if not manifest["calendarVersion"].strip() or manifest["calendarVersion"].lower() in {"unknown", "none"}:
         raise ValueError("Missing frozen calendar version")
     runs = set(manifest["runIds"])

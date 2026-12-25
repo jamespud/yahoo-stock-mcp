@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import math
@@ -15,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .inputs import open_input, verify_object
+from .inputs import read_input_manifest, read_verified_body
 
 SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 MARKET_BY_SUFFIX = {".HK": "HK", ".T": "JP", ".L": "UK", ".TO": "CA", ".AX": "AU"}
@@ -767,18 +766,19 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
         row = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
         if row is None:
             raise ValueError(f"input manifest not found: {input_id}")
-        manifest = open_input(conn, str(row[0]), input_id)
+        manifest = read_input_manifest(conn, str(row[0]), input_id)
     records: list[dict[str, Any]] = []
     financials = []
     for obj in manifest["objects"]:
+        # Skipped captures still participate in frozen input integrity checks.
+        raw = read_verified_body(conn, obj["digest"])
         meta = obj["metadata"] if "metadata" in obj else _legacy_metadata(conn, obj)
         dataset = obj["dataset"]
         if meta["httpStatus"] != 200 or meta["error"]:
             continue
         if dataset == "chart" and meta["taskStatus"] not in (None, "complete"):
             continue
-        path = verify_object(conn, obj["digest"])
-        body = _json_object(gzip.decompress(path.read_bytes()).decode("utf-8"),
+        body = _json_object(raw.decode("utf-8"),
                             keep_numbers=dataset in {"series", "statements"})
         if body is None:
             continue
@@ -873,7 +873,7 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
         visited.add(parent["id"])
         input_id = parent["inputId"]
         if input_id not in inputs:
-            frozen = open_input(conn, parent["libraryId"], input_id)
+            frozen = read_input_manifest(conn, parent["libraryId"], input_id)
             extracted.extend(r for r in extract_records(conn, input_id, frozen) if r["dataset"] in rebuild)
             inputs.add(input_id)
         if not parent.get("parentId"):
@@ -1005,7 +1005,7 @@ def build(job_id: str, input_id: str, conn: sqlite3.Connection | None = None, pa
         manifest_row = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
         if manifest_row is None:
             raise ValueError(f"input manifest not found: {input_id}")
-        frozen = open_input(conn, str(manifest_row[0]), input_id)
+        frozen = read_input_manifest(conn, str(manifest_row[0]), input_id)
         parent = _parent_manifest(conn, parent_id, frozen["libraryId"]) if parent_id else {}
         extracted = extract_records(conn, input_id, frozen)
         rebuild = _replay_legacy(conn, parent, extracted)

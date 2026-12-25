@@ -71,7 +71,7 @@ def _object_path(root_path: str, digest: str) -> Path:
     return path
 
 
-def verify_object(conn: sqlite3.Connection, digest: str) -> Path:
+def read_verified_body(conn: sqlite3.Connection, digest: str) -> bytes:
     record = conn.execute(
         "SELECT bytes, kind, root_path FROM yahoo_objects WHERE digest = ?",
         (digest,),
@@ -93,7 +93,7 @@ def verify_object(conn: sqlite3.Connection, digest: str) -> Path:
         raise ValueError(f"object digest mismatch: {digest}")
     if len(body) != int(expected_bytes):
         raise ValueError(f"object length mismatch: {digest}")
-    return path
+    return body
 
 
 def validate_input_header(conn: sqlite3.Connection, input_id: str, library_id: str, through: int) -> None:
@@ -118,7 +118,7 @@ def validate_input_header(conn: sqlite3.Connection, input_id: str, library_id: s
 def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict[str, Any]:
     manifest = read_input_manifest(conn, library_id, input_id)
     for obj in manifest["objects"]:
-        verify_object(conn, obj["digest"])
+        read_verified_body(conn, obj["digest"])
     return manifest
 
 

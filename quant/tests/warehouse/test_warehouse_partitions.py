@@ -798,3 +798,27 @@ def test_impossible_price_range_never_becomes_a_verified_bar():
         }]}},
     )
     assert not any(record["row"]["verified"] for record in result)
+
+
+def test_extract_verifies_each_body_once_including_skipped_errors(tmp_path, monkeypatch):
+    conn = _db(tmp_path)
+    digest, _ = _capture(conn, tmp_path, "r", "c", "AAPL", 12)
+    frozen = input_id_for("lib-1", 1, 1, [
+        {"captureId": "c", "runId": "r", "digest": digest, "seq": 1, "dataset": "chart"},
+    ])
+    _freeze(conn, frozen, "r", [("c", digest, "chart", 1)])
+    decompress = gzip.decompress
+    reads = []
+
+    def counted(data):
+        reads.append(len(data))
+        return decompress(data)
+
+    monkeypatch.setattr(gzip, "decompress", counted)
+    assert extract_records(conn, frozen)
+    assert len(reads) == 1
+    conn.execute("UPDATE yahoo_captures SET http_status=403")
+    (tmp_path / "objects" / f"{digest}.gz").write_bytes(gzip.compress(b"changed"))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        extract_records(conn, frozen)
+    conn.close()
