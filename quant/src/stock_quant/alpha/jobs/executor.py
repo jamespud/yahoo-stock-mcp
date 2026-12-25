@@ -175,7 +175,7 @@ def execute_alpha_job(store, claim: dict, checkpoint) -> bool:
                 raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "STOCK_MCP_DB_PATH is not configured")
             req = StockDatasetRequest(source=request.source, symbols=request.symbols, start=request.start, end=request.end,
                                       price_basis=request.price_basis, calendar_version=request.calendar_version,
-                                      yahoo_v6=request.yahoo_v6)
+                                      yahoo_v6=request.yahoo_v6, availability_policy=request.availability_policy)
             provider = (
                 YahooWarehouseAdapter(database)
                 if request.yahoo_v6 is not None and request.yahoo_v6.reader == "warehouse"

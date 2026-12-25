@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, Field, TypeAdapter, field_validator, model_validator
 
 from ...contracts import StrictModel
-from ..contracts import Hash, Identifier, ModelResourceBudget, PriceBasis, QuotePolicy, YahooV6Request
+from ..contracts import Hash, Identifier, ModelResourceBudget, QuotePolicy, StockDatasetInput, default_stock_availability
 from ..runtime_budget import TRAINING_RUNTIME_CONTRACT
 from ..models.baseline_comparison import BaselineComparisonConfig
 from ..models.hyperparameters import INT32_MAX, validate_hyperparameters
@@ -19,15 +19,17 @@ class AlphaJobBase(StrictModel):
     max_seconds: int = Field(default=120, ge=1, le=86400, strict=True)
 
 
-class PrepareStockDatasetJob(AlphaJobBase):
+class PrepareStockDatasetJob(AlphaJobBase, StockDatasetInput):
     kind: Literal["prepare_dataset"]
-    source: Identifier = "yahoo"
-    symbols: list[Identifier] = Field(min_length=1, max_length=1000)
-    start: AwareDatetime
-    end: AwareDatetime
-    price_basis: PriceBasis = "price_basis_unverified"
-    calendar_version: Identifier = "caller-supplied"
-    yahoo_v6: YahooV6Request | None = None
+    availability_policy: Literal["observed", "modeled_bar_end_plus_delay"] = Field(
+        default_factory=default_stock_availability,
+    )
+
+    @model_validator(mode="after")
+    def observed_requires_pinned_input(self):
+        if self.yahoo_v6 is None and self.availability_policy == "observed":
+            raise ValueError("Observed availability requires a pinned yahoo_v6 input")
+        return self
 
 
 class CaptureOptionChainJob(AlphaJobBase):

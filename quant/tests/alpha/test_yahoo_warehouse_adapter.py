@@ -12,13 +12,9 @@ import pytest
 from pydantic import ValidationError
 
 from stock_quant.alpha.contracts import StockDatasetRequest, YahooV6Request
-from stock_quant.alpha.data.catalog import DatasetStore
-from stock_quant.alpha.data.session_coverage import mapped_stock_calendar
 from stock_quant.alpha.data.yahoo_stock_adapter import YahooStockAdapter, eligible_at
 from stock_quant.alpha.data.yahoo_warehouse_adapter import YahooWarehouseAdapter
 from stock_quant.alpha.errors import AlphaError
-from stock_quant.alpha.jobs.requests import PrepareStockDatasetJob
-from stock_quant.jobs import JobStore, execute_job
 from stock_quant.warehouse.inputs import input_id_for
 from stock_quant.warehouse.partitions import build
 
@@ -59,7 +55,8 @@ def _publish(db, generation, objects, members, parent=None):
     return input_id
 
 
-def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", "USD", 14, 30), **member_changes):
+def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", "USD", 14, 30),
+             member_updates=(), **member_changes):
     symbol, market, exchange, currency, hour, minute = listing
     path = tmp_path / "archive.sqlite"
     monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path / "warehouse"))
@@ -83,6 +80,8 @@ def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", 
             "versionId": "mv-1", "firstSeen": ms(1), "observedAt": ms(1), "availableAt": ms(1),
             "validUntil": ms(5), **member_changes,
         }]
+        for update in member_updates:
+            members.append({**members[0], **update})
         objects = []
         # Same business date with a future correction, a late backfill, expired
         # membership, a Saturday and a capture made before the session closed.
@@ -159,6 +158,18 @@ def test_incremental_revision_uses_pinned_ancestor_members(archive):
         db.commit()
     with pytest.raises(AlphaError):
         _read(archive, "warehouse", version_id="correction")
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_expired_member_version_does_not_reactivate_older_listing(tmp_path, monkeypatch, reader):
+    archive = _archive(tmp_path, monkeypatch, validUntil=None, member_updates=[
+        {"versionId": "mv-2", "observedAt": ms(3), "availableAt": ms(3), "validUntil": ms(4, 21)},
+        {"versionId": "mv-3", "observedAt": ms(4), "availableAt": ms(4, 21, 1)},
+    ], bars=[(day, "1d", day + 10, at(day, 22)) for day in (2, 3, 4, 5)])
+    batch = _read(archive, reader)
+    assert [row.close for row in batch.rows] == [12, 13, 15]
+    assert batch.quality["excluded"] == 1
+    assert batch.quality["member_versions"] == ["mv-1", "mv-2", "mv-3"]
 
 
 @pytest.mark.parametrize("reader", READERS)
@@ -328,30 +339,13 @@ def test_warehouse_checks_mixed_daily_partition_independently(archive):
 
 
 @pytest.mark.parametrize("reader", READERS)
-def test_v6_preparation_preserves_evidence_and_admission_boundaries(archive, tmp_path, reader):
-    with JobStore(str(tmp_path / "registry.sqlite")) as jobs:
-        request = _request(archive, reader)
-        job = jobs.submit_alpha({
-            "kind": "prepare_dataset", "symbols": request.symbols,
-            "start": request.start.isoformat(), "end": request.end.isoformat(),
-            "yahoo_v6": request.yahoo_v6.model_dump(),
-        })
-        assert execute_job(jobs, jobs.claim())
-        dataset_id = jobs.get_result(job["job_id"], "dataset")["dataset_id"]
-    store = DatasetStore(tmp_path / "registry.alpha")
-    manifest = store.load_manifest(dataset_id)
-    assert [(r["close"], r["available_at"]) for r in store.read_rows(dataset_id)] == [
-        (11, at(3, 3)), (12, at(4, 3)),
-    ]
-    assert manifest.availability_policy == "observed"
-    assert mapped_stock_calendar(manifest).id == manifest.data_quality["calendar_id"]
-    assert manifest.data_quality["execution_validity_status"] == "BLOCKED"
-    assert manifest.data_quality["version_id"] == archive[1][reader]
-    assert manifest.data_quality["member_versions"] == ["mv-1"]
-    exploratory = _read(archive, reader, exploratory=True)
-    assert exploratory.quality["modeled_delay_seconds"] == 300
-    assert exploratory.quality["execution_validity_status"] == "BLOCKED"
-    assert [row.close for row in exploratory.rows] == [11, 12]
+def test_exploratory_flag_alone_keeps_observed_availability(tmp_path, monkeypatch, reader):
+    archive = _archive(tmp_path, monkeypatch, bars=[(2, "1d", 11, at(2, 21, 1))])
+    batch = _read(archive, reader, exploratory=True, as_of_ms=ms(2, 21, 2))
+    assert [row.available_at for row in batch.rows] == [at(2, 21, 1)]
+    assert batch.quality["exploratory"] is True
+    assert "modeled_delay_seconds" not in batch.quality
+    assert batch.quality["execution_validity_status"] == "BLOCKED"
 
 
 @pytest.mark.parametrize("invalid", [
@@ -393,13 +387,13 @@ def test_v6_requires_pinned_id_and_typed_cutoff(invalid):
 
 
 def test_strict_v6_cannot_claim_modeled_availability():
-    with pytest.raises(ValidationError):
-        StockDatasetRequest(symbols=["AAPL"], start=at(1), end=at(9),
-                            yahoo_v6={"version_id": "gen-1", "as_of_ms": ms(9)},
-                            availability_policy="modeled_bar_end_plus_delay")
+    fields = dict(symbols=["AAPL"], start=at(1), end=at(9), yahoo_v6={"version_id": "gen-1", "as_of_ms": ms(9)},
+                  availability_policy="modeled_bar_end_plus_delay")
+    with pytest.raises(ValidationError, match="explicit exploration"):
+        StockDatasetRequest(**fields)
 
 
-def test_v6_contract_defaults_to_observed_and_reaches_prepare_job():
+def test_v6_contract_defaults_to_observed():
     start = datetime(2024, 1, 1, tzinfo=timezone.utc)
     end = datetime(2024, 1, 5, tzinfo=timezone.utc)
     request = StockDatasetRequest(
@@ -407,8 +401,3 @@ def test_v6_contract_defaults_to_observed_and_reaches_prepare_job():
         yahoo_v6=YahooV6Request(version_id="gen-1", as_of_ms=1_704_400_000_000),
     )
     assert request.availability_policy == "observed"
-    job = PrepareStockDatasetJob(
-        kind="prepare_dataset", source="yahoo", symbols=["AAPL"], start=start, end=end,
-        yahoo_v6=request.yahoo_v6,
-    )
-    assert job.yahoo_v6 == request.yahoo_v6

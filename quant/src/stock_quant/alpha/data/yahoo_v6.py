@@ -104,7 +104,7 @@ def _members(request, manifest, published):
         if not all(_millis(t) for t in times) or (until is not None and not _millis(until)):
             continue
         if max(times) <= request.yahoo_v6.as_of_ms:
-            by_symbol[ref["symbol"]].append((max(times), until, ref))
+            by_symbol[ref["symbol"]].append((max(times), ref))
     if frozen:
         raise ValueError("Missing frozen members in generation")
     return by_symbol
@@ -115,10 +115,10 @@ def _calendar(request, members, manifest):
     bounds = request.calendar_version == XNYS_DAILY_BOUNDS_VERSION
     dates = dict(start_date=request.start.date(), end_date=request.end.date(), xnys_daily_bounds=bounds)
     for symbol, versions in members.items():
-        identities = {(m["market"], m["id"], m["exchange"]) for _, _, m in versions}
+        identities = {(m["market"], m["id"], m["exchange"]) for _, m in versions}
         if len(identities) != 1:
             raise ValueError("Ambiguous historical member identity")
-        mapping = build_exchange_mapping(symbol, versions[0][2]["exchange"], **dates)
+        mapping = build_exchange_mapping(symbol, versions[0][1]["exchange"], **dates)
         if mapping["calendar_mapping_status"] not in {"VERIFIED", "PROXY_ONLY"}:
             raise ValueError("Missing exchange calendar for Yahoo member")
         mappings[symbol] = mapping
@@ -156,6 +156,7 @@ def daily_batch(request: StockDatasetRequest, manifest: dict, members: Iterable[
     sessions = {s.date.isoformat(): s for s in calendar.sessions}
     start, end = int(request.start.timestamp() * 1000), int(request.end.timestamp() * 1000)
     symbols = set(request.symbols)
+    delay_seconds = 300 if request.availability_policy == "modeled_bar_end_plus_delay" else None
     selected = {}
     observations = {}
     for row in daily:
@@ -175,17 +176,19 @@ def daily_batch(request: StockDatasetRequest, manifest: dict, members: Iterable[
         if available is None:
             excluded += 1
             continue
-        active = [m for since, until, m in by_symbol.get(symbol, ())
-                  if since <= close_ms and (until is None or close_ms < until)]
-        if not active:
+        # Expiry ends the latest known state. It never restores a superseded listing.
+        member = max(
+            (m for since, m in by_symbol.get(symbol, ()) if since <= close_ms),
+            key=lambda m: (m["observedAt"], m["versionId"]), default=None,
+        )
+        if member is None or (member["validUntil"] is not None and close_ms >= member["validUntil"]):
             excluded += 1
             continue
-        member = max(active, key=lambda m: (m["observedAt"], m["versionId"]))
         if (row.get("source") != "yahoo" or row.get("market") != member["market"]
                 or row.get("memberVersion", member["versionId"]) != member["versionId"]):
             raise ValueError("Yahoo daily bar identity does not match membership")
-        if request.availability_policy == "modeled_bar_end_plus_delay":
-            available = max(available, close_ms + 300_000)
+        if delay_seconds is not None:
+            available = max(available, close_ms + delay_seconds * 1000)
             if available > v6.as_of_ms:
                 excluded += 1
                 continue
@@ -224,6 +227,7 @@ def daily_batch(request: StockDatasetRequest, manifest: dict, members: Iterable[
             "price_basis_declared": request.price_basis, "price_basis_unverified": True,
             "price_attestation_status": "BLOCKED", "execution_validity_status": "BLOCKED",
             "corporate_action_coverage_status": "UNVERIFIED",
-            **({"modeled_delay_seconds": 300, "exploratory": True} if v6.exploratory else {}),
+            **({"exploratory": True} if v6.exploratory else {}),
+            **({"modeled_delay_seconds": delay_seconds} if delay_seconds is not None else {}),
         },
     )

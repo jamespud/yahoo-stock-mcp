@@ -77,6 +77,8 @@ export const prepareAlphaDatasetInput = z.object({
   price_basis: z.enum(["raw_attested", "adjusted", "split_adjusted", "total_return", "price_basis_unverified", "unknown"]),
   calendar_version: z.string().min(1).max(128).optional(),
   yahoo_v6: yahooV6Request.optional(),
+  availability_policy: z.enum(["observed", "modeled_bar_end_plus_delay"]).optional()
+    .describe("Yahoo v6 defaults to observed. modeled_bar_end_plus_delay requires yahoo_v6.exploratory=true and enforces at least 300 seconds after close."),
 }).strict();
 
 export const captureOptionsSnapshotInput = z.object({

@@ -118,17 +118,21 @@ class YahooV6Request(StrictModel):
         return value
 
 
-class StockDatasetRequest(StrictModel):
+def default_stock_availability(data: dict[str, Any]) -> Literal["observed", "modeled_bar_end_plus_delay"]:
+    return "observed" if data.get("yahoo_v6") is not None else "modeled_bar_end_plus_delay"
+
+
+class StockDatasetInput(StrictModel):
+    """Preparation jobs and direct readers must resolve the same Yahoo time policy."""
+
     source: Identifier = "yahoo"
     symbols: list[Identifier] = Field(min_length=1, max_length=1000)
     start: AwareDatetime
     end: AwareDatetime
     price_basis: PriceBasis = "price_basis_unverified"
     calendar_version: Identifier = "caller-supplied"
-    universe_definition: dict[str, Any] = Field(default_factory=dict)
-    availability_policy: AvailabilityPolicy = "modeled_bar_end_plus_delay"
-    adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
     yahoo_v6: YahooV6Request | None = None
+    availability_policy: AvailabilityPolicy = Field(default_factory=default_stock_availability)
 
     @field_validator("symbols")
     @classmethod
@@ -139,13 +143,6 @@ class StockDatasetRequest(StrictModel):
         if len(set(normalized)) != len(normalized):
             raise ValueError("Symbols must be unique")
         return normalized
-
-    @model_validator(mode="before")
-    @classmethod
-    def v6_default_availability(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("yahoo_v6") is not None and "availability_policy" not in data:
-            return {**data, "availability_policy": "observed"}
-        return data
 
     @model_validator(mode="after")
     def period(self):
@@ -159,6 +156,11 @@ class StockDatasetRequest(StrictModel):
             ):
                 raise ValueError("Yahoo v6 requires observed availability outside explicit exploration")
         return self
+
+
+class StockDatasetRequest(StockDatasetInput):
+    universe_definition: dict[str, Any] = Field(default_factory=dict)
+    adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
 
 
 class OptionDatasetRequest(StrictModel):

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,6 +44,15 @@ test("Alpha research workflow completes through stdio MCP", {timeout: 180000}, a
   try {
     await client.connect(transport);
     const {tools} = await client.listTools();
+    const prepareSchema = tools.find(tool => tool.name === "quant_prepare_alpha_dataset").inputSchema;
+    assert.deepEqual(prepareSchema.properties.availability_policy?.enum, ["observed", "modeled_bar_end_plus_delay"]);
+    const strictModeled = await client.callTool({name: "quant_prepare_alpha_dataset", arguments: {
+      source: "yahoo", symbols: ["AAPL"], price_basis: "price_basis_unverified",
+      period: {start: "2024-01-01T00:00:00Z", end: "2024-01-05T00:00:00Z"},
+      yahoo_v6: {version_id: "gen-1", as_of_ms: Date.parse("2024-01-03T21:02:00Z")},
+      availability_policy: "modeled_bar_end_plus_delay",
+    }});
+    assert.equal(strictModeled.isError, true);
     const trainingSchema = tools.find(tool => tool.name === "quant_train_alpha_model").inputSchema;
     const walkForwardSchema = tools.find(tool => tool.name === "quant_run_alpha_walk_forward").inputSchema;
     assert.deepEqual(Object.keys(walkForwardSchema.properties).sort(), [
@@ -353,21 +363,24 @@ test("Alpha research workflow completes through stdio MCP", {timeout: 180000}, a
       trial_purpose: "REPRODUCIBILITY_CHECK", request: canonicalManagedTraining,
     });
     assert.equal(reproducibilityTrial.trial_definition_hash, registeredTrial.trial_definition_hash);
-    const retrySubmission = await call("quant_train_alpha_model", {
-      ...baselineTrainingArgs, research_trial_id: reproducibilityTrial.trial_id,
-    });
-    let retryJob = null;
-    for (let i = 0; i < 400; i++) {
-      retryJob = await call("quant_get_job", {job_id: retrySubmission.job_id});
-      if (retryJob.status === "running" || retryJob.status === "publishing") break;
-      await new Promise(resolve => setTimeout(resolve, 20));
+    // Expire the first claim atomically. Polling for "running" and then
+    // spawning Python raced the worker's final publication on fast machines.
+    const jobsDb = new DatabaseSync(resolve(tmp, "quant.db"));
+    jobsDb.exec("PRAGMA busy_timeout=5000");
+    jobsDb.exec(`CREATE TRIGGER expire_first_training_claim AFTER UPDATE OF attempts ON jobs
+      WHEN NEW.status='running' AND NEW.attempts=1
+      BEGIN UPDATE jobs SET lease_until=0 WHERE id=NEW.id; END`);
+    let retrySubmission;
+    try {
+      retrySubmission = await call("quant_train_alpha_model", {
+        ...baselineTrainingArgs, research_trial_id: reproducibilityTrial.trial_id,
+      });
+      await done(retrySubmission.job_id);
+      assert.equal(jobsDb.prepare("SELECT attempts FROM jobs WHERE id=?").get(retrySubmission.job_id).attempts, 2);
+    } finally {
+      jobsDb.exec("DROP TRIGGER expire_first_training_claim");
+      jobsDb.close();
     }
-    assert.ok(["running", "publishing"].includes(retryJob.status), JSON.stringify(retryJob));
-    const expired = execFileSync(pythonBinary, ["-c",
-      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); n=c.execute(\"update jobs set lease_until=0 where id=? and status in ('running','publishing')\",(sys.argv[2],)).rowcount; c.commit(); print(n)",
-      resolve(tmp, "quant.db"), retrySubmission.job_id], {encoding: "utf8"}).trim();
-    assert.equal(expired, "1");
-    await done(retrySubmission.job_id);
     const adaptiveView = await call("quant_get_alpha_research_ledger", {campaign_id: campaignId});
     const adaptiveAccounting = await call("quant_get_alpha_research_ledger", {
       campaign_id: campaignId, ledger_watermark: adaptiveView.current_ledger_watermark,
