@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { validJobId, type WarehouseManifest } from "../quant/warehouse.js";
-import { objectPath, readVerifiedObject } from "./yahoo-objects.js";
+import { OBJECT_OWNER, fileIdentity, objectOwner, objectPath, readVerifiedObject, writeObjectOwner } from "./yahoo-objects.js";
 
 interface BackupFile {
   path: string;
@@ -155,6 +155,7 @@ function relocate(staging: string, rel: string, operation:
         throw new Error("frozen input is missing a Yahoo object");
       }
       const update = db.prepare("UPDATE yahoo_objects SET root_path=? WHERE digest=?");
+      let bound = false;
       for (const row of db.prepare("SELECT digest,bytes,root_path FROM yahoo_objects").all()) {
         const digest = String(row.digest);
         const old = String(row.root_path);
@@ -162,6 +163,10 @@ function relocate(staging: string, rel: string, operation:
         const root = member(staging, name);
         if (operation.backup) include(objectPath(old, digest), objectPath(root, digest));
         readVerifiedObject(root, digest, Number(row.bytes));
+        if (!operation.backup && !bound && name === rel + "-objects" && has(db, "yahoo_library")) {
+          writeObjectOwner(join(root, "objects"), member(staging, rel), db);
+          bound = true;
+        }
         update.run(operation.backup ? name : member(operation.destination, name), digest);
       }
     }
@@ -242,7 +247,9 @@ function publish(source: string, target: string, build: (staging: string) => voi
 export async function backup(root: string, target: string): Promise<string> {
   const src = realpathSync(root);
   let digest = "";
-  const files = listFiles(src).filter((name) => !name.split("/").includes(".staging") && !/\.tmp(-|$)/.test(basename(name)));
+  // Object ownership is local to the physical files. Rebind on restore.
+  const files = listFiles(src).filter((name) => !name.split("/").includes(".staging") &&
+    basename(name) !== OBJECT_OWNER && !/\.tmp(-|$)/.test(basename(name)));
   publish(src, resolve(target), (staging) => {
     const copied = new Set<string>();
     const generationPrefixes: string[] = [];
@@ -307,9 +314,10 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
     }
     return true;
   });
-  const candidates = unprotected.filter((name) => /\.tmp(-|$)/.test(basename(name)) ||
-    /(^|\/)objects\/[a-f0-9]{64}\.gz$/.test(name) || name.split("/").includes(".staging"))
-    .map((name) => ({ path: member(src, name), stat: lstatSync(member(src, name)) }))
+  const objectFile = /(^|\/)objects\/[a-f0-9]{64}\.gz(?:\.tmp-[\w-]+)?$/;
+  const candidates = unprotected.filter((name) => objectFile.test(name) ||
+    (name.split("/").includes(".staging") && !name.split("/").includes("objects")))
+    .map((name) => ({ path: member(src, name), object: objectFile.test(name), stat: lstatSync(member(src, name)) }))
     .filter(({ stat }) => stat.mtimeMs < cutoff);
   if (!candidates.length) return [];
   const databases = databasesIn(src, unprotected);
@@ -317,6 +325,8 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
   if (!databases.length) return [];
   const connections: DatabaseSync[] = [];
   const referenced = new Set<string>();
+  const libraries = new Map<string, string>();
+  const abandoned = new Set<string>();
   const removed: string[] = [];
   try {
     for (const rel of databases) {
@@ -324,12 +334,26 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
       connections.push(db);
       // Serialize the last reference check and unlink against publishers.
       db.exec("BEGIN IMMEDIATE");
+      const database = member(src, rel);
+      if (has(db, "yahoo_library") && has(db, "yahoo_objects")) {
+        const id = db.prepare("SELECT library_id FROM yahoo_library WHERE id=1").get()?.library_id;
+        if (typeof id === "string" && id) libraries.set(fileIdentity(database), id);
+      }
       if (has(db, "yahoo_work_claims") && db.prepare(
         "SELECT 1 FROM yahoo_work_claims WHERE released_at IS NULL AND expires_at>? LIMIT 1"
       ).get(nowMs)) return [];
-      if (has(db, "yahoo_generation_jobs") && db.prepare(
-        "SELECT 1 FROM yahoo_generation_jobs WHERE state IN ('staging','staged') LIMIT 1"
-      ).get()) return [];
+      if (has(db, "yahoo_generation_jobs")) {
+        if (db.prepare("SELECT 1 FROM yahoo_generation_jobs WHERE state IN ('staging','staged','running') LIMIT 1").get()) return [];
+        const failed = has(db, "yahoo_generation_leases")
+          ? `SELECT coalesce(l.owner,j.job_id) AS owner FROM yahoo_generation_jobs j
+             LEFT JOIN yahoo_generation_leases l USING(job_id) WHERE j.state='failed'`
+          : "SELECT job_id AS owner FROM yahoo_generation_jobs WHERE state='failed'";
+        for (const { owner } of db.prepare(failed).iterate()) {
+          if (typeof owner === "string" && validJobId(owner)) {
+            abandoned.add(join(database + "-warehouse", ".staging", owner));
+          }
+        }
+      }
       for (const [table, column] of [
         ["yahoo_objects", "digest"], ["yahoo_capture_refs", "object_digest"],
         ["yahoo_input_objects", "digest"], ["yahoo_work_captures", "digest"],
@@ -339,8 +363,17 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
         }
       }
     }
-    for (const { path, stat } of candidates) {
+    for (const { path, stat, object } of candidates) {
       if (referenced.has(basename(path).slice(0, 64)) || databases.includes(relative(src, path).split(sep).join("/"))) continue;
+      if (object) {
+        try {
+          const owner = objectOwner(dirname(path));
+          if (!owner || libraries.get(owner.database) !== owner.libraryId) continue;
+        } catch {
+          // Missing, damaged or moved ownership evidence cannot authorize GC.
+          continue;
+        }
+      } else if (![...abandoned].some(dir => inside(dir, path))) continue;
       const current = lstatSync(path, { throwIfNoEntry: false });
       if (!current?.isFile() || current.ino !== stat.ino || current.dev !== stat.dev ||
           current.mtimeMs >= cutoff || current.ctimeMs !== stat.ctimeMs || realpathSync(path) !== path) continue;

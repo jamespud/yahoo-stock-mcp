@@ -1,14 +1,13 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync,
   renameSync, rmSync, statfsSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { openDatabase } from "./database.js";
-import { loadSqliteMigrations, applySqliteMigrations } from "./migrations.js";
-import { stageObject } from "./yahoo-objects.js";
+import { loadSqliteMigrations, openV5ImportCopy } from "./migrations.js";
+import { stageObject, writeObjectOwner } from "./yahoo-objects.js";
 import { withSqliteTransaction } from "./sqlite.js";
 import { flattenResponseText } from "../providers/yahoo-transport.js";
 
@@ -29,27 +28,15 @@ function sourceStamp(path: string): string {
   }).join(",");
 }
 
-// SQLite can silently stop replay at the first damaged frame. Check the
-// recovered prefix on the private copy. A recycled WAL can still have older
-// frames past the end, distinguished by their previous header salts.
-function checkWal(db: DatabaseSync, path: string): void {
-  const size = statSync(path, { throwIfNoEntry: false })?.size;
+// A damaged frame salt is indistinguishable from a recycled WAL tail.
+// Only seal a snapshot when SQLite recovered every source frame.
+function checkWal(db: DatabaseSync, size: number): void {
   if (!size) return;
   const frameSize = Number(db.prepare("PRAGMA page_size").get()!.page_size) + 24;
   if (size < 32 || (size - 32) % frameSize !== 0) throw new Error("truncated source WAL");
   const frames = Number(db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get()!.log);
-  if (frames < 0 || (frames === 0 && size > 32)) throw new Error("unreadable source WAL");
-  const next = 32 + frames * frameSize;
-  if (next >= size) return;
-  const fd = openSync(path, "r");
-  try {
-    const header = Buffer.alloc(8);
-    const frame = Buffer.alloc(8);
-    if (readSync(fd, header, 0, 8, 16) !== 8 || readSync(fd, frame, 0, 8, next + 8) !== 8 || header.equals(frame)) {
-      throw new Error("incomplete source WAL replay");
-    }
-  } finally {
-    closeSync(fd);
+  if (frames !== (size - 32) / frameSize) {
+    throw new Error("incomplete source WAL replay; provide a consistent checkpointed snapshot");
   }
 }
 
@@ -94,7 +81,8 @@ export async function importV5(source: string, target: string, dryRun = false): 
   if (src === dst) throw new Error("source and target must differ");
   if (existsSync(dst) && readdirSync(dst).length) throw new Error(`target directory is not empty: ${dst}`);
   const before = sourceStamp(src);
-  const bytes = stat.size + (statSync(src + "-wal", { throwIfNoEntry: false })?.size ?? 0);
+  const walBytes = statSync(src + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+  const bytes = stat.size + walBytes;
   const parent = dryRun ? tmpdir() : dirname(dst);
   mkdirSync(parent, { recursive: true });
   const staging = mkdtempSync(join(parent, ".yahoo-import-"));
@@ -104,15 +92,13 @@ export async function importV5(source: string, target: string, dryRun = false): 
     if (sourceStamp(src) !== before) throw new Error("source archive changed during import");
   };
   try {
-    copyFileSync(src, stagingDb);
-    if (existsSync(src + "-wal")) copyFileSync(src + "-wal", stagingDb + "-wal");
-    assertStable();
     const all = loadSqliteMigrations();
-    const conn = openDatabase(stagingDb);
+    const conn = openV5ImportCopy(src, stagingDb);
     const db = conn.db;
     let report: ImportReport;
     try {
-      checkWal(db, stagingDb + "-wal");
+      assertStable();
+      checkWal(db, walBytes);
       const applied = db.prepare("SELECT version,checksum FROM schema_migrations ORDER BY version").all();
       if (applied.length !== 7 || applied.some((r, i) => r.version !== all[i].version || r.checksum !== all[i].checksum)) {
         throw new Error("source is not a v5 archive with valid 0001–0007 migration checksums");
@@ -131,7 +117,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
       if (space.bavail * space.bsize < estimatedBytes - bytes) throw new Error("insufficient space for offline import");
       const cut = all.findIndex((m) => m.version === "0014_retire_yahoo_leaves");
       if (cut < 0) throw new Error("missing leaf retirement migration");
-      applySqliteMigrations(conn, all.slice(0, cut), { allowV5Upgrade: true });
+      conn.migrate(all.slice(0, cut));
       const keys = db.prepare("SELECT run_id,id FROM yahoo_captures ORDER BY run_id,fetched_at,id").all();
       const getCapture = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
       let verified = 0;
@@ -158,7 +144,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
       }
       if (verified !== leaves || keys.length !== captures) throw new Error("source capture or leaf count mismatch");
       db.exec("UPDATE yahoo_captures SET body_text=''");
-      applySqliteMigrations(conn, all.slice(cut), { allowV5Upgrade: true });
+      conn.migrate(all.slice(cut));
       // Keep historical outcomes, but prevent acquireYahooRun from restarting a v5 queue.
       db.exec(`
         UPDATE yahoo_runs SET work_snapshot='v5-sealed:' || id, owner_pid=NULL, owner_token=NULL, owner_start_ticks=NULL;
@@ -170,6 +156,9 @@ export async function importV5(source: string, target: string, dryRun = false): 
         PRAGMA wal_checkpoint(TRUNCATE);
       `);
       checkDatabase(db);
+      if (captures) {
+        writeObjectOwner(join(stagingDb + "-objects", "objects"), stagingDb, db);
+      }
       const files = 1 + Number(db.prepare("SELECT COUNT(*) n FROM yahoo_objects").get()!.n);
       report = { files, captures, leaves, sealed: true };
     } finally {

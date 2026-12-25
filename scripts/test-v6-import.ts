@@ -178,3 +178,102 @@ for (const damage of ["torn", "corrupt"]) {
     assert.ok(!existsSync(dst));
   });
 }
+
+test("a salt mismatch after a valid WAL commit cannot hide the last committed value", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-salt-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const legacy = legacyArchive(tmp);
+  const src = resolve(tmp, "snapshot.sqlite");
+  const walPath = src + "-wal";
+  try {
+    legacy.db.exec("PRAGMA wal_checkpoint(TRUNCATE); UPDATE yahoo_runs SET bytes_used=123");
+    const second = statSync(legacy.path + "-wal").size;
+    legacy.db.exec("UPDATE yahoo_runs SET bytes_used=456");
+    copyFileSync(legacy.path, src);
+    const wal = readFileSync(legacy.path + "-wal");
+    assert.ok(wal.readUInt32BE(second + 4) > 0, "second frame commits the update");
+    wal[second + 8] ^= 1;
+    writeFileSync(walPath, wal);
+  } finally {
+    legacy.close();
+  }
+  const before = readFileSync(walPath);
+  const dst = resolve(tmp, "import");
+  for (const dry of [false, true]) {
+    await assert.rejects(importV5(src, dst, dry), /WAL/);
+    assert.equal(existsSync(dst), false);
+    assert.deepEqual(readFileSync(walPath), before);
+  }
+});
+
+for (const version of [2, 7]) {
+  test(`000${version} with ordinary data refuses v6 before any migration writes`, async (t) => {
+    const tmp = mkdtempSync(resolve(tmpdir(), "v5-business-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const conn = openDatabase(resolve(tmp, "old.sqlite"));
+    try {
+      applySqliteMigrations(conn, loadSqliteMigrations().slice(0, version));
+      conn.db.exec("INSERT INTO instruments(symbol,name) VALUES ('AAPL','Apple')");
+      const before = conn.db.prepare("SELECT total_changes() AS n").get();
+      assert.throws(() => applySqliteMigrations(conn), /cannot upgrade a v5 database in place/);
+      assert.deepEqual(conn.db.prepare("SELECT total_changes() AS n").get(), before);
+      assert.equal(conn.db.prepare("SELECT count(*) AS n FROM schema_migrations").get().n, version);
+      if (version === 7) {
+        assert.equal(conn.db.prepare("SELECT count(*) AS n FROM yahoo_leaves").get().n, 0);
+        assert.equal(conn.db.prepare("SELECT count(*) AS n FROM yahoo_runs").get().n, 0);
+      }
+    } finally {
+      conn.close();
+    }
+    if (version === 7) {
+      const dst = resolve(tmp, "import");
+      assert.equal((await importV5(conn.path, dst)).sealed, true);
+      const copy = openDatabase(resolve(dst, "old.sqlite"));
+      try {
+        assert.equal(copy.db.prepare("SELECT name FROM instruments WHERE symbol='AAPL'").get().name, "Apple");
+      } finally {
+        copy.close();
+      }
+    }
+  });
+}
+
+test("empty 0007 schema can finish bootstrap and reopen", (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-empty-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const conn = openDatabase(resolve(tmp, "empty.sqlite"));
+  try {
+    const migrations = loadSqliteMigrations();
+    applySqliteMigrations(conn, migrations.slice(0, 7));
+    assert.deepEqual(applySqliteMigrations(conn), migrations.slice(7).map(m => m.version));
+    assert.deepEqual(applySqliteMigrations(conn), []);
+  } finally {
+    conn.close();
+  }
+});
+
+test("an untracked business database is rejected before even creating migration history", (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-untracked-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const conn = openDatabase(resolve(tmp, "old.sqlite"));
+  try {
+    conn.db.exec("CREATE TABLE legacy(value TEXT); INSERT INTO legacy VALUES ('preserve')");
+    assert.throws(() => applySqliteMigrations(conn), /cannot upgrade a v5 database in place/);
+    assert.deepEqual(conn.db.prepare("SELECT name FROM sqlite_master").all().map(row => row.name), ["legacy"]);
+  } finally {
+    conn.close();
+  }
+});
+
+test("a caller flag cannot authorize leaf retirement on the original archive", (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-bypass-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const conn = legacyArchive(tmp);
+  try {
+    assert.throws(() => Reflect.apply(applySqliteMigrations, undefined, [conn, undefined, { allowV5Upgrade: true }]),
+      /cannot upgrade a v5 database in place/);
+    assert.equal(conn.db.prepare("SELECT value_text FROM yahoo_leaves").get().value_text, "1.00");
+  } finally {
+    conn.close();
+  }
+});

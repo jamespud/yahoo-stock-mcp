@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync,
+  renameSync, rmSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Capture } from "../providers/yahoo-contracts.js";
 
 export function defaultObjectRoot(): string {
@@ -30,15 +34,85 @@ export function objectKind(capture: ObjectCapture): ObjectRef["kind"] {
 }
 
 export async function stageObject(root: string, capture: ObjectCapture): Promise<ObjectRef> {
-  return publishObject(root,capture);
+  return publishObject(root, capture);
+}
+
+export const OBJECT_OWNER = ".yahoo-owner.json";
+
+interface ObjectOwner {
+  database: string;
+  directory: string;
+  libraryId: string;
+}
+
+// Bind physical files across the atomic staging rename. A pathname alone can
+// be reused by a different library, and restores retain the source library ID.
+export function fileIdentity(path: string): string {
+  const stat = statSync(path, { bigint: true });
+  return `${stat.dev}:${stat.ino}`;
+}
+
+// Only initialize private directories. Existing unmarked trees may contain
+// another database's objects and must never acquire an owner retroactively.
+export function writeObjectOwner(staging: string, databasePath: string, db: DatabaseSync): void {
+  const libraryId = db.prepare("SELECT library_id FROM yahoo_library WHERE id=1").get()?.library_id;
+  if (typeof libraryId !== "string" || !libraryId) throw new Error("missing object library ID");
+  const owner: ObjectOwner = { database: fileIdentity(databasePath), directory: fileIdentity(staging), libraryId };
+  writeFileSync(join(staging, OBJECT_OWNER), JSON.stringify(owner), { flag: "wx", flush: true });
+}
+
+export function objectOwner(directory: string): ObjectOwner | undefined {
+  const path = join(directory, OBJECT_OWNER);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile() || stat.size > 32768) throw new Error("invalid object owner file");
+  const owner = JSON.parse(readFileSync(path, "utf8"));
+  if (typeof owner?.database !== "string" || typeof owner.libraryId !== "string" ||
+      !owner.libraryId || owner.directory !== fileIdentity(directory)) throw new Error("invalid object owner");
+  return owner;
+}
+
+function prepareObjectDirectory(root: string): string {
+  const dir = resolve(root, "objects");
+  const configured = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+  const managed = configured && configured !== ":memory:" && resolve(root) === defaultObjectRoot();
+  if (!existsSync(dir)) {
+    if (!managed) {
+      mkdirSync(dir, { recursive: true });
+    } else {
+      if (!existsSync(root)) mkdirSync(root, { recursive: true });
+      // Publish the binding with the directory, before another writer can
+      // mistake a partially initialized directory for a legacy shared root.
+      const staging = mkdtempSync(join(root, ".yahoo-objects-"));
+      try {
+        const db = new DatabaseSync(configured, { readOnly: true });
+        try {
+          writeObjectOwner(staging, configured, db);
+        } finally {
+          db.close();
+        }
+        try {
+          renameSync(staging, dir);
+        } catch (error) {
+          if (!existsSync(dir)) throw error;
+        }
+      } finally {
+        rmSync(staging, { recursive: true, force: true });
+      }
+    }
+  }
+  const owner = objectOwner(dir);
+  if (owner && (!managed || owner.database !== fileIdentity(configured))) {
+    throw new Error("object directory belongs to another library");
+  }
+  return dir;
 }
 
 export function publishObject(root: string, capture: ObjectCapture): ObjectRef {
   const digest = createHash("sha256").update(capture.bodyText, "utf8").digest("hex");
   const bytes = Buffer.byteLength(capture.bodyText, "utf8");
   const kind = objectKind(capture);
-  const dir = resolve(root, "objects");
-  mkdirSync(dir, { recursive: true });
+  const dir = prepareObjectDirectory(root);
   const finalPath = join(dir, `${digest}.gz`);
   const existed = existsSync(finalPath);
   if (!existed) {

@@ -7,23 +7,41 @@ import { resolve } from "node:path";
 import { backup, restore, sweep } from "../src/storage/yahoo-maintenance.js";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
-import { stageObject, readCaptureBody, readObjectByDigest } from "../src/storage/yahoo-objects.js";
+import { publishObject, readCaptureBody, readObjectByDigest } from "../src/storage/yahoo-objects.js";
 import { buildWarehouse, checkWarehouse, queryWarehouse, runWorker } from "../src/quant/warehouse.js";
 import { freezeInput } from "../src/storage/yahoo-input.js";
+
+function publishFor(dbPath: string, root: string, capture: Parameters<typeof publishObject>[1]) {
+  const previous = { ...process.env };
+  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
+  process.env.YAHOO_STOCK_MCP_OBJECT_ROOT = root;
+  try {
+    return publishObject(root, capture);
+  } finally {
+    for (const key of ["YAHOO_STOCK_MCP_SQLITE_PATH", "YAHOO_STOCK_MCP_OBJECT_ROOT"]) {
+      if (previous[key] == null) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+}
 
 test("temporary files have a grace period", async () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-recovery-"));
   try {
     const root = resolve(tmp, "root");
     mkdirSync(root);
-    openDatabase(resolve(root, "a.db")).close();
+    const dbPath = resolve(root, "a.db");
+    const conn = openDatabase(dbPath);
+    applySqliteMigrations(conn);
+    conn.close();
+    const ref = publishFor(dbPath, dbPath + "-objects", { dataset: "quote", status: 200, bodyText: "{}" });
     const backupDir = resolve(tmp, "backup");
     const digest = await backup(root, backupDir);
     assert.ok(digest);
     const restored = resolve(tmp, "restored");
     await restore(backupDir, restored);
     assert.ok(existsSync(resolve(restored, "a.db")));
-    const expiredOrphan = resolve(root, "x.tmp");
+    const expiredOrphan = resolve(dbPath + "-objects", "objects", ref.digest + ".gz.tmp-abandoned");
     writeFileSync(expiredOrphan, "junk");
     assert.deepEqual(await sweep(root, Date.now()), []);
     utimesSync(expiredOrphan, 1, 1);
@@ -38,16 +56,18 @@ test("backup_restores_consistent_sqlite_and_sweeps_only_expired_orphans", async 
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-backup-"));
   try {
     const root = resolve(tmp, "root");
-    mkdirSync(resolve(root, "objects"), { recursive: true });
     const dbPath = resolve(root, "state.db");
     const conn = openDatabase(dbPath);
     applySqliteMigrations(conn);
     conn.db.prepare("INSERT INTO instruments(symbol,name) VALUES ('AAPL','Apple')").run();
+    const objects = dbPath + "-objects";
+    const ref = publishFor(dbPath, objects, { dataset: "quote", status: 200, bodyText: "{}" });
+    conn.db.prepare("INSERT INTO yahoo_objects VALUES (?,?,?,?, 't')").run(ref.digest, ref.bytes, ref.kind, objects);
     conn.close();
-    const referenced = resolve(root, "objects", "a".repeat(64) + ".gz");
-    const orphan = resolve(root, "objects", "b".repeat(64) + ".gz");
-    writeFileSync(referenced, "referenced");
-    writeFileSync(orphan, "orphan");
+    const unused = publishFor(dbPath, objects, { dataset: "quote", status: 200, bodyText: "orphan" });
+    const referenced = resolve(objects, "objects", ref.digest + ".gz");
+    const orphan = resolve(objects, "objects", unused.digest + ".gz");
+    utimesSync(referenced, 1, 1);
     const old = new Date(Date.now() - 48 * 3600 * 1000);
     utimesSync(orphan, old, old);
     const backupDir = resolve(tmp, "backup");
@@ -59,7 +79,7 @@ test("backup_restores_consistent_sqlite_and_sweeps_only_expired_orphans", async 
     const restoredConn = openDatabase(resolve(restored, "state.db"));
     assert.equal(restoredConn.db.prepare("SELECT name FROM instruments WHERE symbol='AAPL'").get().name, "Apple");
     restoredConn.close();
-    const tampered = resolve(backupDir, "objects", "a".repeat(64) + ".gz");
+    const tampered = resolve(backupDir, "state.db-objects", "objects", ref.digest + ".gz");
     writeFileSync(tampered, "changed!");
     await assert.rejects(restore(backupDir, resolve(tmp, "restored-2")), /size mismatch|digest mismatch/);
     const removed = await sweep(root, Date.now());
@@ -84,11 +104,11 @@ async function archive(tmp: string, external: boolean) {
   };
   capture.byteLength = Buffer.byteLength(capture.bodyText);
   capture.digest = createHash("sha256").update(capture.bodyText).digest("hex");
-  const ref = await stageObject(objects, capture);
   const conn = openDatabase(dbPath);
   const db = conn.db;
   try {
     applySqliteMigrations(conn);
+    const ref = publishFor(dbPath, objects, capture);
     db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
       VALUES ('r','{}','test','success','t','t')`);
     db.prepare("INSERT INTO yahoo_objects VALUES (?,?,?,?, 't')").run(ref.digest, ref.bytes, ref.kind, objects);
@@ -246,7 +266,7 @@ test("sweep spares an active warehouse writer and only removes its abandoned sta
   const { root, dbPath, input } = await archive(tmp, false);
   const conn = openDatabase(dbPath);
   t.after(() => conn.close());
-  const staging = resolve(root, "wh", ".staging", "writer");
+  const staging = resolve(dbPath + "-warehouse", ".staging", "writer");
   mkdirSync(staging, { recursive: true });
   const pending = resolve(staging, "part.parquet");
   writeFileSync(pending, "pending");
@@ -286,10 +306,10 @@ test("reusing an expired orphan renews the grace period before its reference com
   const { root, dbPath, capture } = await archive(tmp, false);
   const objects = dbPath + "-objects";
   const pending = { ...capture, bodyText: '{"new":true}' };
-  const ref = await stageObject(objects, pending);
+  const ref = publishFor(dbPath, objects, pending);
   const path = resolve(objects, "objects", ref.digest + ".gz");
   utimesSync(path, 1, 1);
-  await stageObject(objects, pending);
+  publishFor(dbPath, objects, pending);
   assert.deepEqual(await sweep(root, Date.now()), []);
   assert.ok(existsSync(path));
 });
@@ -384,4 +404,141 @@ test("a broken SQLite header cannot silently turn a library into a loose-file ba
   writeFileSync(dbPath, "broken");
   await assert.rejects(backup(root, resolve(tmp, "copy")), /SQLite/);
   assert.ok(!existsSync(resolve(tmp, "copy")));
+});
+
+test("sweeping a different library cannot collect another database's external objects", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-external-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { dbPath, file, capture } = await archive(tmp, true);
+  const other = resolve(tmp, "source", "external");
+  const neighbor = openDatabase(resolve(other, "neighbor.sqlite"));
+  try {
+    applySqliteMigrations(neighbor);
+  } finally {
+    neighbor.close();
+  }
+  utimesSync(file, 1, 1);
+  const removed = await sweep(other, Date.now());
+  const owner = openDatabase(dbPath);
+  try {
+    assert.equal((await readCaptureBody(owner.db, "r", "c")).toString(), capture.bodyText);
+    assert.deepEqual(removed, []);
+  } finally {
+    owner.close();
+  }
+});
+
+test("a default-looking directory and a local database do not prove ownership", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-unowned-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const db = openDatabase(resolve(tmp, "state.db"));
+  applySqliteMigrations(db);
+  db.close();
+  const objects = db.path + "-objects";
+  const dir = resolve(objects, "objects");
+  mkdirSync(dir, { recursive: true });
+  for (const suffix of [".gz", ".gz.tmp-abandoned"]) {
+    const file = resolve(dir, "b".repeat(64) + suffix);
+    writeFileSync(file, "unknown owner");
+    utimesSync(file, 1, 1);
+  }
+  const loose = resolve(tmp, "notes.tmp");
+  writeFileSync(loose, "keep");
+  utimesSync(loose, 1, 1);
+  assert.deepEqual(await sweep(tmp, Date.now()), []);
+});
+
+test("sweep checks the library ID even when the database path is reused", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-replaced-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { root, dbPath, file, capture } = await archive(tmp, false);
+  const original = resolve(tmp, "original.sqlite");
+  renameSync(dbPath, original);
+  const replacement = openDatabase(dbPath);
+  applySqliteMigrations(replacement);
+  replacement.close();
+  assert.throws(() => publishFor(dbPath, dbPath + "-objects", capture), /owner|library/);
+  utimesSync(file, 1, 1);
+  assert.deepEqual(await sweep(root, Date.now()), []);
+  const owner = openDatabase(original);
+  try {
+    assert.equal((await readCaptureBody(owner.db, "r", "c")).toString(), capture.bodyText);
+  } finally {
+    owner.close();
+  }
+});
+
+test("two libraries cannot silently publish into the same managed object directory", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-shared-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { dbPath, capture } = await archive(tmp, false);
+  const other = openDatabase(resolve(tmp, "other.sqlite"));
+  applySqliteMigrations(other);
+  other.close();
+  assert.throws(() => publishFor(other.path, dbPath + "-objects", capture), /owner|library/);
+});
+
+test("restoring through a parent alias binds GC to the restored database", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-restore-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { root, capture } = await archive(tmp, true);
+  const copy = resolve(tmp, "copy");
+  await backup(root, copy);
+  const alias = resolve(tmp, "alias");
+  symlinkSync(tmp, alias, "dir");
+  const restored = resolve(alias, "restored");
+  await restore(copy, restored);
+  const dbPath = resolve(restored, "prices.sqlite");
+  const orphan = publishFor(dbPath, dbPath + "-objects", { ...capture, bodyText: "orphan" });
+  const file = resolve(tmp, "restored", "prices.sqlite-objects", "objects", orphan.digest + ".gz");
+  utimesSync(file, 1, 1);
+  assert.deepEqual(await sweep(restored, Date.now()), [file]);
+  const db = openDatabase(dbPath);
+  try {
+    assert.equal((await readCaptureBody(db.db, "r", "c")).toString(), capture.bodyText);
+  } finally {
+    db.close();
+  }
+});
+
+test("sweep respects the library ID even if the physical database did not change", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-id-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { root, dbPath, capture } = await archive(tmp, false);
+  const ref = publishFor(dbPath, dbPath + "-objects", { ...capture, bodyText: "unreferenced" });
+  const path = resolve(dbPath + "-objects", "objects", ref.digest + ".gz");
+  utimesSync(path, 1, 1);
+  const conn = openDatabase(dbPath);
+  try {
+    conn.db.exec("UPDATE yahoo_library SET library_id='foreign'");
+    assert.deepEqual(await sweep(root, Date.now()), []);
+    assert.ok(existsSync(path));
+  } finally {
+    conn.close();
+  }
+});
+
+test("sweep uses the failed warehouse attempt owner when the job has a lease", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-attempt-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { root, dbPath, input } = await archive(tmp, false);
+  const conn = openDatabase(dbPath);
+  try {
+    conn.db.prepare("INSERT INTO yahoo_generation_jobs VALUES ('job',?,'failed','t')").run(input.id);
+    conn.db.exec(`CREATE TABLE IF NOT EXISTS yahoo_generation_leases (
+      job_id TEXT PRIMARY KEY, owner TEXT UNIQUE, expires_at_ms INTEGER);
+      INSERT INTO yahoo_generation_leases(job_id,owner,expires_at_ms) VALUES ('job','attempt-owner',1)`);
+  } finally {
+    conn.close();
+  }
+  const paths = ["job", "attempt-owner"].map(id => {
+    const dir = resolve(dbPath + "-warehouse", ".staging", id);
+    mkdirSync(dir, { recursive: true });
+    const path = resolve(dir, "part.parquet");
+    writeFileSync(path, "old");
+    utimesSync(path, 1, 1);
+    return path;
+  });
+  assert.deepEqual(await sweep(root, Date.now()), [paths[1]]);
+  assert.ok(existsSync(paths[0]));
 });
