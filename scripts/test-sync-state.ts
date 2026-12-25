@@ -1,8 +1,10 @@
 /** Stock sync outcomes must never write Yahoo cursors. */
+import { useMockAgent } from "./offline-providers.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { MockAgent } from "undici";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 
@@ -92,13 +94,26 @@ await check("repeated identical writes are idempotent (no duplicate sync_state r
   assert.equal(rows.length, 1);
 });
 
-await check("syncSectors on an empty SQLite database completes without MySQL or network", async () => {
-  const result = await syncSectors();
-  assert.equal(result.sectors.length, 0);
-});
-
 await check("Investing cannot bootstrap a Yahoo instrument or call a hidden resolver", async () => {
   await assert.rejects(syncInvesting("NOSUCHSYMBOL"), /missing projected instrument/);
+});
+
+await check("a new database retains the default sectors even when Yahoo is unavailable", async () => {
+  closeStorageBackend();
+  process.env.YAHOO_STOCK_MCP_SQLITE_PATH = resolve(tmp, "new.db");
+  const agent = new MockAgent();
+  useMockAgent(agent);
+  agent.get(/.*/).intercept({ path: /.*/ }).reply(404, "offline").persist();
+  try {
+    const result = await syncSectors();
+    assert.equal(result.sectors.length, 12);
+    assert.equal(result.status, "failed");
+    assert.ok(result.sectors.every((s) => s.runId), "all ETFs must reach Yahoo acquisition");
+    const fresh = await sqliteDatabase();
+    assert.equal(fresh.prepare("SELECT count(*) n FROM sectors").get().n, 12);
+  } finally {
+    await agent.close();
+  }
 });
 
 closeStorageBackend();

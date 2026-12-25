@@ -36,6 +36,7 @@ const db = await sqliteDatabase();
 const agent = new MockAgent();
 useMockAgent(agent);
 const requests: URL[] = [];
+const sectorEtfs = ["XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU", "XLV", "XLY", "SPY"];
 let bad = "";
 let clock = Date.parse("2026-12-24T00:27:44Z");
 const session = Date.parse("2026-12-23T14:30:00Z") / 1000;
@@ -73,7 +74,7 @@ function payload(url: URL) {
     const day = interval === "1d";
     const row = structuredClone(yahoo.chart.chart.result[0]);
     row.meta = { symbol: bad === "foreign" ? "OTHER" : symbol, dataGranularity: interval, currency: "USD" };
-    if (day && symbol === "XLE")
+    if (day && sectorEtfs.includes(symbol))
       row.timestamp = [3, 2, 1].map((days) => Math.floor(Date.now() / 86400000 - days) * 86400);
     if (!day) {
       row.timestamp = [session, session + 60, clock / 1000];
@@ -267,13 +268,23 @@ try {
     bad = "";
     assert.equal((await run()).exitCode, 0);
     assert.equal(state().error_count, 0);
-    db.exec("INSERT INTO sectors(sector_code,name,etf_symbol,is_benchmark) VALUES ('XLE','Energy','XLE',0)");
+    assert.equal(count("sectors"), 0);
     const sector = await syncSectors({ members: false });
+    assert.deepEqual(sector.sectors.map((s) => s.sector_code), sectorEtfs);
     assert.equal(sector.status, "success", JSON.stringify(sector));
+    assert.ok(sector.sectors.every((s) => s.bars === 3));
     assert.equal(count("sector_members"), 0);
-    assert.ok(db.prepare("SELECT instrument_id FROM sectors WHERE sector_code='XLE'").get().instrument_id);
+    const linked = db.prepare(`SELECT s.sector_code, s.is_benchmark FROM sectors s
+      JOIN instruments i ON i.id=s.instrument_id AND i.symbol=s.etf_symbol
+      WHERE s.sector_code=s.etf_symbol ORDER BY s.is_benchmark, s.sector_code`).all();
+    assert.deepEqual(linked.map((s: any) => s.sector_code), sectorEtfs);
+    assert.deepEqual(linked.filter((s: any) => s.is_benchmark).map((s: any) => s.sector_code), ["SPY"]);
+
+    db.exec("DELETE FROM sectors WHERE sector_code!='XLE'; UPDATE sectors SET name='Custom Energy'");
     const members = await syncSectors();
     assert.equal(members.status, "success", JSON.stringify(members));
+    assert.deepEqual(members.sectors.map((s) => s.name), ["Custom Energy"]);
+    assert.equal(count("sectors"), 1);
     assert.equal(members.sectors[0].members, 3);
     const rows = db.prepare("SELECT symbol,name,weight FROM sector_members ORDER BY weight DESC").all();
     assert.deepEqual(
