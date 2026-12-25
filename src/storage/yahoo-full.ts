@@ -17,9 +17,9 @@ import type {
 } from "../providers/yahoo-contracts.js";
 import { canonicalQuery, validateJsonPointer } from "../providers/yahoo-contracts.js";
 import { sanitizeYahooQuery, sanitizeYahooBody, parseJsonExact, readJsonPointer, serializeJsonExact, flattenResponseText } from "../providers/yahoo-transport.js";
-import { publishInTransaction, type Lease } from "./yahoo-work.js";
+import { assertCurrentLease, publishInTransaction, type Lease } from "./yahoo-work.js";
 import { extendInTransaction, settleAttemptInTransaction } from "./yahoo-budget.js";
-import { defaultObjectRoot, objectKind, readBody, publishObject } from "./yahoo-objects.js";
+import { defaultObjectRoot, isDiscovery, readBody, publishObject, registerObject, scanBody } from "./yahoo-objects.js";
 
 function dbNow(): string {
   return new Date().toISOString();
@@ -407,11 +407,20 @@ export async function saveYahooCapture(input: {
   template?: TemplateEvidence;
 }): Promise<void> {
   const db = await sqliteDatabase();
-  const { runId, task, capture } = input;
-  const leaves: Leaf[] = capture.leaves ?? [];
+  const { runId, task } = input;
+  const leaves: Leaf[] = input.capture.leaves ?? [];
   const objectRoot = defaultObjectRoot();
-  const storedBytes = Buffer.byteLength(capture.bodyText, "utf8");
+  const storedBytes = Buffer.byteLength(input.capture.bodyText, "utf8");
+  if ((isDiscovery(task.dataset) || isDiscovery(task.request.purpose ?? "") || isDiscovery(input.capture.dataset)) &&
+      (storedBytes || leaves.length || !isDiscovery(input.capture.dataset))) {
+    throw new Error("discovery capture must retain only stripped evidence");
+  }
   withSqliteTransaction(db, () => {
+    // Reuse shares response bytes. Each consumer still needs an immutable
+    // journal entry, including when both consumers belong to the same run.
+    const collision = db.prepare("SELECT 1 FROM yahoo_captures WHERE run_id=? AND id=?").get(runId, input.capture.id);
+    const capture = { ...input.capture };
+    if (collision) capture.id = randomUUID().replaceAll("-", "");
     if (input.lease) {
       const attempts = input.attemptIds ?? [];
       const last = attempts.at(-1);
@@ -421,12 +430,19 @@ export async function saveYahooCapture(input: {
       for (const id of attempts) {
         settleAttemptInTransaction(db, id, id === last ? storedBytes : 0);
       }
-      publishInTransaction(db, input.lease, capture, (input.now ?? Date.now)());
+      assertCurrentLease(db, input.lease, (input.now ?? Date.now)());
     }
+    const objectRef = publishObject(objectRoot, capture, db);
+    const evidenceOnly = isDiscovery(capture.dataset) || (capture.status === 0 && !storedBytes && capture.error != null);
+    if (!evidenceOnly) {
+      capture.byteLength = objectRef.bytes;
+      capture.digest = objectRef.digest;
+    }
+    registerObject(db, objectRef, objectRoot, new Date().toISOString());
+    if (input.lease) publishInTransaction(db, input.lease, capture, (input.now ?? Date.now)());
     input.onCommit?.();
-    const objectRef = publishObject(objectRoot, capture);
     db.prepare(
-      `INSERT OR REPLACE INTO yahoo_captures
+      `INSERT INTO yahoo_captures
        (run_id, id, task_key, dataset, scope_key, variant, method, host, path, query_json, request_body,
         fetched_at, http_status, content_type, byte_length, digest, body_text, redacted_paths_json,
         dynamic, error)
@@ -453,19 +469,13 @@ export async function saveYahooCapture(input: {
       capture.dynamic ? 1 : 0,
       capture.error
     );
-    db.prepare(
-      `INSERT OR IGNORE INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
-       VALUES (?,?,?,?,?)`
-    ).run(objectRef.digest, objectRef.bytes, objectKind(capture), objectRoot, new Date().toISOString());
     const nextCommit = Number(db.prepare(
       "SELECT COALESCE(MAX(commit_index),0) + 1 AS seq FROM yahoo_capture_refs WHERE run_id = ?"
     ).get(runId).seq);
     db.prepare(
       `INSERT INTO yahoo_capture_refs
        (run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
-       VALUES (?,?,?,?,?,?)
-       ON CONFLICT(run_id,capture_id) DO UPDATE SET
-         object_digest=excluded.object_digest, leaf_count=excluded.leaf_count, commit_index=excluded.commit_index`
+       VALUES (?,?,?,?,?,?)`
     ).run(runId, capture.id, objectRef.digest, leaves.length, nextCommit, new Date().toISOString());
     db.prepare(
       `UPDATE yahoo_tasks SET status = ?, terminal = ?, issue = ?,
@@ -571,13 +581,14 @@ function aggregateStatus(statuses: string[]): TaskStatus {
 export async function finishYahooRun(
   runId: string,
   status: "success" | "partial" | "paused" | "failed" | "cancelled",
-  error?: string | null
+  error?: string | null,
+  retryAtMs = 0
 ): Promise<void> {
   const db = await sqliteDatabase();
   db.prepare(
     `UPDATE yahoo_runs SET status = ?, finished_at = CASE WHEN ? IN ('success','partial','failed','cancelled') THEN ? ELSE NULL END,
-       updated_at = ?, error = COALESCE(?, error) WHERE id = ?`
-  ).run(status, status, dbNow(), dbNow(), error ?? null, runId);
+       updated_at = ?, error = COALESCE(?, error), retry_at_ms = MAX(retry_at_ms, ?) WHERE id = ?`
+  ).run(status, status, dbNow(), dbNow(), error ?? null, retryAtMs, runId);
 }
 
 export async function readYahooIssues(runId: string): Promise<string[]> {
@@ -662,11 +673,12 @@ type LeafPosition = {
   captureId: string;
   // null points at the start of a capture, "" is a real root pointer.
   pointer: string | null;
+  byteOffset?: number;
 };
 const LEAF_CURSOR_VERSION = 2;
 
-function encodeLeafCursor({ runId, through, captureId, pointer }: LeafPosition, binding: string): string {
-  const position = { version: LEAF_CURSOR_VERSION, runId, through, captureId, pointer };
+function encodeLeafCursor({ runId, through, captureId, pointer, byteOffset }: LeafPosition, binding: string): string {
+  const position = { version: LEAF_CURSOR_VERSION, runId, through, captureId, pointer, byteOffset };
   const checksum = createHash("sha256").update(JSON.stringify(position)).update(binding).digest("base64url");
   return Buffer.from(JSON.stringify({ ...position, checksum })).toString("base64url");
 }
@@ -680,33 +692,40 @@ function decodeLeafCursor(cursor: string): LeafPosition {
   }
   if (data?.version !== LEAF_CURSOR_VERSION || typeof data.runId !== "string" ||
       !Number.isSafeInteger(data.through) || data.through < 0 || typeof data.captureId !== "string" ||
+      (data.byteOffset !== undefined && (!Number.isSafeInteger(data.byteOffset) || data.byteOffset <= 0)) ||
       (data.pointer !== null && typeof data.pointer !== "string")) {
     throw new Error("invalid yahoo leaf cursor");
   }
   return data;
 }
 
-// Reuse at most one decoded page source. readBody still validates the gzip
+// Reuse at most one decoded page source. scanBody still validates the gzip
 // file and digest on every read so a missing or altered object fails closed.
 let lastPage: {digest:string; contentType:string; leaves:Leaf[]} | undefined;
 
-export async function queryYahooLeaves(input: LeafQuery): Promise<{
-  rows: LeafRow[]; nextCursor: string | null; scannedBytes: number;
-}> {
-  const db = await sqliteDatabase();
+export async function queryYahooLeaves(input: LeafQuery) {
+  return scanHistory(await sqliteDatabase(), input, Date.now() + 1000, true);
+}
+
+export async function scanHistory(
+  db: Awaited<ReturnType<typeof sqliteDatabase>>, input: LeafQuery, deadline: number, allowSmallObject: boolean,
+): Promise<{ rows: LeafRow[]; nextCursor: string | null; scannedBytes: number }> {
   const cursor = input.cursor == null ? null : decodeLeafCursor(input.cursor);
   const requested = input.runId ?? cursor?.runId;
+  // Pre-0021 object archives have a library ID but no work_snapshot.
   const run = requested != null
-    ? db.prepare("SELECT id, catalog_version FROM yahoo_runs WHERE id = ?").get(requested)
-    : db.prepare("SELECT id, catalog_version FROM yahoo_runs ORDER BY started_at DESC, id DESC LIMIT 1").get();
-  if (cursor && run?.id !== cursor.runId) throw new Error("invalid yahoo leaf cursor for run");
+    ? db.prepare("SELECT * FROM yahoo_runs WHERE id = ?").get(requested)
+    : db.prepare("SELECT * FROM yahoo_runs ORDER BY started_at DESC, id DESC LIMIT 1").get();
+  if (cursor && run?.id !== cursor.runId) throw new Error("invalid yahoo leaf cursor for another capture or run");
   if (!run) return { rows: [], nextCursor: null, scannedBytes: 0 };
   const runId = String(run.id);
   const libraryRow = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get() as any;
   const libraryId = libraryRow?.library_id == null ? "" : String(libraryRow.library_id);
+  if (!libraryId) throw new Error("missing Yahoo history cursor library identity");
   const binding = JSON.stringify([
     libraryId,
     run.catalog_version,
+    run.work_snapshot,
     input.dataset ?? null,
     input.scopeKey ?? null,
     input.variant ?? null,
@@ -716,11 +735,11 @@ export async function queryYahooLeaves(input: LeafQuery): Promise<{
     input.valueContains ?? null,
     input.valueType ?? null,
   ]);
-  if (cursor && encodeLeafCursor(cursor, binding) !== input.cursor) throw new Error("invalid yahoo leaf cursor for query");
+  if (cursor && encodeLeafCursor(cursor, binding) !== input.cursor) throw new Error("invalid yahoo leaf cursor for another library, capture or query");
   const through = cursor?.through ?? Number(db.prepare(
     "SELECT COALESCE(MAX(commit_index),0) AS n FROM yahoo_capture_refs WHERE run_id=?"
   ).get(runId).n);
-  const where = ["c.run_id = ?", "r.commit_index <= ?"];
+  const where = ["c.run_id = ?", "(r.commit_index <= ? OR r.capture_id IS NULL)"];
   const params: any[] = [runId, through];
   if (cursor) { where.push("c.id >= ?"); params.push(cursor.captureId); }
   if (input.dataset) { where.push("c.dataset = ?"); params.push(input.dataset); }
@@ -730,22 +749,30 @@ export async function queryYahooLeaves(input: LeafQuery): Promise<{
   const captures = db.prepare(
     `SELECT c.id, c.dataset, c.scope_key, c.variant, c.content_type, r.object_digest, r.leaf_count
      FROM yahoo_captures c
-     JOIN yahoo_capture_refs r ON r.run_id = c.run_id AND r.capture_id = c.id
+     LEFT JOIN yahoo_capture_refs r ON r.run_id = c.run_id AND r.capture_id = c.id
      WHERE ${where.join(" AND ")}
      ORDER BY c.id ASC LIMIT 1025`
   ).all(...params);
+  if (cursor && captures[0]?.id !== cursor.captureId) throw new Error("missing capture for Yahoo history cursor");
   const limit = Math.max(1, Math.min(500, input.limit ?? 100));
   const budget = Math.max(1, input.scanBytes ?? 4 * 1024 * 1024);
-  const deadline = Date.now() + 1000;
+  if (!Number.isSafeInteger(budget)) throw new Error("invalid Yahoo scan budget");
   const rows: LeafRow[] = [];
   let scannedBytes = 0;
   for (const [index,c] of captures.entries()) {
     const captureId = String(c.id);
-    if (index && (index >= 1024 || scannedBytes >= budget || Date.now() >= deadline)) {
-      return { rows, scannedBytes, nextCursor: encodeLeafCursor({runId,through,captureId,pointer:null},binding) };
+    const position: LeafPosition = cursor?.captureId === captureId ? cursor : { runId, through, captureId, pointer: null };
+    if (index >= 1024 || scannedBytes >= budget || Date.now() >= deadline) {
+      return { rows, scannedBytes, nextCursor: encodeLeafCursor(position, binding) };
     }
-    const body = await readBody(db, runId, captureId);
-    scannedBytes += body.length;
+    const offset = position.byteOffset ?? 0;
+    const slice = await scanBody(db, runId, captureId, offset, budget - scannedBytes, deadline, allowSmallObject);
+    scannedBytes += slice.scannedBytes;
+    if (!slice.body) {
+      const nextCursor = encodeLeafCursor({ ...position, byteOffset: offset + slice.scannedBytes }, binding);
+      return { rows, scannedBytes, nextCursor };
+    }
+    const body = slice.body;
     if (!body.length && !c.leaf_count) continue;
     const digest = String(c.object_digest);
     const contentType = String(c.content_type ?? "");
@@ -768,6 +795,10 @@ export async function queryYahooLeaves(input: LeafQuery): Promise<{
       }
     }
     for (let i=start; i<leaves.length; i++) {
+      if (i > start && (i - start) % 256 === 0 && Date.now() >= deadline) {
+        const nextCursor = encodeLeafCursor({ runId, through, captureId, pointer: leaves[i - 1].pointer }, binding);
+        return { rows, scannedBytes, nextCursor };
+      }
       const leaf = leaves[i];
       if (input.valueType && leaf.type !== input.valueType) continue;
       if (input.pathPrefix != null && !leaf.pointer.startsWith(input.pathPrefix)) continue;
@@ -942,16 +973,27 @@ export function selectTaskRequestSpec(task: YahooTask): YahooRequestSpec {
   return task.request;
 }
 
+// A rejected session may have no capture, including after an earlier network
+// failure. A real response supersedes that evidence even at the same timestamp.
+const retryableFailure = `status='failed' AND COALESCE((
+    SELECT c.http_status=0 FROM yahoo_captures c
+    JOIN yahoo_capture_refs r ON r.run_id=c.run_id AND r.capture_id=c.id
+    WHERE c.run_id=yahoo_tasks.run_id AND c.task_key=yahoo_tasks.task_key
+    ORDER BY r.commit_index DESC LIMIT 1
+  ), terminal='transport-rejected')`;
+
+export function hasRetryableYahooFailure(db: Awaited<ReturnType<typeof sqliteDatabase>>, runId: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM yahoo_tasks WHERE run_id=? AND ${retryableFailure} LIMIT 1`).get(runId);
+}
+
 // The exclusive owner recovers the run, tasks and their coverage together.
 // A second crash before the next capture must leave a runnable queue.
 export async function recoverYahooQueue(runId: string): Promise<boolean> {
   const db = await sqliteDatabase();
   return withSqliteTransaction(db, () => {
     const changed = db.prepare(`UPDATE yahoo_tasks SET status='pending', issue=NULL, terminal=NULL
-      WHERE run_id=? AND (status='running' OR (
-        status='failed' AND terminal='transport-rejected' AND NOT EXISTS (
-          SELECT 1 FROM yahoo_captures c WHERE c.run_id=yahoo_tasks.run_id AND c.task_key=yahoo_tasks.task_key
-        ))) RETURNING scope_key,dataset,variant`).all(runId);
+      WHERE run_id=? AND (status='running' OR (${retryableFailure}))
+      RETURNING scope_key,dataset,variant`).all(runId);
     if (!db.prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND status='pending' LIMIT 1").get(runId))
       return false;
     db.prepare(`UPDATE yahoo_runs SET status='running', finished_at=NULL, updated_at=CURRENT_TIMESTAMP

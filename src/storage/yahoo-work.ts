@@ -56,7 +56,7 @@ function workKey(db: any, runId: string, task: YahooTask): { key: string; market
     snapshot,
     source: "yahoo",
     dataset: task.dataset,
-    scopeKey: regional ? "market:" + regional[1].toUpperCase() : task.scopeKey,
+    scopeKey: task.dataset === "search" ? "search" : regional ? "market:" + regional[1].toUpperCase() : task.scopeKey,
     lang: manifest.lang ?? query.lang ?? null,
     region: marketForTask(task, manifest),
     ruleVersion: String(run?.catalog_version ?? "unknown"),
@@ -158,6 +158,19 @@ export function release(db: any, lease: Lease, nowMs: number): void {
   db.prepare(
     "UPDATE yahoo_work_claims SET released_at = ? WHERE work_key = ? AND generation = ? AND owner = ? AND released_at IS NULL"
   ).run(nowMs, lease.key, lease.generation, lease.owner);
+}
+
+// Cookie, crumb, redirects and retries each have their own timeout. Only a
+// live generation can extend its window before the next network operation.
+export function renewForSend(db: any, lease: Lease, now: number, timeoutMs: number): void {
+  if (lease.expiresAt > now + timeoutMs + 1000) return;
+  const expiresAt = now + timeoutMs + 60_000;
+  withSqliteTransaction(db, () => {
+    assertCurrentLease(db, lease, now);
+    db.prepare("UPDATE yahoo_work_claims SET expires_at=? WHERE work_key=? AND generation=? AND owner=?")
+      .run(expiresAt, lease.key, lease.generation, lease.owner);
+  });
+  lease.expiresAt = expiresAt;
 }
 
 export function publish(

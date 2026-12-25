@@ -277,6 +277,41 @@ test("sweep spares an active warehouse writer and only removes its abandoned sta
   assert.deepEqual(await sweep(root, Date.now()), [pending]);
 });
 
+test("an expired generation lease allows unrelated orphan GC while preserving recoverable work", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v6-gc-lease-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const { root, dbPath, input, file, capture } = await archive(tmp, false);
+  const objects = dbPath + "-objects";
+  const unused = publishFor(dbPath, objects, { ...capture, bodyText: "orphan" });
+  const orphan = resolve(objects, "objects", unused.digest + ".gz");
+  const staging = resolve(dbPath + "-warehouse", ".staging", "attempt");
+  mkdirSync(staging, { recursive: true });
+  const pending = resolve(staging, "part.parquet");
+  writeFileSync(pending, "pending");
+  for (const path of [orphan, file, pending]) utimesSync(path, 1, 1);
+
+  const conn = openDatabase(dbPath);
+  try {
+    const db = conn.db;
+    db.prepare("INSERT INTO yahoo_generation_jobs VALUES ('job',?,'staging',CURRENT_TIMESTAMP)").run(input.id);
+    // A new pre-lease worker has a grace period, then an explicit lease controls liveness.
+    assert.deepEqual(await sweep(root, Date.now()), []);
+    db.exec("UPDATE yahoo_generation_jobs SET created_at='2000-01-01T00:00:00Z'");
+    db.prepare("INSERT INTO yahoo_generation_leases VALUES ('job','attempt',?)").run(Date.now() + 60_000);
+    // Advancing the file-age cutoff must never override a live worker's lease.
+    assert.deepEqual(await sweep(root, Date.now() + 172_800_000), []);
+    db.exec("UPDATE yahoo_generation_leases SET expires_at_ms=1");
+    assert.deepEqual(await sweep(root, Date.now()), [orphan]);
+    assert.ok(!existsSync(orphan));
+    assert.ok(existsSync(pending));
+    assert.equal((await readCaptureBody(db, "r", "c")).toString(), capture.bodyText);
+    assert.equal(db.prepare("SELECT digest FROM yahoo_input_objects WHERE input_id=?").get(input.id)?.digest, capture.digest);
+    assert.equal(db.prepare("SELECT state FROM yahoo_generation_jobs WHERE job_id='job'").get()?.state, "staging");
+  } finally {
+    conn.close();
+  }
+});
+
 test("backup rejects missing capture references instead of publishing unreplayable metadata", async (t) => {
   const tmp = mkdtempSync(resolve(tmpdir(), "v6-missing-ref-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));

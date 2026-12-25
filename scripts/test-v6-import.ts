@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync,
+  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -76,6 +76,7 @@ test("v5_roundtrip_with_wal", async () => {
 function legacyArchive(tmp: string) {
   const conn = openDatabase(resolve(tmp, "old.sqlite"));
   applySqliteMigrations(conn, loadSqliteMigrations().slice(0, 7));
+  conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   const body = '{"x":1.00}';
   conn.db.exec(`
     INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
@@ -89,6 +90,66 @@ function legacyArchive(tmp: string) {
   conn.db.exec("INSERT INTO yahoo_leaves VALUES ('r','c','t','quote','US','v','/x','number','1.00')");
   return conn;
 }
+
+function offlineWalSnapshot(tmp: string) {
+  const legacy = legacyArchive(tmp);
+  const src = resolve(tmp, "snapshot.sqlite");
+  try {
+    copyFileSync(legacy.path, src);
+    copyFileSync(legacy.path + "-wal", src + "-wal");
+  } finally {
+    legacy.close();
+  }
+  return src;
+}
+
+for (const dryRun of [true, false]) {
+  test(`hard links cannot silently omit a committed WAL during ${dryRun ? "preview" : "import"}`, async (t) => {
+    const tmp = mkdtempSync(resolve(tmpdir(), "v5-hardlink-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const src = offlineWalSnapshot(tmp);
+    const alias = resolve(tmp, "alias.sqlite");
+    const dst = resolve(tmp, "new");
+    const before = readFileSync(src + "-wal");
+    linkSync(src, alias);
+    for (const path of [alias, src]) {
+      await assert.rejects(importV5(path, dst, dryRun), /hard link.*snapshot/i);
+      assert.equal(existsSync(dst), false);
+    }
+    assert.deepEqual(readFileSync(src + "-wal"), before);
+  });
+}
+
+test("a file symlink imports the real WAL in both preview and sealed snapshots", async (t) => {
+  const tmp = mkdtempSync(resolve(tmpdir(), "v5-link-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const src = offlineWalSnapshot(tmp);
+  const alias = resolve(tmp, "alias.sqlite");
+  symlinkSync(src, alias, "file");
+  const dst = resolve(tmp, "new");
+  const before = readFileSync(src + "-wal");
+  const dry = await importV5(alias, dst, true);
+  assert.deepEqual([dry.captures, dry.leaves, dry.sealed], [1, 1, false]);
+  assert.equal(existsSync(dst), false);
+  const report = await importV5(alias, dst);
+  assert.deepEqual([report.captures, report.leaves, report.sealed], [1, 1, true]);
+  const copy = openDatabase(resolve(dst, "alias.sqlite"));
+  try {
+    assert.equal((await readBody(copy.db, "r", "c")).toString(), '{"x":1.00}');
+    assert.equal(copy.db.prepare("SELECT leaf_count FROM yahoo_capture_refs").get()?.leaf_count, 1);
+  } finally {
+    copy.close();
+  }
+  assert.deepEqual(readFileSync(src + "-wal"), before);
+  const changed = resolve(tmp, "changed");
+  const importing = importV5(alias, changed);
+  truncateSync(src + "-wal", before.length - 1);
+  await assert.rejects(importing, /source archive changed/);
+  assert.equal(existsSync(changed), false);
+  for (const dryRun of [true, false]) {
+    await assert.rejects(importV5(alias, resolve(tmp, "torn"), dryRun), /WAL/);
+  }
+});
 
 for (const [name, change] of [
   ["digest", "UPDATE yahoo_captures SET digest=lower(hex(zeroblob(32)))"],

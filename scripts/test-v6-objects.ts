@@ -43,6 +43,11 @@ test("one_object_two_refs", async () => {
     db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)").run(first.digest, first.bytes, first.kind, root, new Date().toISOString());
     const second = await stageObject(root, capture);
     assert.equal(first.digest, second.digest);
+    db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES ('run','{}','test','success','t','t')`);
+    db.prepare(`INSERT INTO yahoo_captures VALUES
+      ('run',?,'task','quote','symbol:AAPL','quote','GET','h','/','{}',NULL,'t',200,'application/json',?,?, '','[]',0,NULL)`)
+      .run(capture.id, first.bytes, first.digest);
     db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)").run("run", "c1", first.digest, 0, 1, new Date().toISOString());
     const body = await readBody(db, "run", "c1");
     assert.deepEqual(body, Buffer.from(capture.bodyText));

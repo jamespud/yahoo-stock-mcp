@@ -43,6 +43,11 @@ test("cursor_survives_append_not_cross_library", async () => {
     const ref = await stageObject(root, capture);
     db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
       .run(ref.digest, ref.bytes, ref.kind, root, new Date().toISOString());
+    db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES ('run','{}','test','success','t','t')`);
+    db.prepare(`INSERT INTO yahoo_captures VALUES
+      ('run',?,'task','quote','symbol:AAPL','quote','GET','h','/','{}',NULL,'t',200,'application/json',?,?, '','[]',0,NULL)`)
+      .run(capture.id, ref.bytes, ref.digest);
     db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
       .run("run", "c1", ref.digest, 0, 1, new Date().toISOString());
     const empty = await scanLeaves(db, { runId: "run", captureId: "c1", limit: 1 }, 4096, Date.now() + 1000);
@@ -69,6 +74,11 @@ test("cursor_binds_capture_and_pages_exact_leaves", async () => {
     const ref = await stageObject(root, capture);
     db.prepare("INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at) VALUES (?,?,?,?,?)")
       .run(ref.digest, ref.bytes, ref.kind, root, new Date().toISOString());
+    db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES ('run','{}','test','success','t','t')`);
+    db.prepare(`INSERT INTO yahoo_captures VALUES
+      ('run',?,'task','quote','symbol:AAPL','quote','GET','h','/','{}',NULL,'t',200,'application/json',?,?, '','[]',0,NULL)`)
+      .run(capture.id, ref.bytes, ref.digest);
     db.prepare("INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at) VALUES (?,?,?,?,?,?)")
       .run("run", "c2", ref.digest, 3, 1, new Date().toISOString());
     const first = await scanLeaves(db, { runId: "run", captureId: "c2", limit: 2 }, 4096, Date.now() + 1000);

@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync,
   renameSync, rmSync, statfsSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { loadSqliteMigrations, openV5ImportCopy } from "./migrations.js";
-import { stageObject, writeObjectOwner } from "./yahoo-objects.js";
+import { isDiscovery, registerObject, stageObject, writeObjectOwner } from "./yahoo-objects.js";
 import { withSqliteTransaction } from "./sqlite.js";
 import { flattenResponseText } from "../providers/yahoo-transport.js";
 
@@ -23,6 +23,10 @@ export interface ImportReport {
 function sourceStamp(path: string): string {
   return ["", "-wal", "-journal"].map((suffix) => {
     const stat = statSync(path + suffix, { bigint: true, throwIfNoEntry: false });
+    // realpath resolves symlinks, but another hard link can have its own WAL name.
+    if (!suffix && stat && stat.nlink > 1n) {
+      throw new Error("source database has multiple hard links; provide an independent consistent SQLite snapshot");
+    }
     if (suffix === "-journal" && stat?.size) throw new Error("source has a rollback journal");
     return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/");
   }).join(",");
@@ -48,7 +52,9 @@ function checkDatabase(db: DatabaseSync): void {
 function verifyLeaves(db: DatabaseSync, row: Record<string, SQLOutputValue>): number {
   const body = String(row.body_text);
   const id = `${row.run_id}/${row.id}`;
-  const stripped = !body && (row.dataset === "discovery-page" || row.dataset === "discovery-asset");
+  const stripped = isDiscovery(String(row.dataset));
+  if (!stripped && isDiscovery(String(row.task_dataset))) throw new Error(`mislabeled discovery capture: ${id}`);
+  if (stripped && body) throw new Error(`unstripped discovery body: ${id}`);
   const failure = !body && row.error != null && row.http_status === 0;
   if (!stripped) {
     if (Buffer.byteLength(body) !== row.byte_length) throw new Error(`source capture byte length mismatch: ${id}`);
@@ -74,7 +80,9 @@ function verifyLeaves(db: DatabaseSync, row: Record<string, SQLOutputValue>): nu
 }
 
 export async function importV5(source: string, target: string, dryRun = false): Promise<ImportReport> {
-  const src = resolve(source);
+  // SQLite sidecars belong to the physical database. Keep the caller's name only for output.
+  const src = realpathSync(source);
+  const outputName = basename(source);
   const dst = resolve(target);
   const stat = statSync(src, { throwIfNoEntry: false });
   if (!stat?.isFile() || !stat.size) throw new Error(`source is not a SQLite file: ${src}`);
@@ -86,8 +94,8 @@ export async function importV5(source: string, target: string, dryRun = false): 
   const parent = dryRun ? tmpdir() : dirname(dst);
   mkdirSync(parent, { recursive: true });
   const staging = mkdtempSync(join(parent, ".yahoo-import-"));
-  const stagingDb = join(staging, basename(src));
-  const finalObjects = join(dst, basename(src) + "-objects");
+  const stagingDb = join(staging, outputName);
+  const finalObjects = join(dst, outputName + "-objects");
   const assertStable = () => {
     if (sourceStamp(src) !== before) throw new Error("source archive changed during import");
   };
@@ -119,7 +127,9 @@ export async function importV5(source: string, target: string, dryRun = false): 
       if (cut < 0) throw new Error("missing leaf retirement migration");
       conn.migrate(all.slice(0, cut));
       const keys = db.prepare("SELECT run_id,id FROM yahoo_captures ORDER BY run_id,fetched_at,id").all();
-      const getCapture = db.prepare("SELECT * FROM yahoo_captures WHERE run_id=? AND id=?");
+      const getCapture = db.prepare(`SELECT c.*,t.dataset AS task_dataset FROM yahoo_captures c
+        LEFT JOIN yahoo_tasks t ON t.run_id=c.run_id AND t.task_key=c.task_key
+        WHERE c.run_id=? AND c.id=?`);
       let verified = 0;
       let seq = 0;
       let runId: SQLOutputValue = null;
@@ -135,9 +145,7 @@ export async function importV5(source: string, target: string, dryRun = false): 
           dataset: String(row.dataset), bodyText: String(row.body_text), status: Number(row.http_status),
         });
         withSqliteTransaction(db, () => {
-          db.prepare(`INSERT INTO yahoo_objects(digest,bytes,kind,root_path,created_at)
-            VALUES (?,?,?,?,?) ON CONFLICT(digest) DO NOTHING`)
-            .run(ref.digest, ref.bytes, ref.kind, finalObjects, row.fetched_at);
+          registerObject(db, ref, finalObjects, String(row.fetched_at));
           db.prepare(`INSERT INTO yahoo_capture_refs(run_id,capture_id,object_digest,leaf_count,commit_index,created_at)
             VALUES (?,?,?,?,?,?)`).run(row.run_id, row.id, ref.digest, count, ++seq, row.fetched_at);
         });

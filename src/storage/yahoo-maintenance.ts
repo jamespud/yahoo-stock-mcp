@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { validJobId, type WarehouseManifest } from "../quant/warehouse.js";
-import { OBJECT_OWNER, fileIdentity, objectOwner, objectPath, readVerifiedObject, writeObjectOwner } from "./yahoo-objects.js";
+import { OBJECT_OWNER, assertCaptureReference, assertObjectOwner, fileIdentity, objectOwner, objectPath, readVerifiedObject, writeObjectOwner } from "./yahoo-objects.js";
 
 interface BackupFile {
   path: string;
@@ -76,9 +76,10 @@ function digestFiles(files: BackupFile[]): string {
     .digest("hex");
 }
 
-function listFiles(root: string): string[] {
+function listFiles(root: string, rejectLinks = false): string[] {
   const result: string[] = [];
   for (const item of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (rejectLinks && item.isSymbolicLink()) throw new Error("unsafe backup symlink: " + item.name);
     if (!item.isFile()) continue;
     const rel = relative(root, join(item.parentPath, item.name)).split(sep).join("/");
     if (rel !== "manifest.json") result.push(rel);
@@ -86,8 +87,8 @@ function listFiles(root: string): string[] {
   return result.sort();
 }
 
-function has(db: DatabaseSync, table: string): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+function has(db: DatabaseSync, name: string, type: "table" | "view" = "table"): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type=? AND name=?").get(type, name);
 }
 
 function copy(source: string, target: string): void {
@@ -121,7 +122,7 @@ function checkWarehouse(db: DatabaseSync, generation: string, root: string, mani
 // During backup, resolve references from the frozen DB only. During restore, use
 // only verified files already copied into staging, never open a source absolute path.
 function relocate(staging: string, rel: string, operation:
-  | { backup: true; copied: Set<string>; generationPrefixes: string[] }
+  | { backup: true; source: string; copied: Set<string>; generationPrefixes: string[] }
   | { backup: false; destination: string; files: string[] }
 ): void {
   const db = new DatabaseSync(member(staging, rel));
@@ -147,21 +148,36 @@ function relocate(staging: string, rel: string, operation:
       throw new Error("invalid SQLite snapshot");
     }
     if (has(db, "yahoo_objects")) {
-      if (has(db, "yahoo_captures") && db.prepare(`SELECT 1 FROM yahoo_captures c
-        LEFT JOIN yahoo_capture_refs r ON c.run_id=r.run_id AND c.id=r.capture_id
-        WHERE r.capture_id IS NULL LIMIT 1`).get()) throw new Error("missing Yahoo capture reference");
+      if (has(db, "yahoo_captures")) {
+        if (db.prepare(`SELECT 1 FROM yahoo_capture_refs r LEFT JOIN yahoo_captures c
+          ON c.run_id=r.run_id AND c.id=r.capture_id WHERE c.id IS NULL LIMIT 1`).get()) {
+          throw new Error("missing Yahoo capture metadata");
+        }
+        for (const row of db.prepare("SELECT run_id,id FROM yahoo_captures").iterate()) {
+          assertCaptureReference(db, String(row.run_id), String(row.id));
+        }
+      }
       if (has(db, "yahoo_input_objects") && db.prepare(`SELECT 1 FROM yahoo_input_objects i
-        LEFT JOIN yahoo_objects o ON o.digest=i.digest WHERE o.digest IS NULL LIMIT 1`).get()) {
-        throw new Error("frozen input is missing a Yahoo object");
+        LEFT JOIN yahoo_capture_refs r ON r.run_id=i.run_id AND r.capture_id=i.capture_id
+        LEFT JOIN yahoo_captures c ON c.run_id=i.run_id AND c.id=i.capture_id
+        WHERE r.object_digest IS NOT i.digest OR r.commit_index IS NOT i.seq OR c.dataset IS NOT i.dataset LIMIT 1`).get()) {
+        throw new Error("frozen input has a missing or mismatched Yahoo capture reference");
       }
       const update = db.prepare("UPDATE yahoo_objects SET root_path=? WHERE digest=?");
+      const checkedRoots = new Set<string>();
       let bound = false;
       for (const row of db.prepare("SELECT digest,bytes,root_path FROM yahoo_objects").all()) {
         const digest = String(row.digest);
         const old = String(row.root_path);
         const name = assetRoot(old, rel + "-objects", `objects/${digest}.gz`);
         const root = member(staging, name);
-        if (operation.backup) include(objectPath(old, digest), objectPath(root, digest));
+        if (operation.backup) {
+          if (!checkedRoots.has(old)) {
+            assertObjectOwner(db, old, operation.source);
+            checkedRoots.add(old);
+          }
+          include(objectPath(old, digest), objectPath(root, digest));
+        }
         readVerifiedObject(root, digest, Number(row.bytes));
         if (!operation.backup && !bound && name === rel + "-objects" && has(db, "yahoo_library")) {
           writeObjectOwner(join(root, "objects"), member(staging, rel), db);
@@ -177,6 +193,10 @@ function relocate(staging: string, rel: string, operation:
       if (operation.backup) operation.generationPrefixes.push(generations);
       if (db.prepare(`SELECT 1 FROM yahoo_generation_files f LEFT JOIN yahoo_warehouse_manifests m
         USING(generation_id) WHERE m.generation_id IS NULL LIMIT 1`).get()) throw new Error("missing warehouse manifest");
+      if (db.prepare(`SELECT 1 FROM yahoo_generation_jobs j LEFT JOIN yahoo_warehouse_manifests m
+        ON m.generation_id=j.job_id WHERE j.state='committed' AND m.generation_id IS NULL LIMIT 1`).get()) {
+        throw new Error("missing warehouse manifest for committed job");
+      }
       const rows = db.prepare(`SELECT m.*,g.through FROM yahoo_warehouse_manifests m
         JOIN yahoo_generations g ON g.id=m.generation_id`).all();
       for (const row of rows) {
@@ -206,6 +226,16 @@ function relocate(staging: string, rel: string, operation:
     if (!operation.backup) {
       // Source processes cannot release these pins or finish unpublished files
       // in the restored library. Failed jobs can be retried with the same ID.
+      if (has(db, "yahoo_work_claims")) {
+        db.prepare("UPDATE yahoo_work_claims SET released_at=? WHERE released_at IS NULL").run(Date.now());
+      }
+      // Run ownership predates the work claims table (0005 vs 0009).
+      if (db.prepare("SELECT 1 FROM pragma_table_info('yahoo_runs') WHERE name='owner_pid'").get()) {
+        db.exec("UPDATE yahoo_runs SET owner_pid=NULL,owner_start_ticks=NULL,owner_token=NULL WHERE owner_pid IS NOT NULL");
+      }
+      if (has(db, "yahoo_generation_leases")) {
+        db.exec("UPDATE yahoo_generation_leases SET expires_at_ms=0 WHERE expires_at_ms>0");
+      }
       if (has(db, "yahoo_generation_readers")) {
         db.exec("UPDATE yahoo_generation_readers SET released_at=CURRENT_TIMESTAMP WHERE released_at IS NULL");
       }
@@ -248,12 +278,14 @@ export async function backup(root: string, target: string): Promise<string> {
   const src = realpathSync(root);
   let digest = "";
   // Object ownership is local to the physical files. Rebind on restore.
-  const files = listFiles(src).filter((name) => !name.split("/").includes(".staging") &&
+  const files = listFiles(src, true).filter((name) => !name.split("/").includes(".staging") &&
     basename(name) !== OBJECT_OWNER && !/\.tmp(-|$)/.test(basename(name)));
   publish(src, resolve(target), (staging) => {
     const copied = new Set<string>();
     const generationPrefixes: string[] = [];
     const databases = databasesIn(src, files);
+    if (!databases.length) throw new Error("backup source contains no SQLite database");
+
     for (const rel of databases) {
       const source = member(src, rel);
       const dest = member(staging, rel);
@@ -265,7 +297,7 @@ export async function backup(root: string, target: string): Promise<string> {
         db.close();
       }
       for (const suffix of ["", "-wal", "-shm", "-journal"]) copied.add(source + suffix);
-      relocate(staging, rel, { backup: true, copied, generationPrefixes });
+      relocate(staging, rel, { backup: true, source, copied, generationPrefixes });
     }
     for (const rel of files) {
       if (generationPrefixes.some((prefix) => rel.startsWith(prefix))) continue;
@@ -294,7 +326,9 @@ export async function restore(backupDir: string, target: string): Promise<void> 
       if (actual.bytes !== file.bytes || actual.digest !== file.digest) throw new Error(`backup file size or digest mismatch: ${file.path}`);
     }
     const files = manifest.files.map((file) => file.path);
-    for (const rel of databasesIn(staging, files)) {
+    const databases = databasesIn(staging, files);
+    if (!databases.length) throw new Error("backup manifest contains no SQLite database");
+    for (const rel of databases) {
       relocate(staging, rel, { backup: false, destination: dst, files });
     }
   });
@@ -306,7 +340,19 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
   if (existsSync(join(src, "manifest.json"))) return [];
   const cutoff = nowMs - 24 * 60 * 60 * 1000;
   const files = listFiles(src);
-  const protectedRoots = new Set(files.filter((name) => name.endsWith("/manifest.json")).map(dirname));
+  // Only a worker's own manifest can be considered for collection. A nested
+  // backup (even inside staging) must still protect its entire subtree.
+  const protectedRoots = new Set(files.filter((name) => {
+    if (!name.endsWith("/manifest.json")) return false;
+    const dir = dirname(name);
+    if (basename(dirname(dir)) !== ".staging" || !dirname(dirname(dir)).endsWith("-warehouse")) return true;
+    try {
+      const manifest = JSON.parse(readFileSync(member(src, name), "utf8"));
+      return manifest.state !== "staged" || (manifest.owner ?? manifest.id) !== basename(dir);
+    } catch {
+      return true;
+    }
+  }).map(dirname));
   const unprotected = files.filter((name) => {
     if (/-(wal|shm|journal)$/.test(name)) return false;
     for (let parent = dirname(name); parent !== "."; parent = dirname(parent)) {
@@ -343,7 +389,11 @@ export async function sweep(root: string, nowMs: number): Promise<string[]> {
         "SELECT 1 FROM yahoo_work_claims WHERE released_at IS NULL AND expires_at>? LIMIT 1"
       ).get(nowMs)) return [];
       if (has(db, "yahoo_generation_jobs")) {
-        if (db.prepare("SELECT 1 FROM yahoo_generation_jobs WHERE state IN ('staging','staged','running') LIMIT 1").get()) return [];
+        // Match warehouse takeover under the writer lock. Older schemas lack lease evidence.
+        const active = has(db, "yahoo_active_generation_jobs", "view")
+          ? "SELECT 1 FROM yahoo_active_generation_jobs LIMIT 1"
+          : "SELECT 1 FROM yahoo_generation_jobs WHERE state IN ('staging','staged','running') LIMIT 1";
+        if (db.prepare(active).get()) return [];
         const failed = has(db, "yahoo_generation_leases")
           ? `SELECT coalesce(l.owner,j.job_id) AS owner FROM yahoo_generation_jobs j
              LEFT JOIN yahoo_generation_leases l USING(job_id) WHERE j.state='failed'`
