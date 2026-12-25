@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { sqliteDatabase } from "./sqlite.js";
 import {
   addName,
@@ -175,64 +176,190 @@ export interface SeriesFilter {
   view?: "fields" | "observations" | "templates" | "capabilities";
   key?: string;
   symbol?: string;
+  cursor?: string;
   offset?: number;
   limit?: number;
 }
 
-export async function queryYahooSeries(filter: SeriesFilter = {}) {
-  const db = await sqliteDatabase();
+type SeriesView = NonNullable<SeriesFilter["view"]>;
+type SeriesBounds = Record<SeriesView | "mappings" | "revision", number>;
+
+interface SeriesPosition {
+  version: 1;
+  runId: string;
+  catalog: string;
+  snapshot: string | null;
+  through: SeriesBounds;
+  after: (string | number)[];
+}
+
+const seriesOrder = {
+  fields: ["series_key"],
+  observations: ["symbol", "series_key", "as_of_date", "identity_key", "value"],
+  templates: ["source", "digest"],
+  capabilities: ["symbol", "series_key"],
+};
+
+function signPosition(body: string, key: Uint8Array, binding: string) {
+  return createHmac("sha256", key).update(binding).update(body).digest("base64url");
+}
+
+function decodePosition(raw: string, key: Uint8Array, binding: string): SeriesPosition {
+  try {
+    const [body, signature, ...extra] = raw.split(".");
+    const expected = signPosition(body, key, binding);
+    if (extra.length || !signature || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected)))
+      throw new Error();
+    const position = JSON.parse(Buffer.from(body, "base64url").toString());
+    if (position.version !== 1) throw new Error();
+    return position;
+  } catch {
+    throw new Error("Invalid Yahoo series cursor for this library or query");
+  }
+}
+
+function seriesPage(db: any, filter: SeriesFilter) {
   const view = filter.view ?? "observations";
-  const runId: string | null =
-    filter.runId ??
-    db.prepare("SELECT id FROM yahoo_runs ORDER BY started_at DESC,rowid DESC LIMIT 1").get()?.id ??
-    null;
-  const params: any[] = [runId];
-  const where = ["t.run_id=?"];
-  if (filter.symbol && (view === "observations" || view === "capabilities")) {
+  const limit = filter.limit ?? 100;
+  const offset = filter.offset ?? 0;
+  const symbol = filter.symbol?.trim().toUpperCase();
+  if (!Object.hasOwn(seriesOrder, view) || !Number.isSafeInteger(offset) || offset < 0 ||
+      !Number.isInteger(limit) || limit < 1 || limit > 500)
+    throw new Error("Invalid series query");
+  if (filter.cursor !== undefined && filter.offset !== undefined)
+    throw new Error("Cannot combine a Yahoo series cursor with offset");
+
+  // The offline verifier can open an older, read-only archive without running migrations.
+  const versioned = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='yahoo_series_revisions'").get();
+  const library = versioned && db.prepare("SELECT library_id,series_cursor_key FROM yahoo_library WHERE id=1").get();
+  if (versioned && (!library?.library_id || !library.series_cursor_key))
+    throw new Error("Missing Yahoo series cursor identity");
+  if (!versioned && filter.cursor !== undefined) throw new Error("Yahoo series cursors require migration 0024");
+  const binding = JSON.stringify([library?.library_id, view, seriesOrder[view], symbol ?? null, filter.key ?? null]);
+  const cursor = filter.cursor === undefined ? null : decodePosition(filter.cursor, library.series_cursor_key, binding);
+  const requested = filter.runId ?? cursor?.runId;
+  const run = requested == null
+    ? db.prepare("SELECT * FROM yahoo_runs ORDER BY started_at DESC,rowid DESC LIMIT 1").get()
+    : db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(requested);
+  if (cursor && (cursor.runId !== run?.id || cursor.catalog !== run.catalog_version || cursor.snapshot !== run.work_snapshot))
+    throw new Error("Invalid Yahoo series cursor for run or source version");
+  const runId: string | null = run?.id ?? requested ?? null;
+  if (!run) return { runId, view, rows: [] as any[], nextOffset: null, nextCursor: null };
+
+  // Sealed imports retain their original status, even 'running'. A resumed
+  // terminal/paused run can acquire an owner before its status changes.
+  const replay = run.work_snapshot === `v5-sealed:${runId}` || (run.status !== "running" && run.owner_token == null);
+  if (offset && !replay) throw new Error("Active Yahoo series queries require a cursor instead of offset");
+  if (!versioned && !replay) throw new Error("Active Yahoo series queries require migration 0024");
+
+  // The source tables use append-only identities. Mutable columns are restored
+  // from the first before-image after this snapshot, including NULL values.
+  const through: SeriesBounds = cursor?.through ?? db.prepare(`SELECT
+    coalesce((SELECT max(rowid) FROM yahoo_field_registry),0) AS fields,
+    coalesce((SELECT max(rowid) FROM yahoo_field_mappings),0) AS mappings,
+    coalesce((SELECT max(rowid) FROM yahoo_observations),0) AS observations,
+    coalesce((SELECT max(rowid) FROM yahoo_template_versions),0) AS templates,
+    coalesce((SELECT max(rowid) FROM yahoo_field_capabilities),0) AS capabilities,
+    ${versioned ? "coalesce((SELECT max(revision) FROM yahoo_series_revisions),0)" : "0"} AS revision`).get();
+  const prior = (kind: string, alias: string) => !cursor ? "NULL AS _" + kind : `(SELECT prior FROM yahoo_series_revisions r
+    WHERE r.run_id=t.run_id AND r.kind='${kind}' AND r.source_rowid=${alias}.rowid
+    AND r.revision > :revision ORDER BY r.revision LIMIT 1) AS _${kind}`;
+  const mapping = `LEFT JOIN yahoo_field_mappings m ON m.run_id=t.run_id
+    AND m.series_key=t.series_key AND m.rowid<=:mappings`;
+  const [columns, from] = {
+    observations: [
+      `t.symbol,t.series_key AS key,t.as_of_date AS date,t.period,t.currency,t.basis,t.value,
+      t.event_time AS timestamp,t.capture_id AS captureId,t.fetched_at AS fetchedAt,t.is_backfill AS backfill,
+      m.canonical,m.ambiguous,f.unit,
+      EXISTS(SELECT 1 FROM yahoo_observations o WHERE o.run_id=t.run_id AND o.identity_key=t.identity_key
+        AND o.value<>t.value AND o.rowid<=:observations) AS conflict,
+      ${prior("mapping", "m")},${prior("field", "f")}`,
+      `yahoo_observations t ${mapping} LEFT JOIN yahoo_field_registry f
+        ON f.run_id=t.run_id AND f.series_key=t.series_key AND f.rowid<=:fields`,
+    ],
+    fields: [
+      `t.series_key AS key,t.names_json AS names,t.unit,t.period,t.origin,m.canonical,m.ambiguous,
+      ${prior("mapping", "m")},${prior("field", "t")}`,
+      "yahoo_field_registry t " + mapping,
+    ],
+    templates: [
+      "t.source,t.digest,t.fetched_at AS fetchedAt,t.status,json_array_length(t.fields_json) AS fields,json_array_length(t.keys_json) AS embedded",
+      "yahoo_template_versions t",
+    ],
+    capabilities: [
+      `t.symbol,t.series_key AS key,t.status,t.http_status AS httpStatus,t.checked_at AS checkedAt,
+      t.history_end AS historyEnd,m.canonical,m.ambiguous,
+      (SELECT count(*) FROM yahoo_observations o WHERE o.run_id=t.run_id AND o.symbol=t.symbol
+        AND o.series_key=t.series_key AND o.rowid<=:observations) AS observations,
+      ${prior("mapping", "m")},${prior("capability", "t")}`,
+      "yahoo_field_capabilities t " + mapping,
+    ],
+  }[view];
+  const order = seriesOrder[view].map(column => "t." + column);
+  const where = ["t.run_id=?", "t.rowid<=?"];
+  const params: (string | number)[] = [run.id, through[view]];
+  if (symbol && (view === "observations" || view === "capabilities")) {
     where.push("t.symbol=?");
-    params.push(filter.symbol.trim().toUpperCase());
+    params.push(symbol);
   }
   if (filter.key && view !== "templates") {
     where.push("t.series_key=?");
     params.push(filter.key);
   }
-  const mapping = "LEFT JOIN yahoo_field_mappings m USING(run_id,series_key)";
-  const q = {
-    observations: [
-      `t.symbol,t.series_key AS key,t.as_of_date AS date,t.period,t.currency,t.basis,t.value,
-      t.event_time AS timestamp,t.capture_id AS captureId,t.fetched_at AS fetchedAt,t.is_backfill AS backfill,
-      m.canonical,m.ambiguous,f.unit,
-      EXISTS(SELECT 1 FROM yahoo_observations o WHERE o.run_id=t.run_id AND o.identity_key=t.identity_key AND o.value<>t.value) AS conflict`,
-      "yahoo_observations t " + mapping + " LEFT JOIN yahoo_field_registry f USING(run_id,series_key)",
-      "t.symbol,t.series_key,t.as_of_date,t.identity_key,t.value",
-    ],
-    fields: [
-      "t.series_key AS key,t.names_json AS names,t.unit,t.period,t.origin,m.canonical,m.ambiguous",
-      "yahoo_field_registry t " + mapping,
-      "t.series_key",
-    ],
-    templates: [
-      "t.source,t.digest,t.fetched_at AS fetchedAt,t.status,json_array_length(t.fields_json) AS fields,json_array_length(t.keys_json) AS embedded",
-      "yahoo_template_versions t",
-      "t.source,t.digest",
-    ],
-    capabilities: [
-      `t.symbol,t.series_key AS key,t.status,t.http_status AS httpStatus,t.checked_at AS checkedAt,
-      t.history_end AS historyEnd,m.canonical,m.ambiguous,
-      (SELECT count(*) FROM yahoo_observations o WHERE o.run_id=t.run_id AND o.symbol=t.symbol AND o.series_key=t.series_key) AS observations`,
-      "yahoo_field_capabilities t " + mapping,
-      "t.symbol,t.series_key",
-    ],
-  }[view];
-  const offset = filter.offset ?? 0,
-    limit = filter.limit ?? 100;
-  if (!q || !Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 500)
-    throw new Error("Invalid series query");
-  const rows: any[] = db
-    .prepare(`SELECT ${q[0]} FROM ${q[1]} WHERE ${where.join(" AND ")} ORDER BY ${q[2]} LIMIT ? OFFSET ?`)
-    .all(...params, limit + 1, offset);
-  if (view === "fields") for (const row of rows) row.names = JSON.parse(row.names);
-  return { runId, view, rows: rows.slice(0, limit), nextOffset: rows.length > limit ? offset + limit : null };
+  if (cursor) {
+    where.push(`(${order.join(",")}) > (${order.map(() => "?").join(",")})`);
+    params.push(...cursor.after);
+  }
+  const bounds = {
+    ...(cursor && view !== "templates" ? { ":revision": through.revision } : {}),
+    ...(view === "templates" ? {} : { ":mappings": through.mappings }),
+    ...(view === "observations" || view === "capabilities" ? { ":observations": through.observations } : {}),
+    ...(view === "observations" ? { ":fields": through.fields } : {}),
+  };
+  const keys = order.map((column, i) => `${column} AS _key${i}`);
+  const rows: any[] = db.prepare(
+    `SELECT ${columns},${keys.join(",")} FROM ${from} WHERE ${where.join(" AND ")}
+     ORDER BY ${order.join(",")} LIMIT ? OFFSET ?`
+  ).all(bounds, ...params, limit + 1, offset);
+  let nextCursor: string | null = null;
+  const more = rows.length > limit;
+  if (more) rows.pop();
+  if (more && versioned) {
+    const position: SeriesPosition = {
+      version: 1, runId: run.id, catalog: run.catalog_version, snapshot: run.work_snapshot, through,
+      after: order.map((_, i) => rows[limit - 1][`_key${i}`]),
+    };
+    const body = Buffer.from(JSON.stringify(position)).toString("base64url");
+    nextCursor = body + "." + signPosition(body, library.series_cursor_key, binding);
+  }
+  for (const row of rows) {
+    for (let i = 0; i < order.length; i++) delete row[`_key${i}`];
+    if (row._mapping) Object.assign(row, JSON.parse(row._mapping));
+    if (row._capability) Object.assign(row, JSON.parse(row._capability));
+    if (row._field) {
+      const field = JSON.parse(row._field);
+      if (view === "observations") row.unit = field.unit;
+      else Object.assign(row, field);
+    }
+    delete row._mapping;
+    delete row._capability;
+    delete row._field;
+    if (view === "fields") row.names = JSON.parse(row.names);
+  }
+  // A run may have finished since page one. An offset would then address a
+  // different row set, so only legacy offset chains advertise another offset.
+  return { runId, view, rows, nextOffset: !cursor && replay && more ? offset + limit : null, nextCursor };
+}
+
+export async function queryYahooSeries(filter: SeriesFilter = {}) {
+  const db = await sqliteDatabase();
+  // Pin run selection, watermarks and this page together without a writer lock.
+  db.exec("SAVEPOINT yahoo_series_page");
+  try {
+    return seriesPage(db, filter);
+  } finally {
+    db.exec("RELEASE yahoo_series_page");
+  }
 }
 
 export function registrySummary(db: any, runId: string) {
