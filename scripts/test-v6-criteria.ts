@@ -37,6 +37,7 @@ import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migr
 import { closeStorageBackend, sqliteDatabase } from "../src/storage/sqlite.js";
 import { makeTask } from "../src/providers/yahoo-contracts.js";
 import { screenPage } from "../src/services/yahoo-pages.js";
+import { saveScreenEvidence } from "../src/storage/yahoo-members.js";
 
 test("screen evidence preserves parsed rule and equivalence", async () => {
   const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-v6-criteria-"));
@@ -75,6 +76,8 @@ test("screen evidence preserves parsed rule and equivalence", async () => {
     const page = await screenPage("run", task, data, "digest-1");
     assert.equal(page.failure, undefined);
     const db = await sqliteDatabase();
+    assert.ok(page.evidence);
+    saveScreenEvidence(db, "run", task.taskKey, page.evidence);
     const evidence = db.prepare(
       "SELECT source_version,rule_json,rule_equivalent,sort_equivalent FROM yahoo_screen_evidence WHERE run_id=? AND task_key=?"
     ).get("run", task.taskKey) as any;
@@ -88,4 +91,20 @@ test("screen evidence preserves parsed rule and equivalence", async () => {
     else process.env.YAHOO_STOCK_MCP_SQLITE_PATH = previous;
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("criteria metadata cannot override raw filters, type or sort", () => {
+  const query = { operator: "AND", operands: [{ operator: "GT", operands: ["dayvolume", 100] }] };
+  const meta = { quoteType: "OPTION", sortField: "dayvolume", sortType: "DESC" };
+  const raw = JSON.stringify({ query, ...meta });
+  assert.deepEqual(parseRule({ rawCriteria: query, criteriaMeta: meta })?.filters, [["dayvolume", "gt", 100]]);
+  assert.equal(parseRule({ rawCriteria: raw, criteriaMeta: { ...meta, sortType: "ASC" } }), null);
+  assert.equal(parseRule({ rawCriteria: raw, quoteType: "EQUITY" }), null);
+  assert.equal(parseRule({ rawCriteria: raw, criteria: { ...query, operands: [{ operator:"gt", operands:["dayvolume", 1] }] } }), null);
+  assert.equal(parseRule(raw.replace('"sortType":', '"sortType":"ASC","sortType":')), null);
+  for (const field of ["url", "unknown", "constructor"]) {
+    assert.equal(parseRule({ ...meta, query: { ...query, operands: [{ operator: "gt", operands: [field, 1] }] } }), null);
+  }
+  assert.equal(parseRule({ ...meta, query, quoteType: "FUTURE_UNKNOWN" }), null);
+  assert.equal(compareMembers(["A", "A"], ["A"], false), false);
 });

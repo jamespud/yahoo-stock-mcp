@@ -1,14 +1,28 @@
 import { createHash } from "node:crypto";
-import { makeTask, type YahooTask } from "../providers/yahoo-contracts.js";
-import { parseRule, ruleFromRequest, type Rule } from "../providers/yahoo-criteria.js";
+import { makeTask, type YahooRequestSpec, type YahooTask } from "../providers/yahoo-contracts.js";
+import {
+  compareMembers,
+  fieldValue,
+  matchesFilter,
+  parseRule,
+  ruleFromRequest,
+  ruleQuery,
+  sameFilters,
+  type Rule,
+} from "../providers/yahoo-criteria.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
+import type { Member, ScreenEvidence } from "../storage/yahoo-members.js";
 import { readCaptureBody } from "../storage/yahoo-objects.js";
+import { partitionRules, proveScreen, type ScreenProof } from "./yahoo-partitions.js";
 
 export interface Continuation {
   children: YahooTask[];
   terminal?: string;
   failure?: string;
   members?: string[];
+  memberRows?: Member[];
+  proof?: ScreenProof;
+  evidence?: ScreenEvidence;
   rule?: Rule;
 }
 
@@ -17,241 +31,552 @@ function invalid(failure: string): Continuation {
 }
 
 const MAX_WINDOW = 10_000;
-const EQUITY_PARTITION_FIELDS = ["intradaymarketcap", "marketCap", "regularMarketVolume", "volume"];
-const OPTION_PARTITION_FIELDS = ["expiration", "expirationDate", "strike", "openInterest", "volume", "intradaymarketcap"];
+const prefixOf = (variant: string) => variant.replace(/\d+$/, "");
+const familyOf = (variant: string) =>
+  variant.match(/^(?:retry:)?(?:custom:region|predefined:[^:]+):/)?.[0] ?? prefixOf(variant);
+const at = (request: YahooRequestSpec) =>
+  Number(request.method === "POST" ? ((request.body as any)?.offset ?? 0) : (request.query?.start ?? 0));
 
-function choosePartitionField(rows: any[], rule: Rule | null): { field: string; values: number[] } | null {
-  const candidates = [
-    ...(rule?.sortField ? [rule.sortField] : []),
-    ...(rule?.quoteType === "OPTION" ? OPTION_PARTITION_FIELDS : EQUITY_PARTITION_FIELDS),
-  ].filter((field, index, all) => all.indexOf(field) === index);
-  for (const field of candidates) {
-    const values = rows.map((row) => Number(row?.[field])).filter(Number.isFinite).sort((a, b) => a - b);
-    if (new Set(values).size >= 2) return { field, values };
-  }
-  return null;
+function child(task: YahooTask, variant: string, request: YahooRequestSpec): YahooTask {
+  return makeTask({ dataset: task.dataset, scopeKey: task.scopeKey, parentKey: task.taskKey, variant, request });
 }
 
-function partition(task: YahooTask, rows: any[]): Continuation {
-  const body = task.request.body as any;
-  const rule = ruleFromRequest(body);
-  const picked = choosePartitionField(rows, rule);
-  const spawnFor = (field: string) => (name: string, ...conditions: unknown[]) =>
-    makeTask({
-      dataset: task.dataset,
-      scopeKey: task.scopeKey,
-      parentKey: task.taskKey,
-      variant: task.variant.replace(/:\d+$/, `:${name}:0`),
-      request: {
-        ...task.request,
-        body: {
-          ...body,
-          offset: 0,
-          sortField: "ticker",
-          query: { operator: "and", operands: [...body.query.operands, ...conditions] },
-        },
-      },
-    });
-  if (!picked) {
-    if (/^(?:retry:)?custom:region:\d+$/.test(task.variant)) {
-      const field = "intradaymarketcap";
-      const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
-      const spawn = spawnFor(field);
-      return {
-        terminal: "partitioned",
-        children: [
-          spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }),
-          spawn("small", condition("gte", 0), condition("lt", 1e8)),
-          spawn("medium", condition("gte", 1e8), condition("lt", 1e9)),
-          spawn("large", condition("gte", 1e9)),
-        ],
-      };
-    }
-    return invalid("screener truncated: no separating verified dimension");
-  }
-  const { field, values } = picked;
-  const pivot = values[Math.floor(values.length / 2)];
-  const condition = (operator: string, n: number) => ({ operator, operands: [field, n] });
-  const spawn = spawnFor(field);
-  const stagnant = body.query.operands.some(
-    (op: any) =>
-      op.operands[0] === field && (op.operator === "gte" ? pivot <= op.operands[1] : pivot >= op.operands[1]),
+function queryTask(task: YahooTask, variant: string, rule: Rule): YahooTask {
+  const { lang = "en-US", region } = task.request.query ?? {};
+  return child(task, variant, {
+    method: "POST",
+    host: "query1.finance.yahoo.com",
+    path: "/v1/finance/screener",
+    query: { lang, region, formatted: "false", _: task.taskKey.slice(0, 16) },
+    body: {
+      size: 250,
+      offset: 0,
+      quoteType: rule.quoteType,
+      sortType: rule.sortType,
+      sortField: rule.sortField,
+      query: ruleQuery(rule),
+      userId: "",
+      userIdType: "guid",
+    },
+  });
+}
+
+function partitions(task: YahooTask, rule: Rule, rows: any[]): YahooTask[] {
+  const depth = task.variant
+    .slice(familyOf(task.variant).length)
+    .split(":")
+    .filter((part) => ["lo", "hi", "missing"].includes(part)).length;
+  return partitionRules(rule, rows, depth).map((part, i) =>
+    queryTask(task, prefixOf(task.variant) + ["lo", "hi", "missing"][i] + ":0", part),
   );
-  if (stagnant) return invalid("screener partition did not narrow the range");
-  const children = [spawn("lo", condition("lt", pivot)), spawn("hi", condition("gte", pivot))];
-  if (rows.some((row) => !Number.isFinite(Number(row?.[field])))) {
-    children.push(spawn("missing", { operator: "must_not", operands: [condition("gte", 0)] }));
-  }
-  return { terminal: "partitioned", children };
 }
 
 function screenRows(result: any): any[] | undefined {
-  return Array.isArray(result?.quotes)
-    ? result.quotes
-    : Array.isArray(result?.documents)
-      ? result.documents
-      : undefined;
+  return Array.isArray(result?.quotes) ? result.quotes : Array.isArray(result?.documents) ? result.documents : undefined;
 }
 
-function screenFamily(variant: string) {
-  return variant.match(/^(?:retry:)?custom:region:/)?.[0] ?? variant.replace(/\d+$/, "");
-}
-
-// One fresh generation per query. Keep every superseded response for audit,
-// but never seed a universe or count its rows against the replacement snapshot.
-export async function screenPage(runId: string, task: YahooTask, data: any, sourceVersion?: string): Promise<Continuation> {
-  const family = screenFamily(task.variant);
-  const db = await sqliteDatabase();
-  const result = data?.finance?.result?.[0];
-  const requestRule = task.request.method === "POST" ? ruleFromRequest(task.request.body) : null;
-  const responseRule = requestRule ?? parseRule(result?.rawCriteria ?? result?.criteria ?? result);
-  const ruleEquivalent = requestRule && responseRule
-    ? requestRule.quoteType === responseRule.quoteType &&
-      JSON.stringify(requestRule.filters) === JSON.stringify(responseRule.filters)
-    : null;
-  const sortEquivalent = requestRule && responseRule
-    ? requestRule.sortField === responseRule.sortField && requestRule.sortType === responseRule.sortType
-    : null;
-  const digest = sourceVersion ?? createHash("sha256").update(JSON.stringify(data ?? null)).digest("hex");
-  db.prepare(
-    `INSERT INTO yahoo_screen_evidence
-     (run_id,task_key,source,source_version,rule_json,sort_field,sort_type,quote_type,
-      rule_equivalent,sort_equivalent,created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)
-     ON CONFLICT(run_id,task_key) DO UPDATE SET
-       source=excluded.source,source_version=excluded.source_version,rule_json=excluded.rule_json,
-       sort_field=excluded.sort_field,sort_type=excluded.sort_type,quote_type=excluded.quote_type,
-       rule_equivalent=excluded.rule_equivalent,sort_equivalent=excluded.sort_equivalent,created_at=excluded.created_at`
-  ).run(
-    runId, task.taskKey, task.request.path, digest,
-    responseRule ? JSON.stringify(responseRule) : null,
-    responseRule?.sortField ?? null, responseRule?.sortType ?? null, responseRule?.quoteType ?? null,
-    ruleEquivalent == null ? null : ruleEquivalent ? 1 : 0,
-    sortEquivalent == null ? null : sortEquivalent ? 1 : 0,
-    new Date().toISOString()
-  );
-  const retry = "retry:" + family + "0";
-  if (
-    !family.startsWith("retry:") &&
-    db
-      .prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND scope_key=? AND dataset='screener' AND variant=?")
-      .get(runId, task.scopeKey, retry)
-  )
-    return { children: [], terminal: "superseded" };
-  const page = await checkScreen(runId, task, data, family);
-  if (!page.failure || family.startsWith("retry:")) return page;
-  const root = db
-    .prepare("SELECT * FROM yahoo_tasks WHERE run_id=? AND scope_key=? AND dataset='screener' AND variant=?")
-    .get(runId, task.scopeKey, family + "0");
-  if (!root) return page;
+function evidenceFor(task: YahooTask, result: any, digest: string): ScreenEvidence {
+  const requested = task.request.method === "POST" ? ruleFromRequest(task.request.body) : null;
+  const present = ["rawCriteria", "criteria", "query", "criteriaMeta"].some((key) => result?.[key] !== undefined);
+  const rule = present ? parseRule(result) : null;
   return {
-    terminal: "snapshot-retry",
-    children: [
-      makeTask({
-        dataset: "screener",
-        scopeKey: task.scopeKey,
-        variant: retry,
-        parentKey: task.taskKey,
-        request: {
-          method: root.method,
-          host: root.host,
-          path: root.path,
-          query: JSON.parse(root.query_json),
-          body: root.body_text ? JSON.parse(root.body_text) : undefined,
-        },
-      }),
-    ],
+    source: task.request.path,
+    sourceVersion: digest,
+    rule,
+    createdAt: new Date().toISOString(),
+    ruleEquivalent: requested && present ? !!rule && sameFilters(requested, rule) : null,
+    sortEquivalent:
+      requested && present
+        ? !!rule && requested.sortField === rule.sortField && requested.sortType === rule.sortType
+        : null,
   };
 }
 
-async function checkScreen(runId: string, task: YahooTask, data: any, family: string): Promise<Continuation> {
-  const result = data?.finance?.result?.[0];
-  const post = task.request.method === "POST";
-  const rule = post ? ruleFromRequest(task.request.body) : parseRule(result?.rawCriteria ?? result?.criteria ?? result);
-  if ((post || result?.rawCriteria || result?.criteria) && !rule) return invalid("unrecognized screener criteria");
-  const rows = screenRows(result);
-  if (!rows || rows.some((r) => typeof r?.symbol !== "string" || !r.symbol.trim()))
-    return invalid("invalid screener members");
-  const body = task.request.body as any;
-  const start = Number(post ? body.offset : (task.request.query?.start ?? 0));
-  const total = result.total;
-  if (!Number.isSafeInteger(total) || total < 0) return invalid("invalid screener total");
-  if (!Number.isSafeInteger(result.start) || result.start < 0) return invalid("missing screener start");
-  const next = start + rows.length;
-  const clamped = result.start !== start;
-  if (post && ((start === 0 && total > MAX_WINDOW) || (clamped && start >= MAX_WINDOW))) {
-    return partition(task, rows);
+interface Segment {
+  task: YahooTask;
+  result: any;
+  rows: any[];
+  observed: number;
+}
+
+const listingMarkets = new Map([
+  ...["NMS", "NYQ", "NCM", "NGM", "PNK", "ASE", "OQB", "OID", "OQX", "PCX", "NAE", "OPR"].map(
+    (exchange) => [exchange, "US"] as const,
+  ),
+  ["HKG", "HK"],
+  ["JPX", "JP"],
+]);
+
+function listingMarket(row: any, exchange: string): string | null {
+  // The response region may follow the request locale. Prefer an explicit
+  // trading market and reject conflicts with a known exchange.
+  const venue = listingMarkets.get(exchange);
+  const reported = row.marketRegion ?? row.market;
+  if (reported != null) {
+    if (typeof reported !== "string") return null;
+    const code = reported
+      .trim()
+      .toUpperCase()
+      .replace(/_MARKET$/, "")
+      .replace(/^US24$/, "US");
+    return /^[A-Z]{2}$/.test(code) && (!venue || venue === code) ? code : null;
   }
-  if (clamped || next > total || (!rows.length && next < total)) {
-    return invalid(`screener truncated or drifted: requested=${start} returned=${result.start} total=${total}`);
+  if (!venue || (row.region && String(row.region).toUpperCase() !== venue)) return null;
+  return venue;
+}
+
+function asMember(row: any, rule: Rule | null, observed: number): Member | null {
+  const symbol = row.symbol.trim().toUpperCase();
+  const type = row.quoteType ?? row.asset;
+  if (typeof type !== "string" || typeof row.exchange !== "string") return null;
+  const asset = type.trim().toUpperCase();
+  const exchange = row.exchange.trim().toUpperCase();
+  const market = listingMarket(row, exchange);
+  const firstSeen = row.firstSeen ?? observed;
+  const validUntil = row.validUntil ?? null;
+  if (
+    !market ||
+    !asset ||
+    !exchange ||
+    (rule && rule.quoteType !== asset) ||
+    !Number.isSafeInteger(firstSeen) ||
+    firstSeen < 0 ||
+    firstSeen > observed ||
+    (validUntil !== null && (!Number.isSafeInteger(validUntil) || validUntil <= observed))
+  )
+    return null;
+  if (rule?.filters.some((filter) => matchesFilter(filter[0] === "region" ? { region: market } : row, filter) === false))
+    return null;
+  const id = JSON.stringify([market, exchange, asset, symbol]);
+  return { id, symbol, market, exchange, asset, firstSeen, validUntil };
+}
+
+function identities(page: Segment, rule: Rule | null): string[] {
+  return page.rows.map((row) => asMember(row, rule, page.observed)?.id ?? row.symbol.trim().toUpperCase());
+}
+
+function ordered(rows: any[], rule: Rule): boolean {
+  const values = rows.map((row) => fieldValue(row, rule.sortField));
+  return values.every(
+    (value, i) =>
+      value !== undefined && (!i || (rule.sortType === "ASC" ? values[i - 1]! <= value : values[i - 1]! >= value)),
+  );
+}
+
+function sameSegment(a: Segment, b: Segment, rule: Rule, inOrder = true): boolean {
+  if (a.result.total !== b.result.total || a.result.start !== b.result.start) return false;
+  const left = identities(a, rule);
+  const right = identities(b, rule);
+  if (!compareMembers(left, right, inOrder)) return false;
+  const byId = new Map(right.map((id, i) => [id, b.rows[i]]));
+  const fields = [rule.sortField, ...rule.filters.map(([field]) => field)];
+  return a.rows.every((row, i) => fields.every((field) => fieldValue(row, field) === fieldValue(byId.get(left[i]), field)));
+}
+
+// Only the current response is in memory before saveYahooCapture commits.
+// Recover the other segments from this run, scope, rule path and round.
+function segmentReader(db: any, runId: string, current: Segment) {
+  const { task } = current;
+  const cache = new Map([[task.variant, current]]);
+  const saved = db.prepare(
+    `SELECT c.id,c.fetched_at,t.* FROM yahoo_tasks t JOIN yahoo_captures c USING(run_id,task_key)
+     WHERE t.run_id=? AND t.scope_key=? AND t.dataset='screener' AND t.variant=? AND c.http_status=200
+     AND t.status='complete' ORDER BY c.rowid DESC LIMIT 1`,
+  );
+  async function load(variant: string): Promise<Segment | undefined> {
+    if (cache.has(variant)) return cache.get(variant);
+    const row = saved.get(runId, task.scopeKey, variant);
+    if (!row) return;
+    const data = JSON.parse((await readCaptureBody(db, runId, row.id)).toString("utf8"));
+    const result = data?.finance?.result?.[0];
+    const rows = screenRows(result);
+    if (!rows) return;
+    const prior = {
+      ...task,
+      taskKey: row.task_key,
+      variant,
+      terminal: row.terminal,
+      request: {
+        method: row.method,
+        host: row.host,
+        path: row.path,
+        query: JSON.parse(row.query_json),
+        body: row.body_text ? JSON.parse(row.body_text) : undefined,
+      },
+    };
+    const page = { task: prior, rows, result, observed: Date.parse(row.fetched_at) };
+    cache.set(variant, page);
+    return page;
   }
-  const prefix = task.variant.replace(/\d+$/, "");
+  return load;
+}
+
+async function traverse(runId: string, current: Segment, evidence: ScreenEvidence): Promise<Continuation> {
   const db = await sqliteDatabase();
-  const page = (variant: string) =>
+  const { task, result, rows } = current;
+  const family = familyOf(task.variant);
+  const round = family.startsWith("retry:") ? 2 : 1;
+  const prefix = prefixOf(task.variant);
+  const post = task.request.method === "POST";
+  const probe = prefix.startsWith(family + "probe:");
+  const rule = post ? ruleFromRequest(task.request.body) : evidence.rule;
+  const start = at(task.request);
+  const total = result.total;
+  const next = start + rows.length;
+  const load = segmentReader(db, runId, current);
+  if (
+    round === 1 &&
     db
-      .prepare(
-        "SELECT id, body_text FROM yahoo_captures WHERE run_id=? AND dataset='screener' AND scope_key=? AND variant=?",
-      )
-      .get(runId, task.scopeKey, variant);
-  if (start > 0) {
-    const first: any = page(prefix + "0");
-    const initialText = first ? (await readCaptureBody(db, runId, String(first.id))).toString("utf8") : "";
-    const initial = first && JSON.parse(initialText).finance.result[0];
-    if (!initial || (initial.total ?? null) !== (result.total ?? null))
-      return invalid("screener total changed while paging");
-    if (rows.length && screenRows(initial)?.[0]?.symbol === rows[0].symbol)
-      return invalid("screener repeated first member");
-  }
-  if (next < total) {
-    if (!rows.length) return invalid("screener made no progress");
-    const request = post
-      ? { ...task.request, body: { ...body, offset: next } }
-      : { ...task.request, query: { ...task.request.query, start: next } };
+      .prepare("SELECT 1 FROM yahoo_tasks WHERE run_id=? AND scope_key=? AND dataset='screener' AND variant=?")
+      .get(runId, task.scopeKey, "retry:" + family + "0")
+  )
+    return { children: [], terminal: "superseded" };
+
+  const root = await load(family + "0");
+  if (!root) return invalid("missing screener root");
+  const rootRule = root.task.request.method === "POST" ? ruleFromRequest(root.task.request.body) : parseRule(root.result);
+  const scopeKey =
+    root.task.request.method === "GET" ? `${task.scopeKey}:${family.replace(/^retry:/, "").slice(0, -1)}` : task.scopeKey;
+  const drift = (reason: string): Continuation => {
+    if (round === 2) {
+      const proof = proveScreen(
+        { members: [], rawMembers: identities(root, rootRule), total: root.result.total, gaps: [reason] },
+        round,
+      );
+      proof.scopeKey = scopeKey;
+      if (reason === "offset-drift") return { ...invalid("screener repeated or skipped a page"), proof };
+      return { children: [], terminal: "limited", proof };
+    }
+    const request = root.task.request;
+    // Distinguish a fresh observation from a cache hit for the first round.
     return {
-      children: [
-        makeTask({
-          dataset: task.dataset,
-          scopeKey: task.scopeKey,
-          parentKey: task.taskKey,
-          variant: prefix + next,
-          request,
-        }),
-      ],
+      terminal: "snapshot-retry",
+      children: [child(task, "retry:" + family + "0", { ...request, query: { ...request.query, _: 2 } })],
+    };
+  };
+
+  if (post && !rule) return invalid("unrecognized screener criteria");
+  if (post && evidence.ruleEquivalent === false) return invalid("screener response rule mismatch");
+  if (post && /^(?:retry:)?custom:region:$/.test(family)) {
+    const market = /^(?:market|universe):([^:]+)/.exec(task.scopeKey)?.[1]?.toUpperCase();
+    const requested = String(task.request.query?.region ?? market).toUpperCase();
+    if (
+      rule?.quoteType !== "EQUITY" ||
+      (market && requested !== market) ||
+      !rule.filters.some(
+        ([field, op, value]) => field === "region" && op === "eq" && String(value).toUpperCase() === requested,
+      )
+    )
+      return invalid("screener request does not match regional equity scope");
+  }
+  if (
+    post &&
+    rule &&
+    prefix !== family &&
+    rows.some((row) => rule.filters.some((filter) => filter[0] !== "region" && matchesFilter(row, filter) === false))
+  ) {
+    evidence.ruleEquivalent = false;
+    return invalid("screener row violates partition predicate");
+  }
+  if (rule && evidence.sortEquivalent && !ordered(rows, rule)) evidence.sortEquivalent = false;
+  if (!Number.isSafeInteger(total) || total < 0) {
+    return {
+      ...invalid("invalid screener total"),
+      proof: {
+        ...proveScreen({ members: [], rawMembers: identities(current, rule), total: null }, round),
+        scopeKey,
+      },
     };
   }
+  if (!Number.isSafeInteger(result.start) || result.start < 0 || !Number.isSafeInteger(start) || start < 0)
+    return invalid("missing screener start");
 
-  // Only seal the snapshot after all siblings have finished. Reconstruct IDs from durable
-  // responses so the same checks apply after a pause or process restart.
+  const checking = prefix !== family && prefix.endsWith(":check:");
+  const originalPrefix = checking ? prefix.slice(0, -"check:".length) : prefix;
+  const initial = await load(originalPrefix + "0");
+  if (!initial) return invalid("missing first screener page");
+  if (initial.result.total !== total) return drift("total-drift");
+  if (initial.result.snapshotId !== result.snapshotId) return drift("snapshot-drift");
+  const clamped = !post && start >= MAX_WINDOW && result.start < start;
+  if (!clamped && (result.start !== start || next > total || (!rows.length && next < total))) return drift("offset-drift");
 
-  const other = db
-    .prepare(
-      `SELECT 1 FROM yahoo_tasks WHERE run_id=? AND dataset='screener' AND scope_key=?
-    AND task_key<>? AND status='pending' AND substr(variant,1,?)=? LIMIT 1`,
-    )
-    .get(runId, task.scopeKey, task.taskKey, family.length, family);
-  const check = other ? prefix : family;
-  const seen = new Set(rows.map((r) => r.symbol));
-  let expected = total;
-  let count = rows.length;
-  for (const row of db
-    .prepare(
-      `SELECT c.id AS capture_id,c.variant,t.terminal FROM yahoo_captures c
-    JOIN yahoo_tasks t USING(run_id,task_key) WHERE c.run_id=? AND c.dataset='screener' AND c.scope_key=?
-    AND substr(c.variant,1,?)=? AND c.http_status=200`,
-    )
-    .all(runId, task.scopeKey, check.length, check)) {
-    const bodyText = (await readCaptureBody(db, runId, String(row.capture_id))).toString("utf8");
-    const saved = JSON.parse(bodyText).finance.result[0];
-    if (row.variant === check + "0") expected = saved.total ?? null;
-    if (row.terminal === "partitioned") continue;
-    const previous = screenRows(saved) ?? [];
-    count += previous.length;
-    for (const member of previous) seen.add(member.symbol);
+  if (prefix === family + "probe:" && start === 0 && rule && rootRule) {
+    if (!sameFilters(rootRule, rule) || !sameSegment(root, current, rootRule, false)) evidence.ruleEquivalent = false;
+    else if (!compareMembers(identities(root, rootRule), identities(current, rule), true)) evidence.sortEquivalent = false;
   }
-  if (count !== seen.size || (expected != null && seen.size !== Number(expected))) {
-    return invalid(`screener unique members ${seen.size}, rows ${count}, expected ${expected}`);
+  const unverified = probe && (!evidence.ruleEquivalent || !evidence.sortEquivalent);
+  if (checking) {
+    const original = await load(originalPrefix + start);
+    if (!rule || !original || !sameSegment(original, current, rule)) return drift("member-moved-or-missing");
+  } else if (!unverified && post && start === 0 && total > MAX_WINDOW) {
+    const children = partitions(task, rule!, rows);
+    if (children.length) return { terminal: "partitioned", children };
+    // Reconcile this incomplete branch with the others before reporting the gap.
+  } else if (!unverified) {
+    const children: YahooTask[] = [];
+    if (!clamped && next < total) {
+      const request = post
+        ? { ...task.request, body: { ...(task.request.body as object), offset: next } }
+        : { ...task.request, query: { ...task.request.query, start: next } };
+      children.push(child(task, prefix + next, request));
+    }
+    if (!post && !start && rule && total > 0) children.push(queryTask(task, family + "probe:0", rule));
+    if (children.length) return { children };
   }
-  return { children: [], terminal: rows.length ? "verified-members" : "empty", members: other ? undefined : [...seen], rule: rule ?? undefined };
+
+  const siblings = db
+    .prepare(
+      `SELECT variant,status,terminal FROM yahoo_tasks WHERE run_id=? AND dataset='screener' AND scope_key=?
+     AND task_key<>? AND substr(variant,1,?)=?`,
+    )
+    .all(runId, task.scopeKey, task.taskKey, family.length, family);
+  if (siblings.some((s: any) => ["pending", "running", "paused"].includes(s.status)))
+    return { children: [], terminal: unverified ? "unverified-probe" : clamped ? "window-limit" : "page-read" };
+  if (siblings.some((s: any) => s.status !== "complete")) return invalid("unread screener partition");
+
+  return sealGeneration({
+    task,
+    root,
+    rootRule,
+    family,
+    round,
+    scopeKey,
+    load,
+    drift,
+    unverified: unverified || siblings.some((s: any) => s.terminal === "unverified-probe"),
+  });
+}
+
+interface Generation {
+  task: YahooTask;
+  root: Segment;
+  rootRule: Rule | null;
+  family: string;
+  scopeKey: string;
+  round: number;
+  load: ReturnType<typeof segmentReader>;
+  drift: (reason: string) => Continuation;
+  unverified: boolean;
+}
+
+// Replay the expected tree from the predicates, not just the leaves that
+// happen to have been saved. Parent samples and check pages never add rows.
+async function sealGeneration(generation: Generation): Promise<Continuation> {
+  const { task, root, rootRule, family, scopeKey, round, load, drift, unverified } = generation;
+  const boundary: Segment[] = [];
+  const gaps = new Set<string>();
+  let moved = false;
+  let duplicate = false;
+  let sorted = true;
+  const original: string[] = [];
+  const candidates: string[] = [];
+  const excludedAssets = new Map<string, number>();
+  const leafIds = new Set<string>();
+  const observedLeaves: string[] = [];
+  const preset = root.task.request.method === "GET";
+  const invalidPreset = preset && !rootRule;
+  if (invalidPreset) gaps.add("unrecognized-rule");
+  const snapshots = new Set<string | undefined>();
+
+  async function collect(path: string, expected: Rule | null): Promise<Member[]> {
+    const head = await load(path + "0");
+    if (!head) {
+      gaps.add("missing-partition");
+      return [];
+    }
+    const isRaw = path === family;
+    const isPost = head.task.request.method === "POST";
+    if (isRaw) original.push(...identities(head, expected));
+    const size = head.result.total;
+    const members: Member[] = [];
+    if (isPost && !parseRule(head.result)) gaps.add("unverified-rule");
+    if (isPost && size > MAX_WINDOW) {
+      const parts = partitions(head.task, expected!, head.rows);
+      if (!parts.length) {
+        gaps.add("no-separating-dimension-or-depth-limit");
+        for (const row of head.rows) {
+          const member = asMember(row, expected, head.observed);
+          if (member) members.push(member);
+        }
+        return members;
+      }
+      // Comparing only the union misses two identities trading places across
+      // the pivot. Check the parent sample against each child's predicate.
+      const sample = identities(head, expected);
+      const branchById = new Map<string, number>();
+      for (const [index, part] of parts.entries()) {
+        const childRule = ruleFromRequest(part.request.body)!;
+        const begin = observedLeaves.length;
+        const branch = await collect(prefixOf(part.variant), childRule);
+        const condition = childRule.filters.at(-1)!;
+        for (let j = begin; j < observedLeaves.length; j++) branchById.set(observedLeaves[j], index);
+        for (const member of branch) members.push(member);
+        for (const [i, id] of sample.entries()) {
+          if (matchesFilter(head.rows[i], condition) && branchById.get(id) !== index) moved = true;
+        }
+      }
+      if (branchById.size !== size || sample.some((id) => !branchById.has(id))) moved = true;
+      boundary.push(head);
+      return members;
+    }
+    let offset = 0;
+    let limitReached = false;
+    let last = head;
+    const all: any[] = [];
+    do {
+      const page = await load(path + offset);
+      if (!isPost && page && offset >= MAX_WINDOW && page.result.start < offset) {
+        const from = page.result.start;
+        const repeated = original.slice(from, from + page.rows.length);
+        if (page.result.total !== size || !compareMembers(repeated, identities(page, expected), true)) moved = true;
+        limitReached = true;
+        break;
+      }
+      if (!page || page.result.start !== offset || page.result.total !== size || at(page.task.request) !== offset) {
+        gaps.add("missing-or-inconsistent-page");
+        break;
+      }
+      const actual = isPost ? ruleFromRequest(page.task.request.body) : parseRule(page.result);
+      if (isPost && offset && !parseRule(page.result)) gaps.add("unverified-rule");
+      if (
+        expected &&
+        (!actual ||
+          !sameFilters(expected, actual) ||
+          expected.sortField !== actual.sortField ||
+          expected.sortType !== actual.sortType)
+      ) {
+        gaps.add("rule-drift");
+        break;
+      }
+      if (isRaw && offset) original.push(...identities(page, expected));
+      if (isRaw) snapshots.add(page.result.snapshotId);
+      for (const row of page.rows) {
+        if (expected?.filters.some((filter) => matchesFilter(row, filter) === undefined))
+          gaps.add("unverified-intradaymarketcap");
+        const member = asMember(row, expected, page.observed);
+        if (!isRaw) {
+          const key = member?.id ?? row.symbol.trim().toUpperCase();
+          if (leafIds.has(key)) duplicate = true;
+          leafIds.add(key);
+          observedLeaves.push(key);
+        }
+        if (member && !invalidPreset) members.push(member);
+        else if (!preset && typeof row.quoteType === "string" && row.quoteType.toUpperCase() !== expected?.quoteType) {
+          const type = /^[A-Z_]{1,24}$/.test(row.quoteType) ? row.quoteType : "UNKNOWN";
+          excludedAssets.set(type, (excludedAssets.get(type) ?? 0) + 1);
+        } else {
+          gaps.add("unresolved-or-filter-mismatch");
+          // Symbol-only regional results can seed an identity lookup. Never
+          // count them as resolved equities or freeze a fabricated exchange.
+          if (
+            isRaw &&
+            isPost &&
+            !row.quoteType &&
+            !row.asset &&
+            !row.exchange &&
+            !row.market &&
+            !row.region &&
+            /^[A-Z0-9.^_-]+$/i.test(row.symbol.trim())
+          )
+            candidates.push(row.symbol.trim().toUpperCase());
+        }
+      }
+      all.push(...page.rows);
+      last = page;
+      offset += page.rows.length;
+      if (!page.rows.length) break;
+    } while (offset < size);
+    if (offset !== size && !limitReached) gaps.add("incomplete partition");
+    if (expected && !ordered(all, expected)) sorted = false;
+    if (new Set(members.map((m) => m.id)).size !== members.length) duplicate = true;
+    if (
+      size > MAX_WINDOW ||
+      (last !== head && !head.result.snapshotId && !gaps.size) ||
+      (!isRaw && root.result.total > MAX_WINDOW)
+    ) {
+      boundary.push(head);
+      if (last !== head) boundary.push(last);
+    }
+    return members;
+  }
+
+  let members = await collect(family, rootRule);
+  if (preset && root.result.total && (rootRule || root.result.total > MAX_WINDOW)) {
+    if (!rootRule || unverified) gaps.add("unverified-probe");
+    else {
+      const supplement = await collect(family + "probe:", rootRule);
+      const union = new Map(supplement.map((m) => [m.id, m]));
+      for (const m of members) {
+        const match = union.get(m.id);
+        if (!match) moved = true;
+        else match.firstSeen = Math.min(match.firstSeen, m.firstSeen);
+      }
+      if (supplement.length !== root.result.total) moved = true;
+      if (sorted && !gaps.size) {
+        if (original.length < root.result.total) members = supplement;
+        else if (
+          !compareMembers(
+            members.map((m) => m.id),
+            supplement.map((m) => m.id),
+            true,
+          )
+        )
+          sorted = false;
+      } else gaps.add("unverified-probe");
+    }
+  }
+  if (duplicate || new Set(original).size !== original.length) return invalid("duplicate screener members");
+  if (moved && !gaps.has("no-separating-dimension-or-depth-limit")) return drift("member-moved-or-missing");
+  if (!sorted && boundary.length) return drift("sort-drift");
+
+  if (boundary.length && !gaps.size) {
+    const checks: YahooTask[] = [];
+    for (const { task: previous } of boundary) {
+      const variant = prefixOf(previous.variant) + "check:" + at(previous.request);
+      if (await load(variant)) continue;
+      const request = previous.request;
+      checks.push(child(task, variant, { ...request, query: { ...request.query, _: previous.taskKey.slice(0, 16) } }));
+    }
+    if (checks.length) return { children: checks, terminal: "checking-boundaries" };
+  }
+
+  for (const [asset, count] of excludedAssets) gaps.add(`excluded-asset:${asset}:${count}`);
+  const sameSnapshot = snapshots.size === 1 && !!root.result.snapshotId;
+  const proof = proveScreen(
+    {
+      members: members.map((m) => m.id),
+      rawMembers: original,
+      total: root.result.total,
+      gaps: [...gaps],
+      excluded: [...excludedAssets.values()].reduce((sum, count) => sum + count, 0),
+      ordered: preset && !!rootRule && sorted && (sameSnapshot || root.rows.length === root.result.total),
+    },
+    round,
+  );
+  proof.scopeKey = scopeKey;
+  return {
+    children: [],
+    terminal: proof.memberComplete ? (members.length ? "verified-members" : "empty") : "limited",
+    memberRows: members,
+    members: [...new Set([...members.map((m) => m.symbol), ...candidates])],
+    proof,
+    rule: rootRule ?? undefined,
+  };
+}
+
+export async function screenPage(runId: string, task: YahooTask, data: any, sourceVersion?: string): Promise<Continuation> {
+  const result = data?.finance?.result?.[0];
+  const digest =
+    sourceVersion ??
+    createHash("sha256")
+      .update(JSON.stringify(data ?? null))
+      .digest("hex");
+  const evidence = evidenceFor(task, result, digest);
+  const rows = screenRows(result);
+  if (!rows || rows.some((row) => typeof row?.symbol !== "string" || !row.symbol.trim()))
+    return { ...invalid("invalid screener members"), evidence };
+  const page = await traverse(runId, { task, result, rows, observed: Date.parse(evidence.createdAt) }, evidence);
+  return { ...page, evidence };
 }
 
 function searchIds(data: any): string[] {
