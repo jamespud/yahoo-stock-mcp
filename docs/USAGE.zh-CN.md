@@ -95,13 +95,21 @@ CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模
 
 请求和字节上限按整次运行累计，预算账本同时记录 UTC 日与市场维度；可选的 `global`、`global:day:<UTC日期>`、`market:<地区>` 和 `market:<地区>:day:<UTC日期>` 限额会与运行剩余额度取最小值。鉴权、重试、跳转和推送握手均计入请求数；响应超出归档上限时暂停且不提交半个正文。HTTP 429 按主机隔离，其他 Yahoo 主机可以继续，同一主机在 `retryAt` 后续跑。MCP 每次分配 20 秒，超时保留待办。单个标的范围不会注入市场级筛选。永久叶子表已退役，相同正文共享一个压缩对象，只有 `--universe` 会把发现成员进一步展开为逐股任务。建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
 
-退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`probe_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_series`、`get_yahoo_analytics`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+退出码 `0` 表示全部必需任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`probe_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_series`、`get_yahoo_analytics`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
 
 ### v6 归档、作用域与可选分析
 
 显式列出的每个标的、市场、标的池、榜单、查询、行业、板块或探测都成为独立必需范围运行。`--market US,HK` 只采集市场范围，不展开成员。清单可以请求 `outputs: ["archive"]`、`["standard"]` 或 `["analytics"]`；标准投影从已归档对象重建，不发起第二次 Yahoo 请求；分析请求在第一次 HTTP 前预检依赖。MCP 每片 20 秒后持久化暂停。共享取数工作绑定冻结快照、范围、语言、地区、数据集、规则版本、规范请求和固定时间窗，只在 5 分钟新鲜度内复用，实时推送不复用。冻结输入同时绑定成员版本和按范围水位，增量仓库代次会继承未受影响的父代分区。
 
-新库先运行 `db:init`，已有 v6 库运行 `db:migrate`。组合运行的各个范围共享请求和归档字节上限。使用组合 ID 恢复整组任务，增加上限时传入新的累计值。前台调度会保存运行 ID 和下次执行时间。达到预算后停止，遇到限流按主机等待。完成一轮后，下一轮间隔 24 小时，使用 `--cycles 1` 可只运行一次。订阅窗口结束后，即使还剩调度轮次，也需要显式发起下一次订阅。
+新库先运行 `db:init`，已有 v6 库运行 `db:migrate`。组合运行的各个范围共享请求和归档字节上限。使用组合 ID 恢复整组任务，增加上限时传入新的累计值。前台调度会保存运行 ID 和下次执行时间。达到预算后停止，遇到限流按主机等待。使用 `--cycles 1` 可只运行一次。订阅窗口结束后，即使还剩调度轮次，也需要显式发起下一次订阅。
+
+使用同一份清单和预算运行 `schedule --dry-run` 可预览初始范围，不联网、不写库。预估数按逻辑任务统计，认证和重定向会额外消耗请求额度。分页、回填、期权到期日和成员扩展的上限可能未知。调度报价时会在预算内查询交易时段。目录每日复核，只有取得市场匹配、带明确时区偏移的交易时段才触发收盘刷新。财报披露或模板变化会触发财报检查，另有每周巡检。短窗口数据在已观测交易时段内每 5 分钟刷新，其他时间每 6 小时刷新。
+
+下载、推测的 6M 和 9M、额外 trailing 键及未验证动态路径默认作为诊断项，已知限制会保留在覆盖报告中。显式指定对应数据集后转为必需项。传输失败和完整性错误仍会阻止成功。
+
+`sync_stock` 按已解析的标的身份投影 Yahoo 归档，然后独立刷新 Investing。暂停时把返回的 `resumeId` 传给 `sync_yahoo.resume`。从 `get_yahoo_analytics` 直接启动的构建可以在两次调用之间继续运行，恢复时沿用原 `inputId`，并将返回的作业 `id` 作为 `jobId`。已经提交的作业即使移除可选运行环境也能查询原结果。
+
+Yahoo v6 的 Alpha 数据默认使用 `availability_policy=observed`。只有开启探索模式并显式选择 `modeled_bar_end_plus_delay` 才使用 5 分钟推算延迟。缺少可信修订证据的历史观测仍会被严格查询排除。
 
 `get_yahoo_history` 按解压后字节数限制每次扫描，`scanBytes` 是软上限，单个对象可能超过它。即使返回空页，只要有 `nextCursor` 就应保持查询条件并传入 `cursor` 继续。
 
@@ -111,6 +119,7 @@ yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
 yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
 
 # 显式预算的前台调度；server 启动不会自动派工
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --dry-run
 yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 
 # 只读市场诊断，不写业务快照、不改变预算
