@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { makeTask, type YahooRequestSpec, type YahooTask } from "../providers/yahoo-contracts.js";
+import { makeTask, stableRequestKey, type YahooRequestSpec, type YahooTask } from "../providers/yahoo-contracts.js";
 import {
   compareMembers,
+  decodeScreenJson,
   fieldValue,
   matchesFilter,
   parseRule,
@@ -49,7 +50,7 @@ function queryTask(task: YahooTask, variant: string, rule: Rule): YahooTask {
     method: "POST",
     host: "query1.finance.yahoo.com",
     path: "/v1/finance/screener",
-    query: { lang, region, formatted: "false", _: task.taskKey.slice(0, 16) },
+    query: { lang, region, formatted: "false", _: stableRequestKey(task.request).slice(0, 16) },
     body: {
       size: 250,
       offset: 0,
@@ -109,7 +110,7 @@ const listingMarkets = new Map([
   ["JPX", "JP"],
 ]);
 
-function listingMarket(row: any, exchange: string): string | null {
+export function listingMarket(row: any, exchange: string): string | null {
   // The response region may follow the request locale. Prefer an explicit
   // trading market and reject conflicts with a known exchange.
   const venue = listingMarkets.get(exchange);
@@ -196,7 +197,7 @@ function segmentReader(db: any, runId: string, current: Segment) {
     if (cache.has(variant)) return cache.get(variant);
     const row = saved.get(runId, task.scopeKey, variant);
     if (!row) return;
-    const data = JSON.parse((await readCaptureBody(db, runId, row.id)).toString("utf8"));
+    const data = decodeScreenJson((await readCaptureBody(db, runId, row.id)).toString("utf8"));
     const result = data?.finance?.result?.[0];
     const rows = screenRows(result);
     if (!rows) return;
@@ -355,7 +356,9 @@ async function traverse(runId: string, current: Segment, evidence: ScreenEvidenc
      AND task_key<>? AND substr(variant,1,?)=?`,
     )
     .all(runId, task.scopeKey, task.taskKey, family.length, family);
-  if (siblings.some((s: any) => ["pending", "running", "paused"].includes(s.status)))
+  // A failed sibling already blocks completion. Retain this valid page so a
+  // retry can seal the tree without replaying or poisoning successful checks.
+  if (siblings.some((s: any) => ["pending", "running", "paused", "failed"].includes(s.status)))
     return { children: [], terminal: unverified ? "unverified-probe" : clamped ? "window-limit" : "page-read" };
   if (siblings.some((s: any) => s.status !== "complete")) return invalid("unread screener partition");
 
@@ -399,6 +402,7 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
   const leafIds = new Set<string>();
   const observedLeaves: string[] = [];
   const preset = root.task.request.method === "GET";
+  if (!preset && root.result.total === 0) gaps.add("empty-directory");
   const invalidPreset = preset && !rootRule;
   if (invalidPreset) gaps.add("unrecognized-rule");
   const snapshots = new Set<string | undefined>();
@@ -570,7 +574,7 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
       const variant = prefixOf(previous.variant) + "check:" + at(previous.request);
       if (await load(variant)) continue;
       const request = previous.request;
-      checks.push(child(task, variant, { ...request, query: { ...request.query, _: previous.taskKey.slice(0, 16) } }));
+      checks.push(child(task, variant, { ...request, query: { ...request.query, _: stableRequestKey(request).slice(0, 16) } }));
     }
     if (checks.length) return { children: checks, terminal: "checking-boundaries" };
   }
@@ -601,7 +605,8 @@ async function sealGeneration(generation: Generation): Promise<Continuation> {
   };
 }
 
-export async function screenPage(runId: string, task: YahooTask, data: any, sourceVersion?: string): Promise<Continuation> {
+export async function screenPage(runId: string, task: YahooTask, data: any, sourceVersion?: string, fetchedAt?: string): Promise<Continuation> {
+  data = decodeScreenJson(data);
   const result = data?.finance?.result?.[0];
   const digest =
     sourceVersion ??
@@ -609,6 +614,7 @@ export async function screenPage(runId: string, task: YahooTask, data: any, sour
       .update(JSON.stringify(data ?? null))
       .digest("hex");
   const evidence = evidenceFor(task, result, digest);
+  if (fetchedAt) evidence.createdAt = fetchedAt;
   const rows = screenRows(result);
   if (!rows || rows.some((row) => typeof row?.symbol !== "string" || !row.symbol.trim()))
     return { ...invalid("invalid screener members"), evidence };

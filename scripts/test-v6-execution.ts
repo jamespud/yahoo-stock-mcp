@@ -143,6 +143,10 @@ test("explicit probe failure propagates", async () => {
 });
 test("CLI uses the supplied backup and restore destinations", () => {
   mkdirSync(resolve(tmp, "source"));
+  const source = openDatabase(resolve(tmp, "source", "archive.db"));
+  applySqliteMigrations(source);
+  source.db.exec("INSERT INTO instruments(symbol) VALUES ('AAPL')");
+  source.close();
   writeFileSync(resolve(tmp, "source", "file"), "evidence");
   for (const args of [
     ["db:backup-yahoo", "--root", "source", "--target", "backup"],
@@ -155,6 +159,13 @@ test("CLI uses the supplied backup and restore destinations", () => {
     );
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(resolve(tmp, args[4], "file")));
+    assert.ok(existsSync(resolve(tmp, args[4], "archive.db")));
+  }
+  const restored = openDatabase(resolve(tmp, "restored", "archive.db"));
+  try {
+    assert.equal(restored.db.prepare("SELECT symbol FROM instruments").get()?.symbol, "AAPL");
+  } finally {
+    restored.close();
   }
 });
 test("scheduled execution consumes a persistent slot", async () => {
@@ -189,6 +200,11 @@ test("scheduled foreground restarts reuse the prior id until a budget increase",
   const { schedule } = await import("../src/services/yahoo-command.js");
   const manifest = { regions: ["US"], datasets: ["market"], includeDiscovery: false };
   const a = await schedule(manifest, { maxRequests: 1, transport });
+  // The quote-only fixture fails the market summary. Its pending siblings
+  // must still resume with the same request ledger.
+  assert.equal(a.exitCode, 1);
+  assert.ok(a.report?.tasks.pending);
+  assert.equal(db.prepare("SELECT resume_id FROM yahoo_schedules").get().resume_id, a.id);
   const b = await schedule(manifest, { maxRequests: 1, transport });
   assert.equal(a.id, b.id);
   assert.equal(calls.length, 1);

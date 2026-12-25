@@ -155,6 +155,7 @@ export async function probe(
   options: RunYahooOptions & {
     startIndex?: number;
     onAttempt?: (host: string) => void;
+    onResponseBytes?: (bytes: number) => void;
     onThrottle?: (host: string, retryAt: number) => void;
   } = {},
 ): Promise<ProbeResult> {
@@ -181,6 +182,9 @@ export async function probe(
     throw new Error("Invalid probe startIndex");
   }
   const transport = options.transport ?? new YahooCaptureTransport({ now });
+  const native = transport instanceof YahooCaptureTransport && transport.capture === YahooCaptureTransport.prototype.capture
+    ? transport : undefined;
+  const priorBytes = native?.onResponseBytes;
   const priorHook = transport.beforeRequest;
   const priorSignal = transport.signal;
   const timeBudget = options.timeBudgetMs ?? 20_000;
@@ -188,6 +192,7 @@ export async function probe(
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 
   function stopReason(): string | undefined {
+    options.checkDeadline?.();
     if (signal.aborted || now() - start >= timeBudget) return "interrupted or time budget reached";
     if (options.maxBytes != null && result.bytes >= options.maxBytes) return "byte budget reached";
     if (options.maxRequests != null && result.requestsUsed >= options.maxRequests) return "request budget reached";
@@ -214,6 +219,7 @@ export async function probe(
   }
 
   transport.signal = signal;
+  if (native && options.onResponseBytes) native.onResponseBytes = options.onResponseBytes;
   try {
     for (let index = result.completedPrefix; index < tasks.length; index++) {
       const task = tasks[index];
@@ -221,7 +227,7 @@ export async function probe(
       let check: ProbeCheck;
       let delay = 60_000;
       try {
-        if (transport.capture === YahooCaptureTransport.prototype.capture) {
+        if (native) {
           transport.beforeRequest = (name) => {
             host = name;
             reserveAttempt(name);
@@ -231,6 +237,7 @@ export async function probe(
           reserveAttempt(host);
         }
         const capture = await transport.capture(task, { runId: "probe", dynamic: false });
+        if (!native) options.onResponseBytes?.(capture.byteLength);
         result.bytes += capture.byteLength;
         check = { status: capture.status, ...verify(task, capture, start) };
       } catch (error) {
@@ -263,6 +270,7 @@ export async function probe(
     }
   } finally {
     transport.beforeRequest = priorHook;
+    if (native) native.onResponseBytes = priorBytes;
     transport.signal = priorSignal;
   }
   return result;

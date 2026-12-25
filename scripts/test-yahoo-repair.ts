@@ -101,7 +101,7 @@ test("reject empty, wrong expiry and missing revenue", async () => {
               underlyingSymbol: "AAPL",
               expirationDates: [10, 20],
               options: [
-                { expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10 }], puts: [] },
+                { expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10, strike: 42 }], puts: [] },
               ],
             },
           ],
@@ -452,7 +452,7 @@ test("option contract date and direction agree with its chain", async () => {
           {
             underlyingSymbol: "AAPL",
             expirationDates: [10],
-            options: [{ expirationDate: 10, calls: [{ contractSymbol: id, expiration: 10 }], puts: [] }],
+            options: [{ expirationDate: 10, calls: [{ contractSymbol: id, expiration: 10, strike: 42 }], puts: [] }],
           },
         ],
       },
@@ -579,4 +579,59 @@ test("empty root search is limited but a continuation may finish empty", async (
   assert.equal(empty.status,"limited");
   const ok=await run([task("search")],u=>Number(u.searchParams.get("start"))===0?{quotes:[{symbol:"JPM"}]}:{quotes:[]});
   assert.equal(ok.status,"success");
+});
+
+// Keep these cases aligned with test_option_contract_identity_and_strike in the warehouse.
+for (const [contractSymbol, strike, valid] of [
+  ["AAPL250117C00010000", 10, true],
+  ["AAPL250117C00010001", 10.001, true],
+  ["MSFT250117C00010000 ", 10, false],
+  ["AAPL250117C00010000 ", 10, false],
+  ["AAPL250117C00010000", 777, false],
+  ["AAPL250117C00010000", 10.0001, false],
+  ["AAPL250117C00000000", 0, false],
+  ["AAPL250117C00010000", -10, false],
+  ["AAPL250117C00010000", "10", false],
+  ["AAPL250117C00010000", undefined, false],
+] as const) {
+  const expiration = 1737072000;
+  const body = { optionChain: { result: [{
+    underlyingSymbol: "AAPL", expirationDates: [expiration],
+    options: [{ expirationDate: expiration, calls: [{ contractSymbol, expiration, strike }], puts: [] }],
+  }] } };
+  const label = JSON.stringify([contractSymbol, strike]);
+  test("option collection checks OCC identity and strike " + label, async () => {
+    const r = await run([task("options")], () => body);
+    assert.equal(r.tasks[valid ? "complete" : "failed"], 1);
+  });
+  test("offline option verification checks OCC identity and strike " + label, () => {
+    const audit = businessAudit({ symbols: ["AAPL"], includeDiscovery: false }, now, [], []);
+    const issues: string[] = [];
+    audit.observe({ scope_key: "symbol:AAPL", dataset: "options", status: "complete", terminal: "complete", variant: "root" },
+      { http_status: 200, variant: "root", query_json: "{}", body_text: JSON.stringify(body) },
+      issue => issues.push(issue));
+    assert.equal(issues.length, valid ? 0 : 1);
+  });
+}
+
+test("offline option verification rejects foreign contract roots even in previously completed captures", () => {
+  const audit = businessAudit({ symbols: ["AAPL"], includeDiscovery: false }, now, [], []);
+  const issues: string[] = [];
+  audit.observe({ scope_key: "symbol:AAPL", dataset: "options", status: "complete", terminal: "complete", variant: "root" },
+    { http_status: 200, variant: "root", query_json: "{}", body_text: JSON.stringify({ optionChain: { result: [{
+      underlyingSymbol: "AAPL", expirationDates: [10],
+      options: [{ expirationDate: 10, calls: [{ contractSymbol: "MSFT700101C00042000", expiration: 10, strike: 42 }], puts: [] }],
+    }] } }) }, issue => issues.push(issue));
+  assert.ok(issues.some(issue => /contract/i.test(issue)));
+});
+
+test("option response must identify one underlying consistently including its embedded quote", async () => {
+  const chain = {
+    underlyingSymbol: "AAPL", expirationDates: [10],
+    options: [{ expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10, strike: 42 }], puts: [] }],
+  };
+  for (const result of [[{ ...chain, quote: { symbol: "MSFT" } }], [chain, { ...chain, underlyingSymbol: "MSFT" }]]) {
+    const r = await run([task("options")], () => ({ optionChain: { result } }));
+    assert.equal(r.tasks.failed, 1);
+  }
 });

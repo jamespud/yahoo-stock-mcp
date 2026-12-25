@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { validateManifest } from "./services/yahoo-full.service.js";
 import { execute as executeYahooCommand, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
@@ -51,6 +51,7 @@ const SYNC_HELP = `Sync stock data from Yahoo Finance / Investing.com into the l
 
 Usage:
   ${NAME} sync --symbol <SYMBOL> [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --symbol <SYMBOL> --strategy <strategy> [--dry-run]
   ${NAME} sync --all [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
   ${NAME} sync --yahoo all --market US,HK [--strategy <strategy>] [--dry-run]
   ${NAME} sync --yahoo all --manifest <path> [--strategy <strategy>] [--dry-run]
@@ -66,7 +67,7 @@ Options:
   --incremental         Inherit the last Yahoo mode per symbol and request incremental sync
   --yahoo compact|all   compact = legacy lightweight path; all = persistent Yahoo capture
   --strategy incremental|full|exhaustive
-                        Override the capture strategy for a new Yahoo all run (default full)
+                        Select Yahoo all and set its capture strategy (default full)
   --manifest <path>     JSON manifest for Yahoo all capture
   --market US,HK        Capture explicit Yahoo market scopes without symbol fanout
   --universe US,HK      Enumerate Yahoo screener universes and expand every discovered symbol
@@ -82,7 +83,7 @@ Options:
 
 Examples:
   ${NAME} sync --symbol NVDA --full
-  ${NAME} sync --yahoo all --symbol AAPL --strategy exhaustive --dry-run
+  ${NAME} sync --symbol AAPL --strategy exhaustive --dry-run
   ${NAME} sync --yahoo all --manifest ./manifest.json --dry-run
   ${NAME} sync --yahoo all --resume <runId>
   ${NAME} sync --sectors`;
@@ -569,7 +570,7 @@ async function main() {
         regions: market ? market.split(",").map((value) => value.trim()).filter(Boolean) : undefined,
         universe,
       };
-      const mode = yahoo ?? (full || manifest || universe || market ? "all" : undefined);
+      const mode = yahoo ?? (strategy || full || manifest || universe || market ? "all" : undefined);
       const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, all ? undefined : input.symbols ?? [], mode);
       const exhaustive = targets.filter(target => target.mode === "all");
       if (mode === "all" || exhaustive.length) {
@@ -586,6 +587,8 @@ async function main() {
           process.exitCode = result.exitCode;
           break;
         }
+        const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+        if (dbPath && !existsSync(dbPath)) throw new Error("Yahoo capture requires an initialized database. Run db:init first.");
         const executed = await executeYahooCommand(validated, {
           onCreated: async (id, scope) => {
             const selected = targets.filter(t => scope.symbols?.some(s => s.toUpperCase() === t.yahooSymbol.toUpperCase()));

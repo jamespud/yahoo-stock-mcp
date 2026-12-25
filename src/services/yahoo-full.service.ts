@@ -4,9 +4,10 @@ import { parseTemplate, templateLinks, embeddedTypes } from "../providers/yahoo-
 import { readSeriesPage, retryOmissions } from "./yahoo-backfill.js";
 import { businessError, financialPage, narrowerChart, revenueGap } from "./yahoo-validation.js";
 import { marketSessions, recordSessions, scopeRefresh, sessionAt, type Refresh } from "./yahoo-refresh-clock.js";
-import { tick } from "./yahoo-scheduler.js";
-import { screenPage, searchPage } from "./yahoo-pages.js";
+import { backgroundTurn, nextDispatch, recordDispatch, streamDeadline } from "./yahoo-scheduler.js";
+import { listingMarket, screenPage, searchPage } from "./yahoo-pages.js";
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   CATALOG_VERSION,
   isDiagnostic,
@@ -38,6 +39,7 @@ import {
   finishYahooRun,
   getYahooRun,
   getYahooRunCounts,
+  hasRetryableYahooFailure,
   listYahooTasks,
   listYahooDatasets,
   markYahooTask,
@@ -48,7 +50,7 @@ import {
   updateYahooRunLimits,
 } from "../storage/yahoo-full.js";
 import { cancelUnsentFallback, groupRemaining, recordReceivedBytes, reserve as reserveAttempt } from "../storage/yahoo-budget.js";
-import { claim, release, type Lease } from "../storage/yahoo-work.js";
+import { claim, release, renewForSend, type Lease } from "../storage/yahoo-work.js";
 import { freezeMembers, saveScreenEvidence } from "../storage/yahoo-members.js";
 import { readObjectByDigest } from "../storage/yahoo-objects.js";
 
@@ -75,6 +77,7 @@ export interface RunYahooOptions {
   signal?: AbortSignal;
   now?: () => number;
   timeBudgetMs?: number;
+  checkDeadline?: () => void;
   persistDynamicDiscovery?: boolean;
   maxRequests?: number | null;
   maxBytes?: number | null;
@@ -86,6 +89,13 @@ export interface RunYahooOptions {
   continuingSlice?: boolean;
 }
 
+// Use the same response-driven expansions for dispatch and the dry-run bound.
+const responseChildren = new Map<string, (task: YahooTask, capture: Capture) => YahooTask[]>([
+  ["calendar", calendarChildren],
+  ["taxonomy", taxonomyChildren],
+  ["options", optionExpiryChildren],
+]);
+
 export function planYahooFull(manifest: Manifest, nowMs = Date.now(), tasks = buildCatalogTasks(manifest, nowMs)) {
   const byDataset: Record<string, number> = {};
   for (const task of tasks) byDataset[task.dataset] = (byDataset[task.dataset] ?? 0) + 1;
@@ -93,7 +103,8 @@ export function planYahooFull(manifest: Manifest, nowMs = Date.now(), tasks = bu
   const uniqueRequests = new Set(tasks.map((task) => stableRequestKey(task.request))).size;
   const diagnostic = tasks.filter(task => isDiagnostic(manifest, task.dataset, task.variant, task.request.query?.type)).length;
   const required = knownRequests - diagnostic;
-  const expandable = tasks.some(t => ["options","screener","search","series","statements","chart","discovery-page","taxonomy"].includes(t.dataset));
+  const expandable = tasks.some(t => responseChildren.has(t.dataset) ||
+    ["screener", "search", "series", "statements", "chart", "discovery-page"].includes(t.dataset));
   return {
     catalogVersion: CATALOG_VERSION,
     manifest,
@@ -311,6 +322,7 @@ function rootSymbolFromTask(task: YahooTask): string | null {
 }
 
 function optionExpiryChildren(task: YahooTask, capture: Capture): YahooTask[] {
+  if (task.variant !== "root") return [];
   const data = jsonOf(capture);
   const result = data?.optionChain?.result?.[0];
   if (!result) return [];
@@ -383,6 +395,25 @@ function universeSeedChildren(
     }));
   }
   return out;
+}
+
+// An L1 quote addresses a symbol, not a listing. Resolve against this run's
+// frozen directory (or its pinned close-refresh version), never today's head.
+function universeQuoteError(db: any, runId: string, market: string, prior: string | undefined, capture: Capture) {
+  const row = jsonOf(capture)?.quoteResponse?.result?.[0];
+  const symbol = capture.scopeKey.slice(7).toUpperCase();
+  const members = db.prepare(`SELECT market,exchange,asset FROM yahoo_members
+    WHERE version_id=COALESCE((SELECT id FROM yahoo_member_versions
+      WHERE run_id=? AND scope_key=? ORDER BY rowid DESC LIMIT 1),?)
+    AND symbol=? AND market=? LIMIT 2`).all(runId, "universe:" + market, prior ?? null, symbol, market);
+  const member = members[0];
+  if (members.length !== 1 ||
+      (row.exchange != null && String(row.exchange).trim().toUpperCase() !== member.exchange) ||
+      (row.quoteType != null && String(row.quoteType).trim().toUpperCase() !== member.asset) ||
+      [row.market, row.marketRegion].some(value => value != null && listingMarket({market: value}, member.exchange) !== market)) {
+    return `quote identity disagrees with frozen directory: ${market}:${symbol}`;
+  }
+  return null;
 }
 
 function taxonomyChildren(task: YahooTask, capture: Capture): YahooTask[] {
@@ -471,13 +502,29 @@ export function prepareRun(db: any, manifest: Manifest, start: number, workSnaps
   };
 }
 
+// The timer interrupts network waits. An explicit clock check also covers
+// synchronous work and promise continuations before the timer gets a turn.
+export function withYahooDeadline<T extends RunYahooOptions>(options: T): T {
+  if (options.timeBudgetMs == null) return options;
+  const now = options.now ?? performance.now.bind(performance);
+  const until = now() + options.timeBudgetMs;
+  const controller = new AbortController();
+  const signals = [controller.signal, AbortSignal.timeout(options.timeBudgetMs)];
+  if (options.signal) signals.push(options.signal);
+  return {
+    ...options, timeBudgetMs: undefined, signal: AbortSignal.any(signals),
+    checkDeadline() {
+      if (now() >= until) controller.abort();
+    },
+  };
+}
+
 export async function runYahooFull(
   input: Manifest | { runId: string },
   options: RunYahooOptions = {}
 ): Promise<RunReport> {
   const now = options.now ?? Date.now;
-  const deadline = options.timeBudgetMs == null ? undefined : AbortSignal.timeout(options.timeBudgetMs);
-  const signal = deadline && options.signal ? AbortSignal.any([deadline, options.signal]) : deadline ?? options.signal;
+  options = withYahooDeadline(options);
   let runId: string;
   if ("runId" in input) {
     runId = input.runId;
@@ -499,7 +546,7 @@ export async function runYahooFull(
   const owner = await acquireYahooRun(runId);
   try {
     if (!("runId" in input)) await options.onCreated?.(runId, input);
-    return await executeRun(runId, owner, { ...options, signal }, now);
+    return await executeRun(runId, owner, options, now);
   } finally {
     await releaseYahooRun(runId, owner);
   }
@@ -521,8 +568,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   if (retryAt > now()) return reportFor(runId, run.startedAt);
   if (retryAt) await setYahooRetryAt(runId, 0);
   const manifest = run.manifest;
+  const streamUntil = manifest.streamSeconds ? streamDeadline(run.startedAt, manifest.streamSeconds) : undefined;
   const transport = options.transport ?? new YahooCaptureTransport({ now });
   const throttledHosts = new Map<string, number>();
+  const yieldToBackground = new Error("reserved background slot");
   transport.signal = options.signal;
   const db = await sqliteDatabase();
   // A request remains spent even when staging or publication fails. Stored
@@ -548,6 +597,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const discover = manifest.includeDiscovery !== false && options.persistDynamicDiscovery !== false;
 
   while (true) {
+    // SQLite and catalogue expansion can complete entirely in microtasks.
+    // Let an expired command deadline fire before taking more work.
+    if (options.signal && !options.signal.aborted) await delay(0);
+    options.checkDeadline?.();
     if (options.signal?.aborted) { interrupted = true; break; }
     run = await getYahooRun(runId);
     const remainingBudget = groupRemaining(db,runId);
@@ -562,9 +615,16 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       pausedForBudget = true;
       break;
     }
-    const taskKey = await tick(now(), options.signal, runId);
-    const pending = taskKey ? await listYahooTasks(runId, { statuses: ["pending"], taskKey, limit: 1, runnableAt: now() }) : [];
-    if (!pending.length) {
+    const job = nextDispatch(db, now(), runId);
+    const pending = job ? await listYahooTasks(runId, { statuses: ["pending"], taskKey: job.id, limit: 1, runnableAt: now() }) : [];
+    if (!job || !pending.length) {
+      if (streamUntil !== undefined && now() >= streamUntil) {
+        const expired = await listYahooTasks(runId, { statuses: ["pending"], datasets: ["stream"], limit: 1 });
+        if (expired.length) {
+          await markYahooTask(runId, expired[0], "limited", "stream-expired", "subscription deadline elapsed");
+          continue;
+        }
+      }
       pausedForBudget = (await countPendingYahooTasks(runId)) > 0;
       if (drain && !pausedForBudget && !options.signal?.aborted) {
         const queued = db.prepare(`SELECT symbol,market,layer FROM yahoo_depth_queue
@@ -629,8 +689,14 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       continue;
     }
     if (task.dataset === "stream") {
-      const seconds = Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds ?? 60);
-      const lease = claim(db, runId, task, now(), seconds * 1000);
+      const dispatchAt = now();
+      if (!streamUntil || streamUntil <= dispatchAt) {
+        await markYahooTask(runId, task, "limited", "stream-expired", "subscription deadline elapsed");
+        continue;
+      }
+      const leftMs = streamUntil - dispatchAt;
+      const seconds = Math.min(Math.ceil(leftMs / 1000), Number(/:remaining:(\d+)$/.exec(task.variant)?.[1] ?? manifest.streamSeconds));
+      const lease = claim(db, runId, task, dispatchAt, seconds * 1000);
       if (!lease) {
         await markYahooTask(runId, task, "pending", "shared-work-in-progress", "another run is capturing the same request");
         pausedForBudget = true;
@@ -639,9 +705,26 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       const symbol = rootSymbolFromTask(task) ?? manifest.symbols?.[0] ?? "";
       let streamAttempt: string;
       let window: Awaited<ReturnType<typeof captureYahooStreamWindow>>;
+      options.checkDeadline?.();
+      if (options.signal?.aborted) {
+        release(db, lease, now());
+        interrupted = true;
+        break;
+      }
       try {
         streamAttempt = reserveAttempt(db, lease, task.request.host, now, 0, task.taskKey);
-        window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal: options.signal });
+        recordDispatch(db, job);
+        const expiry = AbortSignal.timeout(Math.max(0, streamUntil - now()));
+        const signal = options.signal ? AbortSignal.any([options.signal, expiry]) : expiry;
+        window = await (options.streamCapture ?? captureYahooStreamWindow)(symbol, { seconds, signal, now });
+        // The socket API accepts whole seconds. Its rounded-up tail lies
+        // outside the requested interval and is not a missing observation.
+        if (expiry.aborted && signal.reason === expiry.reason && window.closeReason === "aborted" &&
+            Date.parse(window.finishedAt) >= streamUntil) {
+          const cutoff = new Date(streamUntil).toISOString();
+          window = { ...window, closeReason: "window-elapsed",
+            gaps: window.gaps.filter(gap => gap.from < cutoff).map(gap => ({ ...gap, to: gap.to > cutoff ? cutoff : gap.to })) };
+        }
       } catch (error: any) {
         release(db, lease, now());
         if (!/YAHOO_(REQUEST|BYTE)_BUDGET_EXHAUSTED/.test(error.message)) throw error;
@@ -655,7 +738,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       // and the gap, and schedule the remaining duration without inventing continuity.
       const elapsed = Math.max(0, Math.floor((Date.parse(window.finishedAt) - Date.parse(window.startedAt)) / 1000));
       const remaining = seconds - elapsed;
-      const continuation = window.closeReason === "aborted" && remaining > 0
+      const continuation = window.closeReason === "aborted" && remaining > 0 && now() < streamUntil
         ? makeTask({ ...task, parentKey: task.taskKey, variant: `slice:${capture.id}:remaining:${remaining}` })
         : null;
       const status: TaskStatus = capture.status === 200 ? "complete" : window.connected || continuation ? "limited" : "failed";
@@ -675,7 +758,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       break;
     }
     const attemptIds: string[] = [];
-    const cached = lease.reuse;
+    // A failed send is audit evidence, never a reusable response.
+    const cached = lease.reuse?.status === 0 ? undefined : lease.reuse;
     if (reuseOnly && !cached) {
       release(db, lease, now());
       pausedForBudget = true;
@@ -714,6 +798,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         ? transport : undefined;
       const priorBytes = native?.onResponseBytes;
       transport.beforeRequest = (host = task.request.host) => {
+        options.checkDeadline?.();
+        options.signal?.throwIfAborted();
         // A long dispatch can outlast the cooldown. Only an explicit resume
         // may retry a host that already returned 429 during this dispatch.
         const until = throttledHosts.get(host);
@@ -722,7 +808,14 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           const reason = retryAfterMs ? "YAHOO_HOST_COOLDOWN" : "YAHOO_DISPATCH_THROTTLED";
           throw Object.assign(new Error(reason), {host, retryAfterMs});
         }
+        // A foreground capture can span several charged sends. Check again
+        // before auth, redirect or retry consumes another worker's turn.
+        if (native && !job.background && attemptIds.length && backgroundTurn(db, runId, now())) {
+          throw yieldToBackground;
+        }
+        if (native) renewForSend(db, lease, now(), native.timeoutMs);
         attemptIds.push(reserveAttempt(db, lease, host, now, 0, task.taskKey));
+        if (native) recordDispatch(db, job);
       };
       try {
         // Native HTTP accounts at the point of I/O. Capture-only transports
@@ -747,6 +840,10 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           throw Object.assign(new Error("Yahoo HTTP 429"), { host: capture.host, retryAfterMs: MIN_YAHOO_RETRY_MS });
         }
       } catch (err: any) {
+        if (err === yieldToBackground) {
+          release(db, lease, now());
+          continue;
+        }
         if (err?.message?.startsWith("STALE_LEASE:")) {
           release(db, lease, now());
           throw err;
@@ -776,6 +873,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       } finally {
         transport.beforeRequest = priorRequest;
         if (native) native.onResponseBytes = priorBytes;
+        else if (attemptIds.length) recordDispatch(db, job, attemptIds.length);
       }
 
     }
@@ -911,14 +1009,16 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           issue = "no finite observations";
         }
       }
-      const gap = await revenueGap(runId, task, seriesPage, children.length > 0);
+      const gap = captureStatus === 0 ? null : await revenueGap(runId, task, seriesPage, children.length > 0);
       if (gap) {
         status = "failed";
         terminal = "missing-revenue";
         issue = gap;
       }
     } else if (status === "complete") {
-      const reason = businessError(task,capture);
+      const market = manifest.universe?.[0];
+      const reason = businessError(task,capture) ?? (task.dataset === "quote" && market
+        ? universeQuoteError(db, runId, market, refresh?.versions[market], capture) : null);
       if (reason) {
         status = reason === "no in-window bars" || task.dataset === "dynamic" ? "limited" : "failed";
         terminal = "invalid-business-data";
@@ -931,7 +1031,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         status = "complete";
         terminal = "retry-retained-window";
         issue = null;
-      } else if (task.dataset === "options" && task.variant !== "root") {
+      } else if (captureStatus !== 0 && task.dataset === "options" && task.variant !== "root") {
         status = "failed";
         terminal = "missing-expiry";
       }
@@ -963,10 +1063,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           onCommit = () => recordSessions(db, sessions, now());
         }
       }
-      if (task.dataset === "options" && task.variant === "root") children.push(...optionExpiryChildren(task, capture));
+      const expand = responseChildren.get(task.dataset);
+      if (expand) children.push(...expand(task, capture));
       if (task.dataset === "screener" || task.dataset === "search") {
         const page = task.dataset === "screener"
-          ? await screenPage(runId, task, jsonOf(capture), capture.digest)
+          ? await screenPage(runId, task, capture.bodyText, capture.digest, capture.fetchedAt)
           : await searchPage(runId, task, jsonOf(capture));
         const directory = /^(retry:)?custom:region:/.test(task.variant);
         if (task.dataset === "screener") {
@@ -995,8 +1096,6 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           }
         }
       }
-      if (task.dataset === "calendar") children.push(...calendarChildren(task, capture));
-      if (task.dataset === "taxonomy") children.push(...taxonomyChildren(task, capture));
       if (discover) {
         const candidates = discoverCandidatesFromText(capture.bodyText, {
           symbol: discoverySymbol,
@@ -1022,7 +1121,8 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   run = await getYahooRun(runId);
   const counts = await getYahooRunCounts(runId);
   let finalStatus: "success" | "partial" | "paused" | "failed";
-  if (pausedForBudget || interrupted) finalStatus = "paused";
+  if (counts.tasks.failed && !options.dispatchSlice?.yielded && (pausedForBudget || interrupted)) finalStatus = "failed";
+  else if (pausedForBudget || interrupted) finalStatus = "paused";
   else {
     // Expected restrictions remain in coverage. A transport or integrity
     // failure still prevents success even for an optional probe.
@@ -1033,7 +1133,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       !isDiagnostic(manifest, row.dataset, row.variant, JSON.parse(row.query_json).type));
     finalStatus = blocking || (!counts.tasks.complete && unsettled.length) ? "partial" : counts.tasks.complete ? "success" : "failed";
   }
-  await finishYahooRun(runId, finalStatus);
+  // Persist backoff with the scheduled run even when an explicit resume
+  // fails or the remaining tasks pause for budget in this dispatch.
+  const retryAtMs = refresh && !options.dispatchSlice?.yielded && counts.tasks.failed && hasRetryableYahooFailure(db, runId)
+    ? now() + MIN_YAHOO_RETRY_MS : 0;
+  await finishYahooRun(runId, finalStatus, null, retryAtMs);
   return reportFor(runId, run.startedAt);
 }
 

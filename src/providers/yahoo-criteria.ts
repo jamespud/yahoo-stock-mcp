@@ -69,7 +69,9 @@ function unambiguous(node: JsonNode): boolean {
   return keys.size === node.entries.length && node.entries.every((entry) => unambiguous(entry.value));
 }
 
-function decode(value: any): any {
+// Check the complete wire envelope before JSON.parse can discard conflicting
+// object keys. String-encoded criteria need the same check after unwrapping.
+export function decodeScreenJson(value: unknown): any {
   if (typeof value !== "string") return value;
   try {
     return unambiguous(parseJsonExact(value)) ? JSON.parse(value) : null;
@@ -118,12 +120,12 @@ export function sameFilters(a: Rule, b: Rule): boolean {
 }
 
 export function parseRule(data: unknown): Rule | null {
-  const outer = decode(data);
+  const outer = decodeScreenJson(data);
   if (!outer || typeof outer !== "object" || Array.isArray(outer)) return null;
   const sources = [outer];
   for (const key of ["rawCriteria", "criteriaMeta"]) {
     if (!(key in outer)) continue;
-    const part = decode(outer[key]);
+    const part = decodeScreenJson(outer[key]);
     if (!part || typeof part !== "object" || Array.isArray(part)) return null;
     if (key === "rawCriteria" && !("operator" in part || "query" in part || "criteria" in part)) return null;
     sources.push(part);
@@ -142,7 +144,7 @@ export function parseRule(data: unknown): Rule | null {
   if (sortField !== "ticker" && !fields.includes(sortField)) return null;
   let filters: Filter[] | null = null;
   for (const source of sources) {
-    const queries = ["criteria", "query"].filter((key) => key in source).map((key) => decode(source[key]));
+    const queries = ["criteria", "query"].filter((key) => key in source).map((key) => decodeScreenJson(source[key]));
     if ("operator" in source) queries.push(source);
     for (const query of queries) {
       const next = filtersOf(query, fields);

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type { RunReport } from "../providers/yahoo-contracts.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
-import { getYahooRun, acquireYahooRun, releaseYahooRun } from "../storage/yahoo-full.js";
+import { getYahooRun, acquireYahooRun, hasRetryableYahooFailure, releaseYahooRun } from "../storage/yahoo-full.js";
 import { summarizeBatchSyncStatus, type IntradayInterval, type BatchSyncItemResult } from "./sync.service.js";
 import { project } from "./yahoo-project.js";
 import { syncOne } from "./sync.service.js";
@@ -78,7 +78,11 @@ export async function syncCompatibility(report: RunReport, explicitBudget: boole
   // running projection is resumable only after acquiring exclusive ownership.
   const owner = await acquireYahooRun(run.id);
   try {
-    return await projectRegistered(run.id, results);
+    const db = await sqliteDatabase();
+    if (hasRetryableYahooFailure(db, run.id)) {
+      return { status: "skipped", reason: "retryable-acquisition", results };
+    }
+    return await projectRegistered(report, results, run.manifest.symbols ?? []);
   } finally {
     await releaseYahooRun(run.id, owner);
   }
@@ -86,30 +90,42 @@ export async function syncCompatibility(report: RunReport, explicitBudget: boole
 
 type SyncResult = BatchSyncItemResult & { projection?: Awaited<ReturnType<typeof project>> };
 
-async function projectRegistered(runId: string, results: SyncResult[]) {
+async function projectRegistered({ runId, captures }: RunReport, results: SyncResult[], symbols: string[]) {
   const db = await sqliteDatabase();
   const rows = db.prepare(`SELECT instrument_id, symbol, full_sync, intraday FROM yahoo_compat_sync
     WHERE run_id=? ORDER BY instrument_id`).all(runId);
   if (!rows.length) return { status: "skipped", reason: "no-registered-targets", results };
 
   // Claim each symbol separately, without holding a write lock over network I/O.
+  // A failed local write can be retried against unchanged captures. A failed
+  // provider with an already complete projection must stay terminal.
   const claim = db.prepare(`UPDATE yahoo_compat_sync SET status='running'
-    WHERE run_id=? AND instrument_id=? AND status IN ('pending','running')`);
+    WHERE run_id=? AND instrument_id=? AND (status IN ('pending','running')
+      OR (status='failed' AND json_extract(projection_json,'$.status')='failed'
+          AND COALESCE(json_extract(projection_json,'$.inputCaptures'),0) <= ?))
+    RETURNING json_extract(projection_json,'$.inputCaptures') AS input_captures`);
   const finish = db.prepare("UPDATE yahoo_compat_sync SET status=?,projection_json=? WHERE run_id=? AND instrument_id=?");
   const current = db.prepare("SELECT status,projection_json FROM yahoo_compat_sync WHERE run_id=? AND instrument_id=?");
   const registered = db.prepare("SELECT symbol, COALESCE(NULLIF(yahoo_symbol,''), symbol) AS yahoo_symbol FROM instruments WHERE id=? AND symbol=?");
   for (const row of rows) {
     const id = row.instrument_id;
-    if (claim.run(runId, id).changes) {
+    const claimed = claim.get(runId, id, captures);
+    if (claimed) {
       let status: BatchSyncItemResult["status"] = "failed";
       let projection: SyncResult["projection"];
       const instrument = registered.get(id, row.symbol) as any;
       if (instrument) {
         try {
-          const yahooSymbol = String(instrument.yahoo_symbol ?? instrument.symbol ?? row.symbol);
-          projection = await project(db, runId, `symbol:${yahooSymbol.toUpperCase()}`, Number(id));
+          const yahooSymbol = String(instrument.yahoo_symbol).toUpperCase();
+          // Pre-normalization runs retain their exact, case-sensitive archive keys.
+          const archived = symbols.find(symbol => symbol.toUpperCase() === yahooSymbol) ?? yahooSymbol;
+          projection = await project(db, runId, `symbol:${archived}`, Number(id), true);
           if (projection.status === "failed") {
             status = "failed";
+          } else if (claimed.input_captures === captures) {
+            // Only repair the local projection. Fresh acquisition (including
+            // recovery from zero captures) still runs the independent sync.
+            status = projection.status === "complete" ? "success" : "partial";
           } else {
             const investing = await syncOne(row.symbol, { full: false, skipYahoo: true });
             status = projection.status !== "complete" && investing.status === "success" ? "partial" : investing.status;
@@ -118,10 +134,12 @@ async function projectRegistered(runId: string, results: SyncResult[]) {
           console.error(`[${row.symbol}] compatibility projection failed`, error);
         }
       }
-      finish.run(status, projection ? JSON.stringify(projection) : null, runId, id);
+      const stored = projection?.status === "failed" ? { ...projection, inputCaptures: captures } : projection;
+      finish.run(status, stored ? JSON.stringify(stored) : null, runId, id);
     }
     const { status, projection_json } = current.get(runId, id);
-    results.push({ symbol: row.symbol, status, ...(projection_json ? { projection: JSON.parse(projection_json) } : {}) });
+    const { inputCaptures, ...projection } = JSON.parse(projection_json ?? "{}");
+    results.push({ symbol: row.symbol, status, ...(projection_json ? { projection } : {}) });
   }
   return { status: summarizeBatchSyncStatus(results.map(r => r.status)), results };
 }

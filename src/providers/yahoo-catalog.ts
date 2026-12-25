@@ -354,21 +354,20 @@ function discoveryTasks(symbol: string): YahooTask[] {
 }
 
 
-function datasetMatches(requested: readonly string[], dataset: string): boolean {
-  const values = new Set(requested.map((value) => value.trim().toLowerCase()));
-  if (values.has("all") || values.has("archive")) return true;
-  const aliases: Record<string, string[]> = {
-    quotes: ["quote"], quote: ["quote"], financials: ["statements", "series"], statements: ["statements"],
-    series: ["series"], bars: ["chart"], chart: ["chart"], options: ["options"], news: ["search"],
-    search: ["search"], market: ["market", "screener", "taxonomy"], screener: ["screener"],
-    taxonomy: ["taxonomy"], calendar: ["calendar"], profile: ["summary"], summary: ["summary"],
-    research: ["peers", "insights", "lookup", "extensions"], discovery: ["discovery-page", "discovery-asset"],
-    stream: ["stream"], probe: ["probe"],
-  };
-  for (const value of values) {
-    if (value === dataset || (aliases[value] ?? []).includes(dataset)) return true;
-  }
-  return false;
+const datasetAliases = new Map<string, readonly string[]>([
+  ["quotes", ["quote"]],
+  ["financials", ["statements", "series"]],
+  ["bars", ["chart"]],
+  ["news", ["search"]],
+  ["market", ["screener", "taxonomy"]],
+  ["profile", ["summary"]],
+  ["research", ["peers", "insights", "lookup", "extensions"]],
+  ["discovery", ["discovery-page", "discovery-asset"]],
+]);
+
+export function datasetMatches(selector: string, dataset: string): boolean {
+  const key = selector.trim().toLowerCase();
+  return key === "all" || key === "archive" || key === dataset || !!datasetAliases.get(key)?.includes(dataset);
 }
 
 export function taskLayer(task: YahooTask): 0 | 1 | 2 | 3 | 4 {
@@ -386,7 +385,7 @@ export function applyScopeFilters(tasks: YahooTask[], input: Manifest): YahooTas
     if (input.depth !== undefined && taskLayer(task) > input.depth) return false;
     if (task.dataset === "symbol-seed") return true;
     if (task.scopeKey.startsWith("universe:") && task.dataset === "screener" && task.request.method === "POST") return true;
-    return !input.datasets?.length || datasetMatches(input.datasets, task.dataset);
+    return !input.datasets?.length || input.datasets.some(selector => datasetMatches(selector, task.dataset));
   });
   if (fromSec == null && toSec == null) return filtered;
   const out: YahooTask[] = [];

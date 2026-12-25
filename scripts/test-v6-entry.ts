@@ -100,23 +100,34 @@ test("combined_scopes_return_independent_results", async () => {
     applySqliteMigrations(conn, loadSqliteMigrations());
     conn.close();
     process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
-    const body = JSON.stringify({ quoteResponse: { result: [{ symbol: "AAPL", quoteType: "EQUITY" }] } });
+    let validQuote = false;
     let sequence = 0;
     const transport = {
-      capture: async (task: any) => ({
-        id: `cap-${task.taskKey.slice(0, 8)}-${++sequence}`,
-        taskKey: task.taskKey, dataset: task.dataset, scopeKey: task.scopeKey, variant: task.variant,
-        method: task.request.method, host: task.request.host, path: task.request.path, query: task.request.query ?? {},
-        body: task.request.body ?? null, fetchedAt: new Date().toISOString(), status: 200,
-        contentType: "application/json", byteLength: Buffer.byteLength(body), digest: "fixture", bodyText: body,
-        redactedPaths: [], leaves: [], dynamic: false, error: null,
-      }),
+      capture: async (task: any) => {
+        const body = JSON.stringify(task.dataset === "market"
+          ? { marketSummaryResponse: { result: [{ symbol: "^DJI", regularMarketPrice: 42 }] } }
+          : { quoteResponse: { result: [{ symbol: "AAPL", quoteType: "EQUITY", regularMarketPrice: validQuote ? 42 : null }] } });
+        return {
+          id: `cap-${task.taskKey.slice(0, 8)}-${++sequence}`,
+          taskKey: task.taskKey, dataset: task.dataset, scopeKey: task.scopeKey, variant: task.variant,
+          method: task.request.method, host: task.request.host, path: task.request.path, query: task.request.query ?? {},
+          body: task.request.body ?? null, fetchedAt: new Date().toISOString(), status: 200,
+          contentType: "application/json", byteLength: Buffer.byteLength(body), digest: "fixture", bodyText: body,
+          redactedPaths: [], leaves: [], dynamic: false, error: null,
+        };
+      },
     } as any;
-    const result = await execute({ symbols: ["AAPL"], regions: ["US"], includeDiscovery: false, maxRequests: 2 }, { transport });
-    assert.equal(result.exitCode, 2);
+    const manifest = { symbols: ["AAPL"], regions: ["US"], includeDiscovery: false, maxRequests: 2 };
+    const result = await execute(manifest, { transport });
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(result.parts.map(part => part.status).sort(), ["failed", "paused"]);
     assert.equal(result.parts.length, 2);
     assert.ok(result.id);
     assert.equal(new Set(result.parts.map((part) => part.id)).size, 2);
+    validQuote = true;
+    const paused = await execute(manifest, { transport });
+    assert.equal(paused.exitCode, 2);
+    assert.ok(paused.parts.every(part => part.status === "paused"));
   } finally {
     await closeStorageBackend();
     if (previousDb === undefined) delete process.env.YAHOO_STOCK_MCP_SQLITE_PATH;

@@ -287,9 +287,9 @@ const fakeFullFetch: any = async (url: string, init: any = {}) => {
   if (u.pathname.includes("/v7/finance/options/AAPL")) {
     const date = u.searchParams.get("date");
     if (!date) {
-      return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, 1702592000], options: [{ expirationDate: 1700000000, calls: [{ contractSymbol: "AAPL231114C00042000", expiration: 1700000000 }], puts: [] }], underlyingSymbol: "AAPL" }] } }));
+      return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, 1702592000], options: [{ expirationDate: 1700000000, calls: [{ contractSymbol: "AAPL231114C00042000", strike: 42, expiration: 1700000000 }], puts: [] }], underlyingSymbol: "AAPL" }] } }));
     }
-    return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, Number(date)], options: [{ expirationDate: Number(date), calls: [{ contractSymbol: "AAPL231214C00042000", expiration: Number(date) }], puts: [] }], underlyingSymbol: "AAPL" }] }, n: ++seq }));
+    return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, Number(date)], options: [{ expirationDate: Number(date), calls: [{ contractSymbol: "AAPL231214C00042000", strike: 42, expiration: Number(date) }], puts: [] }], underlyingSymbol: "AAPL" }] }, n: ++seq }));
   }
   if (u.pathname.startsWith("/v1/finance/screener")) {
     let offset = 0;

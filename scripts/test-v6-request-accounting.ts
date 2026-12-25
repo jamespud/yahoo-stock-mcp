@@ -76,7 +76,13 @@ test("takeover after auth and a 503 fences the next send across UTC midnight wit
       clock += 21_000;
       if (++calls === 1) return new Response("cookie", { headers: { "set-cookie": "A=1" } });
       if (calls === 2) return new Response("crumb");
-      if (calls === 3) assert.equal(claim(other.db, second.id, quote, now())?.generation, 2);
+      if (calls === 3) {
+        // Authentication renewed the live claim. Simulate a stalled worker
+        // through the actual expiry before the second connection takes over.
+        assert.equal(claim(other.db, second.id, quote, now()), null);
+        clock = other.db.prepare("SELECT expires_at FROM yahoo_work_claims WHERE generation=1").get().expires_at;
+        assert.equal(claim(other.db, second.id, quote, now())?.generation, 2);
+      }
       return new Response(null, { status: 503 });
     },
   });
@@ -260,4 +266,41 @@ test("a second task blocked on the same cookie host does not starve unauthentica
   const result = await resumeYahooFull(id, { now: () => start, transport });
   assert.deepEqual(ledger(), [["fc.yahoo.com", 0, 0], [host, 2, 2]]);
   assert.equal(result.tasks.pending, 2);
+});
+
+test("grouped probes charge raw bytes to the HTTP attempt that actually received them", async () => {
+  const summary = JSON.stringify({ marketSummaryResponse: { result: [{ symbol: "^DJI", regularMarketPrice: 3 }] }, crumb: "x" });
+  const hours = JSON.stringify({ finance: { marketTimes: [{ marketTime: [{
+    id: "us", open: "2026-12-24T14:30:00Z", close: "2026-12-24T18:00:00Z",
+  }] }] } });
+  const transport = new YahooCaptureTransport({
+    fetcher: async url => {
+      if (url.includes("marketSummary")) return new Response(summary);
+      if (url.includes("markettime")) return new Response(hours);
+      if (url.includes("fc.yahoo.com")) return new Response("cookie", { headers: { "set-cookie": "A=1" } });
+      return new Response("crumb");
+    },
+  });
+  const result = await execute({ probeMarkets: ["US"], maxRequests: 4 }, { transport });
+  assert.equal(result.status, "paused");
+  assert.deepEqual(ledger(), [
+    [host, Buffer.byteLength(summary), 0], [host, Buffer.byteLength(hours), 0],
+    ["fc.yahoo.com", 6, 0], ["query2.finance.yahoo.com", 5, 0],
+  ]);
+  assert.equal(transport.onResponseBytes, undefined);
+});
+
+test("interrupted probes retain the chunks already received without storing a partial body", async () => {
+  const controller = new AbortController();
+  const transport = new YahooCaptureTransport({
+    fetcher: async () => new Response(new ReadableStream({
+      start(stream) {
+        stream.enqueue(new Uint8Array(1024));
+        setImmediate(() => controller.abort());
+      },
+    })),
+  });
+  const result = await execute({ probeMarkets: ["US"], maxRequests: 2 }, { transport, signal: controller.signal });
+  assert.equal(result.status, "paused");
+  assert.deepEqual(ledger(), [[host, 1024, 0]]);
 });

@@ -1,5 +1,5 @@
 import { fetch, ProxyAgent, type RequestInit, type Response } from "undici";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { unescape as decodeQueryComponent } from "node:querystring";
 import { setTimeout as delay } from "node:timers/promises";
 import { config } from "../config.js";
@@ -424,7 +424,7 @@ export class YahooCaptureTransport {
   private readonly now: () => number;
   private readonly sleep?: TransportOptions["sleep"];
   private readonly maxRetries: number;
-  private readonly timeoutMs: number;
+  readonly timeoutMs: number;
   private cookie = "";
   private crumb = "";
   private crumbExpiresAt = 0;
@@ -441,7 +441,7 @@ export class YahooCaptureTransport {
     this.timeoutMs = options.timeoutMs ?? 30_000;
   }
 
-  private async rawFetch(url: string, init: RequestInit): Promise<Response> {
+  private async rawFetch(url: string, init: RequestInit): Promise<{ response: Response; signal: AbortSignal }> {
     this.signal?.throwIfAborted();
     const host = new URL(url).hostname;
     // The shared limiter can outlive the lease. Wait before accepting
@@ -470,7 +470,7 @@ export class YahooCaptureTransport {
         retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now(), this.beforeRequest ? MIN_YAHOO_RETRY_MS : 0),
       });
     }
-    return response;
+    return { response, signal };
   }
 
   private networkError(error: unknown): never {
@@ -481,14 +481,14 @@ export class YahooCaptureTransport {
       ? "Yahoo request timed out" : "Yahoo network request failed");
   }
 
-  private async readText(response: Response): Promise<string> {
+  private async readText(response: Response, signal: AbortSignal): Promise<string> {
     if (!response.body) return "";
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let text = "";
     try {
       while (true) {
-        const { done, value } = await interruptible(reader.read(), this.signal)
+        const { done, value } = await interruptible(reader.read(), signal)
           .catch(error => this.networkError(error));
         this.signal?.throwIfAborted();
         if (done) return text + decoder.decode();
@@ -516,8 +516,8 @@ export class YahooCaptureTransport {
   private async authRequest(stage: "cookie" | "crumb", url: string, init: RequestInit) {
     for (let attempt = 0; ; attempt++) {
       try {
-        const response = await this.rawFetch(url, init);
-        if (response.status < 500) return { response, text: await this.readText(response) };
+        const { response, signal } = await this.rawFetch(url, init);
+        if (response.status < 500) return { response, text: await this.readText(response, signal) };
         void response.body?.cancel().catch(() => {});
         if (attempt >= this.maxRetries) throw new Error(`yahoo ${stage} HTTP ${response.status}`);
       } catch (error) {
@@ -566,9 +566,10 @@ export class YahooCaptureTransport {
       if (wantsCrumb) await this.session();
       let currentUrl = buildUrl(spec, wantsCrumb ? this.crumb : undefined);
       let response: Response;
+      let signal: AbortSignal;
       try {
         for (let redirects = 0; ; redirects++) {
-          response = await this.rawFetch(currentUrl, {
+          ({ response, signal } = await this.rawFetch(currentUrl, {
             method: spec.method,
             headers: {
               "user-agent": config.userAgent,
@@ -577,7 +578,7 @@ export class YahooCaptureTransport {
               ...(spec.body != null ? { "content-type": "application/json" } : {}),
             },
             body: spec.body != null ? JSON.stringify(spec.body) : undefined,
-          });
+          }));
           if (![301, 302, 303, 307, 308].includes(response.status)) break;
           void response.body?.cancel().catch(() => {});
           const location = response.headers.get("location");
@@ -596,7 +597,7 @@ export class YahooCaptureTransport {
           continue;
         }
         if (response.status < 500) {
-          return await this.finishCapture(task, response, currentUrl, Boolean(wiring.dynamic ?? task.dynamic), null);
+          return await this.finishCapture(task, response, currentUrl, Boolean(wiring.dynamic ?? task.dynamic), signal);
         }
         void response.body?.cancel().catch(() => {});
         lastError = new Error(`HTTP ${response.status}`);
@@ -614,9 +615,9 @@ export class YahooCaptureTransport {
     response: Response,
     finalUrl: string,
     dynamic: boolean,
-    error: string | null
+    signal: AbortSignal
   ): Promise<Capture> {
-    const rawText = await this.readText(response);
+    const rawText = await this.readText(response, signal);
     const contentType = response.headers.get("content-type") ?? "";
     // Discovery sources are parsed in memory, then stripped by the service.
     const discovery = task.request.purpose === "discovery-page" || task.request.purpose === "discovery-asset";
@@ -651,13 +652,14 @@ export class YahooCaptureTransport {
       redactedPaths: flattened.redactedPaths,
       leaves: flattened.leaves,
       dynamic,
-      error,
+      error: null,
     };
   }
 
   private failureCapture(task: YahooTask, response: Response | null, error: Error): Capture {
     const digest = createHash("sha256").update(`ERROR:${error.message}`).digest("hex");
-    const id = createHash("sha256").update(JSON.stringify({ taskKey: task.taskKey, digest })).digest("hex").slice(0, 32);
+    // Identical failures on separate resumes must retain separate journal entries.
+    const id = randomUUID().replaceAll("-", "");
     return {
       id,
       taskKey: task.taskKey,

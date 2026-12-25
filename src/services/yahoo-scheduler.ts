@@ -13,6 +13,11 @@ export interface Job {
 
 const SLOTS_PER_WORKER = 10;
 
+export function backgroundTurn(db: any, runId: string, nowMs: number): boolean {
+  const slot = Number(db.prepare("SELECT slot FROM yahoo_scheduler_state WHERE id=1").get().slot) + 1;
+  return slot % SLOTS_PER_WORKER === 0 && !!nextDispatch(db, nowMs, runId)?.background;
+}
+
 function oldestBackground(jobs: Job[]): Job | null {
   const background = jobs.filter((job) => job.background).sort((a, b) => a.queuedAt - b.queuedAt || a.priority - b.priority || a.layer - b.layer);
   return background[0] ?? null;
@@ -38,9 +43,17 @@ export function choose(jobs: Job[], slot: number, nowMs: number): Job | null {
   return interactive(eligible) ?? oldestBackground(eligible);
 }
 
-export async function tick(nowMs: number, signal?: AbortSignal, runId?: string): Promise<string | null> {
-  if (signal?.aborted) return null;
-  const db = await sqliteDatabase();
+export interface Dispatch extends Job {
+  calendarVersion: string;
+}
+
+export function streamDeadline(startedAt: string, seconds: number): number {
+  return Date.parse(startedAt) + seconds * 1000;
+}
+
+// Selection is advisory. Local expansion, cache hits and failed reservations
+// must never consume the background worker's turn.
+export function nextDispatch(db: any, nowMs: number, runId?: string): Dispatch | null {
   // Select a bounded set from each layer, so a large directory cannot keep
   // financial and short-retention jobs out of the scheduling window.
   const rows = [0, 1, 2, 3, 4].flatMap(layer => db.prepare(
@@ -84,25 +97,31 @@ export async function tick(nowMs: number, signal?: AbortSignal, runId?: string):
       priority,
       queuedAt,
       background: layer === 2 || layer === 3,
-      ...(layer === 4 ? { until: nowMs + 1000 * Number(manifest.streamSeconds ?? 0) } : {}),
+      ...(layer === 4 ? { until: streamDeadline(row.started_at, Number(manifest.streamSeconds ?? 0)) } : {}),
     };
   });
+  const state = db.prepare("SELECT slot FROM yahoo_scheduler_state WHERE id=1").get();
+  const job = choose(jobs, Number(state.slot) + 1, nowMs);
+  if (!job) return null;
+  const calendar = JSON.parse(rows.find(row => row.task_key === job.id)?.calendar_json ?? "{}");
+  return { ...job, calendarVersion: calendar.versions?.[job.market] ?? "unknown" };
+}
+
+export function recordDispatch(db: any, job: Dispatch, count = 1): void {
+  db.prepare(`UPDATE yahoo_scheduler_state SET slot=slot+?,last_job_id=?,last_market=?,last_layer=?,
+    last_priority=?,last_due_at=?,last_until=?,last_calendar_version=?,updated_at=CURRENT_TIMESTAMP WHERE id=1`)
+    .run(count, job.id, job.market, job.layer, job.priority, job.dueAt, job.until ?? null, job.calendarVersion);
+}
+
+// Standalone workers take one slot. The acquisition executor records each
+// actual HTTP send separately, including auth, redirects and retries.
+export async function tick(nowMs: number, signal?: AbortSignal, runId?: string): Promise<string | null> {
+  if (signal?.aborted) return null;
+  const db = await sqliteDatabase();
   return withSqliteTransaction(db, () => {
-    const state = db.prepare("SELECT slot FROM yahoo_scheduler_state WHERE id = 1").get() as any;
-    const slot = Number(state?.slot ?? 0) + 1;
-    const job = choose(jobs, slot, nowMs);
+    const job = nextDispatch(db, nowMs, runId);
     if (!job) return null;
-    const calendar = JSON.parse(rows.find(row => row.task_key === job.id)?.calendar_json ?? "{}");
-    const calendarVersion = calendar.versions?.[job.market] ?? "unknown";
-    db.prepare(
-      `INSERT INTO yahoo_scheduler_state
-       (id,slot,last_job_id,last_market,last_layer,last_priority,last_due_at,last_until,last_calendar_version,updated_at)
-       VALUES (1,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-       ON CONFLICT(id) DO UPDATE SET
-         slot=excluded.slot,last_job_id=excluded.last_job_id,last_market=excluded.last_market,
-         last_layer=excluded.last_layer,last_priority=excluded.last_priority,last_due_at=excluded.last_due_at,
-         last_until=excluded.last_until,last_calendar_version=excluded.last_calendar_version,updated_at=CURRENT_TIMESTAMP`
-    ).run(slot, job.id, job.market, job.layer, job.priority, job.dueAt, job.until ?? null, calendarVersion);
+    recordDispatch(db, job);
     return job.id;
   });
 }

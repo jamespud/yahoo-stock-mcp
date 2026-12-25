@@ -6,11 +6,13 @@ import {
   resumeYahooFull,
   runYahooFull,
   validateManifest,
+  withYahooDeadline,
   type RunYahooOptions,
 } from "./yahoo-full.service.js";
 import { planRefresh, scopeRefresh } from "./yahoo-refresh-clock.js";
 import { taskLayer } from "../providers/yahoo-catalog.js";
-import { planScopes } from "./yahoo-scopes.js";
+import { YahooCaptureTransport } from "../providers/yahoo-transport.js";
+import { normalizeScopeManifest, planScopes } from "./yahoo-scopes.js";
 import {
   createGroup,
   readGroupEntries,
@@ -20,14 +22,14 @@ import {
   type Outcome,
 } from "../storage/yahoo-scopes.js";
 import { checkWarehouse } from "../quant/warehouse.js";
-import { getYahooRun, insertYahooRun } from "../storage/yahoo-full.js";
+import { getYahooRun, hasRetryableYahooFailure, insertYahooRun } from "../storage/yahoo-full.js";
 import { finishStock } from "./yahoo-stock-refresh.js";
 import { warehouseOutput } from "./yahoo-output-job.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
 import { project } from "./yahoo-project.js";
 import { type Manifest, type RunReport } from "../providers/yahoo-contracts.js";
 import { probe } from "./yahoo-probe.js";
-import { groupRemaining, reserve, settleAttempt, setBudgetLimit } from "../storage/yahoo-budget.js";
+import { groupRemaining, recordReceivedBytes, reserve, setBudgetLimit } from "../storage/yahoo-budget.js";
 export { probe, type ProbeResult } from "./yahoo-probe.js";
 
 export interface CommandOptions extends RunYahooOptions {
@@ -37,7 +39,16 @@ export interface CommandOptions extends RunYahooOptions {
 
 export interface CommandResult {
   id: string;
-  parts: Array<{ id: string; status: string; required?: boolean; reasons?: string[] }>;
+  parts: Array<{
+    id: string;
+    status: string;
+    required?: boolean;
+    reasons?: string[];
+    scopeKey?: string;
+    completedPrefix?: number;
+    requestsUsed?: number;
+    receivedBytes?: number;
+  }>;
   exitCode: 0 | 1 | 2;
   report?: RunReport;
   reports?: RunReport[];
@@ -67,6 +78,14 @@ function reportReasons(report: RunReport): string[] {
   return reasons;
 }
 
+// A verified zero denominator can finish a directory traversal without
+// producing a single business observation for the requested universe.
+function scopeReport(report: RunReport): RunReport {
+  const directory = report.screens?.filter(screen => /^universe:[^:]+$/.test(screen.scopeKey)).at(-1);
+  if (report.status !== "success" || directory?.matched !== 0) return report;
+  return { ...report, status: "limited", issues: [...report.issues, "empty universe: no verified members"] };
+}
+
 async function applyOutputs(
   manifest: Manifest,
   runs: Array<{ report: RunReport; scopeKey: string }>,
@@ -90,7 +109,7 @@ async function applyOutputs(
         continue;
       }
       const target = db.prepare("SELECT instrument_id FROM yahoo_stock_refresh WHERE run_id=?").get(report.runId);
-      const projected = await project(db, report.runId, scopeKey, target?.instrument_id ?? undefined);
+      const projected = await project(db, report.runId, scopeKey, target?.instrument_id ?? undefined, true);
       parts.push({
         id: `project:${report.runId}`,
         status: projected.status,
@@ -108,11 +127,15 @@ async function executeGroup(
   entries: Awaited<ReturnType<typeof readGroupEntries>>,
   groupId: string,
   options: CommandOptions,
+  childId?: string,
 ): Promise<CommandResult> {
   const db = await sqliteDatabase();
   const byId = new Map<string, RunReport>();
+  // Child runs rotate one task at a time. Retain the anonymous session for
+  // this invocation only. Each child installs its own accounting hooks.
+  const transport = options.transport ?? new YahooCaptureTransport({ now: options.now });
   const { signal } = options;
-  if (options.maxRequests !== undefined || options.maxBytes !== undefined) {
+  if (!childId && (options.maxRequests !== undefined || options.maxBytes !== undefined)) {
     const scope = "group:" + groupId;
     const prior = db.prepare("SELECT max_requests,max_bytes FROM yahoo_budget_limits WHERE scope=?").get(scope);
     setBudgetLimit(db, scope, {
@@ -120,6 +143,14 @@ async function executeGroup(
       maxBytes: options.maxBytes === undefined ? prior?.max_bytes : options.maxBytes,
     });
   }
+  // Diagnostics have no business captures. Their prefix and HTTP ledger are
+  // durable even when a slice stops before completing the next control.
+  const probeProgress = (runId: string) => db.prepare(`
+    SELECT s.key AS scopeKey, s.probe_prefix AS completedPrefix,
+      COALESCE(SUM(a.requests),0) AS requestsUsed, COALESCE(SUM(a.received_bytes),0) AS receivedBytes
+    FROM yahoo_scope_results s LEFT JOIN yahoo_budget_attempts a ON a.run_id=s.run_id
+    WHERE s.run_id=? AND s.kind='probe' GROUP BY s.run_id
+  `).get(runId);
   const queue = [...entries];
   const dispatched = new Set<string>();
   while (queue.length) {
@@ -127,6 +158,14 @@ async function executeGroup(
     if (entry.kind === "probe") {
       if (entry.status === "complete") continue;
       const remaining = groupRemaining(db, entry.runId);
+      const progress = probeProgress(entry.runId);
+      if (childId) {
+        // Only a parent resume may change the shared ceiling.
+        if (options.maxRequests != null)
+          remaining.maxRequests = Math.min(remaining.maxRequests ?? Infinity, Math.max(0, options.maxRequests - progress.requestsUsed));
+        if (options.maxBytes != null)
+          remaining.maxBytes = Math.min(remaining.maxBytes ?? Infinity, options.maxBytes);
+      }
       if (signal?.aborted || remaining.maxRequests === 0 || remaining.maxBytes === 0) {
         await updateGroupResult(groupId, entry.runId, {
           status: "paused",
@@ -137,15 +176,13 @@ async function executeGroup(
       }
       const market = entry.key.replace(/^probe:/, "");
       const now = options.now ?? Date.now;
-      let last: string | undefined;
+      let attemptId: string;
       let retryAt = 0;
-      const startIndex = Number(
-        db.prepare("SELECT probe_prefix FROM yahoo_scope_results WHERE run_id=?").get(entry.runId).probe_prefix,
-      );
       const result = await probe(market, {
         ...options,
+        transport,
         ...remaining,
-        startIndex,
+        startIndex: progress.completedPrefix,
         onAttempt: (host) => {
           const at = now();
           const until = Number(
@@ -155,13 +192,14 @@ async function executeGroup(
             retryAt = until;
             throw Object.assign(new Error("YAHOO_HOST_COOLDOWN"), { retryAfterMs: until - at });
           }
-          last = reserve(
+          attemptId = reserve(
             db,
             { runId: entry.runId, key: entry.key, market, generation: 1, owner: groupId, expiresAt: at + 60_000 },
             host,
             at,
           );
         },
+        onResponseBytes: bytes => recordReceivedBytes(db, attemptId, bytes),
         onThrottle: (host, until) => {
           retryAt = until;
           db.prepare(
@@ -170,7 +208,6 @@ async function executeGroup(
           ).run(host, until);
         },
       });
-      if (last) settleAttempt(db, last, 0, result.bytes);
       db.prepare("UPDATE yahoo_scope_results SET probe_prefix=MAX(probe_prefix,?) WHERE run_id=?").run(
         result.completedPrefix,
         entry.runId,
@@ -195,11 +232,12 @@ async function executeGroup(
     // Yield between runs so that even a market with thousands of ready
     // pages cannot monopolize the group. The final run may drain normally.
     const dispatchSlice = queue.length ? { remaining: 1, yielded: false } : undefined;
-    const report = await resumeYahooFull(entry.runId, {
+    const report = scopeReport(await resumeYahooFull(entry.runId, {
       ...options,
+      transport,
       dispatchSlice,
       continuingSlice: dispatched.has(entry.runId),
-    });
+    }));
     dispatched.add(entry.runId);
     if (dispatchSlice?.yielded) {
       queue.push(entry);
@@ -212,7 +250,7 @@ async function executeGroup(
       reasons: reportReasons(report),
     });
   }
-  const results = await readGroupResults(groupId);
+  const results = (await readGroupResults(groupId)).filter(part => !childId || part.id === childId);
   const total = settle(results);
   const nonProbeEntries = entries.filter((entry) => entry.kind !== "probe");
   const reports = nonProbeEntries.map((entry) => byId.get(entry.runId)!);
@@ -223,18 +261,25 @@ async function executeGroup(
             .flatMap((entry) => entry.manifest.outputs ?? [])
             .filter((value, index, all) => all.indexOf(value) === index),
         },
-        reports.map((report, index) => ({ report, scopeKey: nonProbeEntries[index]?.key ?? report.runId })),
+        reports.map((report, index) => {
+          const entry = nonProbeEntries[index];
+          const symbol = entry.manifest.symbols?.[0];
+          return { report, scopeKey: symbol ? `symbol:${symbol}` : entry.key };
+        }),
       )
     : { parts: [], exitCode: 0 };
   const exitCode = (output.exitCode === 1 || total.exitCode === 1 ? 1 : Math.max(output.exitCode, total.exitCode)) as
     | 0
     | 1
     | 2;
+  const id = childId ?? groupId;
+  const probes = new Set(entries.filter(entry => entry.kind === "probe").map(entry => entry.runId));
   return {
-    id: groupId,
+    id,
+    ...(results.some(part => part.status === "paused") ? { resumeId: id } : {}),
     status: exitCode === 1 ? "failed" : output.exitCode === 2 && total.status === "complete" ? "limited" : total.status,
     parts: [
-      ...results.map((part) => ({ id: part.id, status: part.status, required: part.required, reasons: part.reasons })),
+      ...results.map(part => probes.has(part.id) ? { ...part, ...probeProgress(part.id) } : part),
       ...output.parts,
     ],
     exitCode,
@@ -246,11 +291,7 @@ export async function execute(
   input: Manifest | { resume: string },
   options: CommandOptions = {},
 ): Promise<CommandResult> {
-  if (options.timeBudgetMs != null) {
-    const deadline = AbortSignal.timeout(options.timeBudgetMs);
-    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
-    options = { ...options, signal, timeBudgetMs: undefined };
-  }
+  options = withYahooDeadline(options);
   let analytics = false;
   let preflightId: string | undefined;
   if ("resume" in input && !options.dryRun) {
@@ -317,9 +358,9 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
     if (parent?.kind === "probe") {
       const groupId = String(parent.group_id);
       const child = (await readGroupEntries(groupId)).filter((entry) => entry.runId === input.resume);
-      return executeGroup(child, groupId, options);
+      return executeGroup(child, groupId, options, input.resume);
     }
-    const report = await resumeYahooFull(input.resume, options);
+    const report = scopeReport(await resumeYahooFull(input.resume, options));
     if (parent)
       await updateGroupResult(String(parent.group_id), report.runId, {
         status: outcomeFor(report),
@@ -328,7 +369,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
       });
     const stored = await getYahooRun(report.runId);
     const scopeKey = stored.manifest.symbols?.[0]
-      ? `symbol:${stored.manifest.symbols[0].toUpperCase()}`
+      ? `symbol:${stored.manifest.symbols[0]}`
       : stored.manifest.regions?.[0]
         ? `market:${stored.manifest.regions[0].toUpperCase()}`
         : report.runId;
@@ -345,7 +386,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
       report,
     };
   }
-  const validated = validateManifest(input);
+  const validated = normalizeScopeManifest(input);
   if (options.maxRequests != null) validated.maxRequests = options.maxRequests;
   if (options.maxBytes != null) validated.maxBytes = options.maxBytes;
   const now = options.now ?? Date.now;
@@ -373,7 +414,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
     };
   }
   if (scopes.length === 1 && scopes[0].kind !== "probe") {
-    const report = await runYahooFull(scopes[0].manifest, options);
+    const report = scopeReport(await runYahooFull(scopes[0].manifest, options));
     const output = await applyOutputs(scopes[0].manifest, [{ report, scopeKey: scopes[0].key }]);
     const baseExit = exitCodeFor(report.status, report.tasks.failed ?? 0);
     const exitCode = (output.exitCode === 1 || baseExit === 1 ? 1 : Math.max(output.exitCode, baseExit)) as 0 | 1 | 2;
@@ -411,7 +452,7 @@ async function executeArchive(input: Manifest | { resume: string }, options: Com
 // Schedules are opt-in. Their identity excludes the ceilings so raising a
 // limit continues the original run instead of silently resetting its budget.
 export async function schedule(input: Manifest, options: CommandOptions, cycles = 1): Promise<CommandResult> {
-  const manifest = validateManifest(input);
+  const manifest = normalizeScopeManifest(input);
   if (!manifest.regions?.length && !manifest.universe?.length)
     throw new Error("schedule requires an explicit market or universe");
   if (options.maxRequests == null && options.maxBytes == null) throw new Error("schedule requires a budget");
@@ -456,10 +497,21 @@ export async function schedule(input: Manifest, options: CommandOptions, cycles 
     }
     const reports = result.reports ?? (result.report ? [result.report] : []);
     const paused = result.status === "paused" || reports.some(r => r.status === "paused");
-    const retry = reports.map(r => Date.parse(r.retryAt ?? "")).filter(t => t > now());
-    const next = planRefresh(db,manifest,now(),id ? previous : decision.state);
-    const due = paused ? (retry.length ? Math.min(...retry) : 0) : next.layers.length ? now() : next.next;
-    save.run(paused ? result.id : null,due,key,id ?? result.id);
+    const finished = now();
+    const retry = reports.map(r => Date.parse(r.retryAt ?? "")).filter(t => t > finished);
+    const next = planRefresh(db, manifest, finished, id ? previous : decision.state);
+    // Each failed run owns its backoff. Keep the trigger and group budget
+    // while allowing unaffected siblings to continue.
+    // A terminal task failure takes precedence over a budget pause in the
+    // report. Pending siblings still own the original schedule and ledger.
+    const resume = paused || reports.some(r =>
+      (r.tasks.pending ?? 0) > 0 || (r.tasks.failed && hasRetryableYahooFailure(db, r.runId)));
+    const due = resume ? (retry.length ? Math.min(...retry) : 0) : next.layers.length ? finished : next.next;
+    if (resume) {
+      result.resumeId = result.id;
+      if (due) result.retryAt = new Date(due).toISOString();
+    }
+    save.run(resume ? result.id : null, due, key, id ?? result.id);
     if (result.exitCode === 1 || (paused && !due) || (!paused && manifest.streamSeconds)) break;
     if (paused && cycle + 1 < cycles) await wait(Math.max(0, due - now()), undefined, { signal: options.signal });
   }
