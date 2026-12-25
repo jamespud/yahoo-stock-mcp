@@ -4,6 +4,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { YAHOO_INPUT_VERSION } from "../storage/yahoo-input.js";
 import { openDatabase } from "../storage/database.js";
 import { withTransaction } from "../storage/database.js";
 
@@ -228,6 +230,36 @@ function renewLease(dbPath: string, jobId: string, owner: string): void {
   }
 }
 
+function publishedInput(db: DatabaseSync, inputId: string) {
+  const input = db.prepare(`SELECT i.through,i.library_id,i.calendar_version,i.parser_version,i.mapping_version
+    FROM yahoo_inputs i JOIN yahoo_library l ON l.id=1 AND i.library_id=l.library_id
+    WHERE i.id=? AND i.schema=1`).get(inputId);
+  if (!input) throw new Error("warehouse input missing or library mismatch");
+  if ([input.calendar_version, input.parser_version, input.mapping_version].some(v => v !== YAHOO_INPUT_VERSION)) {
+    throw new Error("unsupported warehouse input version");
+  }
+  return input;
+}
+
+// A resume must work offline without Python, but a generation row alone
+// cannot establish that publication is still intact.
+function verifyCommitted(db: DatabaseSync, jobId: string, inputId: string): void {
+  const input = publishedInput(db, inputId);
+  const row = db.prepare(`SELECT m.*,g.through,g.parent_id FROM yahoo_warehouse_manifests m
+    JOIN yahoo_generations g ON g.id=m.generation_id AND g.input_id=m.input_id
+    WHERE m.generation_id=? AND m.input_id=? AND m.schema=1`).get(jobId, inputId);
+  if (!row) throw new Error("missing committed warehouse manifest");
+  const manifest: WarehouseManifest = JSON.parse(String(row.manifest_json));
+  const path = join(String(row.root_path), "manifest.json");
+  if (manifest.id !== jobId || manifest.inputId !== inputId || manifest.libraryId !== input.library_id ||
+      manifest.schema !== 1 || manifest.through !== input.through || manifest.through !== row.through ||
+      manifest.parentId !== row.parent_id || manifest.rootPath !== row.root_path || manifest.digest !== row.manifest_digest ||
+      row.manifest_path !== path || realpathSync(path) !== path ||
+      !isDeepStrictEqual(manifest, JSON.parse(readFileSync(path, "utf8")))) {
+    throw new Error("committed warehouse manifest mismatch");
+  }
+}
+
 export async function buildWarehouse(inputId: string, requestedJobId?: string): Promise<{ id: string; status: "complete" | "failed"; required: boolean; reasons: string[] }> {
   const jobId = requestedJobId === undefined ? "gen-" + randomUUID() : requestedJobId;
   if (!validJobId(jobId)) {
@@ -245,9 +277,12 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
       if (String(existingGeneration.input_id) !== inputId) {
         return { id: jobId, status: "failed", required: true, reasons: ["warehouse job id belongs to another input"] };
       }
+      verifyCommitted(committed, jobId, inputId);
       return { id: jobId, status: "complete", required: true, reasons: [] };
     }
-  } catch { /* schema or database may be absent before the first migration */ } finally {
+  } catch (error) {
+    return { id: jobId, status: "failed", required: true, reasons: [String(error)] };
+  } finally {
     committed?.close();
   }
   const owner = "attempt-" + randomUUID();
@@ -337,8 +372,7 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
     const conn = openDatabase(dbPath);
     try {
       withTransaction(conn, () => {
-        const input = conn.db.prepare("SELECT through,library_id FROM yahoo_inputs WHERE id = ?").get(inputId) as any;
-        if (!input) throw new Error(`input manifest not found: ${inputId}`);
+        const input = publishedInput(conn.db, inputId);
         if (Number(input.through) !== Number(storedManifest.through)) throw new Error("warehouse manifest watermark does not match its frozen input");
         if (String(input.library_id) !== String(storedManifest.libraryId)) throw new Error("warehouse manifest library does not match its frozen input");
         const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").get() as any;

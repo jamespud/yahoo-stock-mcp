@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from stock_quant.warehouse.inputs import input_id_for
-from stock_quant.warehouse.partitions import _extract_chart, build, extract_records
+from stock_quant.warehouse.partitions import _extract_chart, _extract_options, build, extract_records
 from stock_quant.warehouse.queries import query
 
 
@@ -197,6 +197,27 @@ def _register(conn, manifest):
         (manifest["id"], manifest["inputId"], str(root), str(root / "manifest.json"),
          json.dumps({**manifest, "rootPath": str(root)}), manifest["digest"], 1, "2026-01-01T00:00:00Z"),
     )
+
+
+@pytest.mark.parametrize("dataset", ["daily", "financials"])
+def test_replay_reads_verified_parent_bytes_without_background_dataset_scans(tmp_path, monkeypatch, dataset):
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    frozen = (_one_input(conn, tmp_path) if dataset == "daily" else
+              _financial_input(conn, tmp_path, "r", [("2024-01-02T21:00:00Z", 100)]))
+    parent = build("first", frozen, conn)
+    _register(conn, parent)
+
+    def reject_scan(*args, **kwargs):
+        pytest.fail("dataset scans may leave background tasks alive after staging")
+
+    monkeypatch.setattr(pq, "read_table", reject_scan)
+    child = build("child", frozen, conn, "first")
+    assert child["digest"] == parent["digest"]
+    assert child["partitions"][0]["dataset"] == dataset
+    conn.close()
 
 
 def test_corrupt_touched_parent_fails_and_only_cleans_owned_staging(tmp_path, monkeypatch):
@@ -517,7 +538,7 @@ def test_increment_rechecks_pre_fix_financial_evidence_from_frozen_input(tmp_pat
 
 @pytest.mark.parametrize("change", [
     {"runId": "another"}, {"captureId": "other"}, {"seq": 2}, {"digest": "other"},
-    {"valueText": "9007199254740992"}, {"flags": ["unconfirmed"]},
+    {"valueText": "9007199254740992"}, {"valueText": "9007199254740993.0"}, {"flags": ["unconfirmed"]},
 ])
 def test_evidence_must_match_the_precise_original_value_and_capture(tmp_path, change):
     from stock_quant.warehouse.inputs import open_input
@@ -531,6 +552,37 @@ def test_evidence_must_match_the_precise_original_value_and_capture(tmp_path, ch
     manifest["versions"][0].update(change)
     rows = [record["row"] for record in extract_records(conn, frozen, manifest)]
     assert [(r["value"], r["verified"]) for r in rows] == [("9007199254740993", False)]
+
+
+def test_equivalent_financial_tokens_survive_conflict_check_and_increment(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamps = [f"2024-01-0{i}T21:00:00Z" for i in range(1, 4)]
+    first = _financial_input(conn, tmp_path, "A", [(stamps[0], 100), (stamps[1], 100.0)])
+    rows = [item["row"] for item in extract_records(conn, first)]
+    assert [(r["value"], r["captureId"], r["verified"]) for r in rows] == [
+        ("100", "c1", True), ("100.0", "c2", True)]
+    _register(conn, build("A", first, conn, None))
+    observed = int(datetime.fromisoformat(stamps[2]).timestamp() * 1000)
+    version = {"id": "B", "entityKey": rows[0]["entityKey"], "observedAt": observed,
+               "availableAt": observed, "valueText": "100", "flags": [], "revision": None}
+    second = _financial_input(conn, tmp_path, "B", [(stamps[2], 100)], [version])
+    _register(conn, build("B", second, conn, "A"))
+    visible = query(conn, "B", {"query": "financials"})["rows"]
+    assert [(r["value"], r["runId"]) for r in visible] == [("100", "B")]
+
+
+@pytest.mark.parametrize("left,right,equal", [
+    ("100.0", "1e2", True), ("-0", "0.0", True),
+    ("9007199254740992", "9007199254740993", False),
+    ("1_00", "100", False), (" 100", "100", False), ("", "0", False), ("foo", "bar", False),
+])
+def test_financial_conflicts_compare_only_exact_json_numbers(left, right, equal):
+    from stock_quant.warehouse.partitions import _mark_conflicts
+
+    rows = [{"identity": "assets", "symbol": "AAPL", "observedAt": 1, "value": v} for v in (left, right)]
+    _mark_conflicts(rows)
+    assert [row.get("conflicted", False) for row in rows] == [not equal, not equal]
 
 
 def test_digest_only_change_cannot_become_a_revision_on_increment(tmp_path, monkeypatch):
@@ -602,7 +654,42 @@ def test_option_capture_rejects_failed_or_mismatched_evidence(tmp_path, change):
     assert all(r["row"]["symbol"] == "AAPL" for r in records)
 
 
+@pytest.mark.parametrize("contract,strike,valid", [
+    ("AAPL250117C00010000", 10, True),
+    ("AAPL250117C00010001", 10.001, True),
+    ("MSFT250117C00010000 ", 10, False),
+    ("AAPL250117C00010000 ", 10, False),
+    ("AAPL250117C00010000", 777, False),
+    ("AAPL250117C00010000", 10.0001, False),
+    ("AAPL250117C00000000", 0, False),
+    ("AAPL250117C00010000", -10, False),
+    ("AAPL250117C00010000", "10", False),
+    ("AAPL250117C00010000", None, False),
+])
+def test_option_contract_identity_and_strike(tmp_path, contract, strike, valid):
+    conn = _db(tmp_path)
+    obj = _option_snapshot(conn, tmp_path, leg={"contractSymbol": contract, "strike": strike})
+    records = extract_records(conn, "unused", {"objects": [obj], "runIds": ["r"], "members": []})
+    assert [r["row"]["contract"] for r in records] == [contract if valid else None]
+    if valid:
+        assert records[0]["row"]["strike"] == strike
+
+
+def test_option_legacy_root_allows_opaque_ids_but_checks_decodable_strikes():
+    capture = {"scope_key": "symbol:AAPL", "fetched_at": "2025-01-01T00:00:00Z", "query": {}}
+    chain = {"expirationDate": 1737072000, "calls": [
+        {"contractSymbol": "C0", "strike": 1},
+        {"contractSymbol": "AAPL250117C00010000", "strike": 777},
+    ]}
+    body = {"optionChain": {"result": [{"underlyingSymbol": "AAPL", "options": [chain]}]}}
+    assert [r["row"]["contract"] for r in _extract_options(capture, body)] == ["C0"]
+    capture["query"] = {"date": 1737072000}
+    assert [r["row"]["contract"] for r in _extract_options(capture, body)] == [None]
+
+
 @pytest.mark.parametrize("bad", [
+    {"leg": {"contractSymbol": "MSFT250117C00100000 "}},
+    {"leg": {"strike": 777}},
     {"leg": {"expiration": 1737676800, "volume": 99}},
     {"status": "failed", "underlying": "MSFT", "quote": "MSFT"},
     {"underlying": "MSFT", "quote": "MSFT"},
@@ -636,3 +723,66 @@ def test_option_matching_complete_expiry_is_admitted(tmp_path):
     assert [(r["row"]["symbol"], r["row"]["contract"], r["row"]["expiration"]) for r in rows] == [
         ("AAPL", "AAPL250117C00100000", "2025-01-17")
     ]
+
+
+def test_numeric_revision_precedence_after_asof_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    parent = None
+    for day, revision in [(1, "rev1"), (2, "rev10"), (3, "rev2")]:
+        stamp = f"2024-01-0{day}T21:00:00Z"
+        observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+        version = {"id": revision, "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+                   "revision": revision, "observedAt": observed, "availableAt": observed,
+                   "valueText": str(day), "flags": []}
+        frozen = _financial_input(conn, tmp_path, revision, [(stamp, day)], [version])
+        _register(conn, build(revision, frozen, conn, parent))
+        parent = revision
+    for day, expected in [(1, "rev1"), (2, "rev10"), (3, "rev10")]:
+        cutoff = int(datetime.fromisoformat(f"2024-01-0{day}T21:00:00Z").timestamp() * 1000)
+        result = query(conn, parent, {"query": "financials", "asOfMs": cutoff})
+        assert [row["revision"] for row in result["rows"]] == [expected]
+
+
+def test_same_measure_different_currency_conflicts_across_markets(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    stamp = "2024-01-02T21:00:00Z"
+    observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    first = _financial_input(conn, tmp_path, "us", [(stamp, 100)])
+    _register(conn, build("us", first, conn))
+    version = {"id": "eu", "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|EUR|restated",
+               "observedAt": observed, "availableAt": observed, "valueText": "100", "flags": []}
+    second = _financial_input(conn, tmp_path, "eu", [(stamp, 100)], [version], item={"currencyCode": "EUR"})
+    _register(conn, build("eu", second, conn, "us"))
+    assert not query(conn, "eu", {"query": "financials"})["rows"]
+    assert len(query(conn, "us", {"query": "financials"})["rows"]) == 1
+
+
+@pytest.mark.parametrize("fields", [
+    {"close": [100, "101"]}, {"volume": [10, 1.5]}, {"low": [85, "bad"]},
+])
+def test_malformed_chart_cannot_be_partially_verified(fields):
+    assert not _extract_chart(_request(), _two_bars(**fields))
+    assert len(_extract_chart(_request(), _two_bars(close=[100, None]))) == 1
+
+
+def test_partial_http_response_is_not_an_observation(tmp_path):
+    conn = _db(tmp_path)
+    frozen = _one_input(conn, tmp_path)
+    conn.execute("UPDATE yahoo_captures SET http_status=206")
+    assert not extract_records(conn, frozen)
+
+
+@pytest.mark.parametrize("ones,conflict", [
+    ("100000000", False), ("100000001", True), ("100000000.00000000000000000001", True),
+])
+def test_financial_conflicts_compare_exact_scaled_amounts(ones, conflict):
+    from stock_quant.warehouse.partitions import _mark_conflicts
+
+    rows = [{"field": "assets", "symbol": "AAPL", "observedAt": 1, "currency": "USD",
+             "unit": unit, "value": amount}
+            for unit, amount in [(" Millions ", "1e2"), ("ones", ones)]]
+    _mark_conflicts(rows)
+    assert [r.get("conflicted", False) for r in rows] == [conflict, conflict]
+    assert rows[0]["value"] == "1e2"

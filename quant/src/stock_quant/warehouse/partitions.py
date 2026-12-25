@@ -223,6 +223,21 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
         ts_ms = _timestamp(raw_ts)
         if ts_ms is None or not _in_window(query, ts_ms):
             continue
+        # Nulls are provider gaps. Malformed cells invalidate the capture,
+        # including any earlier rows that would otherwise appear complete.
+        for field in ("open", "high", "low", "close", "volume"):
+            values = quotes.get(field)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                return []
+            if index >= len(values) or values[index] is None:
+                continue
+            cell = values[index]
+            if type(cell) not in (int, float) or not math.isfinite(cell):
+                return []
+            if field == "volume" and not (0 <= cell < 2**53 and int(cell) == cell):
+                return []
         close = point(quotes.get("close"), index)
         if close is None or close <= 0:
             continue
@@ -241,7 +256,7 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
             end = datetime.fromtimestamp((ts_ms + duration_ms) / 1000, tz=timezone.utc)
         session = _session_fields(session_day, zone, start, end, calendar if daily else None, observed_at)
         complete = all(v is not None and v > 0 for v in (open_value, high, low))
-        verified = complete and session["closed"]
+        verified = complete and session["closed"] and ts_ms <= observed_at
         row = {
             **session,
             "symbol": symbol,
@@ -279,6 +294,9 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
     if not re.fullmatch(r"symbol:[^:\s]+", scope):
         return []
     symbol = scope[7:].upper()
+    roots = {symbol}
+    if re.fullmatch(r"[A-Z]{1,4}-[A-Z]", symbol):
+        roots.add(symbol.replace("-", ""))
     observed_at = _iso_ms(capture.get("fetched_at"))
     if observed_at is None:
         return []
@@ -335,19 +353,24 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
             for leg in legs if isinstance(legs, list) else []:
                 if not isinstance(leg, dict):
                     continue
-                strike = _finite(leg.get("strike"))
                 contract = leg.get("contractSymbol")
-                if not isinstance(contract, str) or not contract.strip() or strike is None:
+                if not isinstance(contract, str) or not contract.strip():
                     continue
                 if "expiration" in leg and _option_expiry(leg["expiration"]) != expiry:
                     continue
-                occ = re.fullmatch(r"(.+)([0-9]{6})([CP])[0-9]{8}", contract)
+                occ = re.fullmatch(r"(.+)([0-9]{6})([CP])([0-9]{8})", contract)
                 # Legacy root captures may contain opaque contract identifiers
                 # and no independent expiry evidence.
                 dated = (capture.get("task_status") is not None or requested is not None
                          or declared is not None or "expiration" in leg)
-                if occ and (occ[1].upper() != symbol or occ[3] != option_type[0]
-                            or (dated and occ[2] != date_code)):
+                if dated and not occ:
+                    continue
+                if occ and (occ[1].upper() not in roots or occ[3] != option_type[0]
+                            or (dated and occ[2] != date_code)
+                            or leg.get("strike") != int(occ[4]) / 1000):
+                    continue
+                strike = _finite(leg.get("strike"))
+                if strike is None or strike <= 0:
                     continue
                 row = {
                     **observation,
@@ -373,41 +396,83 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
     return records
 
 
+def _comparison_value(value: str) -> Decimal | str:
+    # Decimal alone also accepts underscores, whitespace and non-finite values.
+    # Only JSON numbers compare numerically. Evidence joins retain exact text.
+    if isinstance(value, str) and re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", value, re.ASCII):
+        return Decimal(value)
+    return value
+
+
+_UNIT_POWERS = {"ones": 0, "thousands": 3, "millions": 6, "billions": 9}
+
+
+def _statement_amount(row: dict) -> Decimal | str:
+    value = _comparison_value(row["value"])
+    places = _UNIT_POWERS.get((row.get("unit") or "").strip().lower())
+    if places and isinstance(value, Decimal):
+        # Shift the exponent without rounding to the decimal context precision.
+        sign, digits, exponent = value.as_tuple()
+        return Decimal((sign, digits, exponent + places))
+    return value
+
+
 def _mark_conflicts(rows: list[dict]) -> None:
-    # A run can contain overlapping captures with slightly different fetch
-    # times. Equal-time disagreements across runs are ambiguous as well.
+    # Only direct disagreements count. A flag on one observation is not a
+    # disagreement with every equal-valued neighbour in its run or timestamp.
     for clock in ("runId", "observedAt"):
         groups: dict[tuple, list[dict]] = {}
         for row in rows:
-            if row.get(clock) is None:
+            if row.get(clock) is None or ("ledgerAvailableAt" in row and not row.get("versionId")):
                 continue
-            key = (row.get("market"), row.get("source"), row["symbol"], row[clock])
-            if "field" in row:
-                key += tuple(row.get(k) for k in ("field", "periodEnd", "periodType", "currency", "unit", "valueBasis"))
+            key = (row.get("source"), row["symbol"].upper(), row[clock])
+            # Path identifies a version, but two paths reporting the same
+            # measure in one round must agree. Share counts at one timestamp
+            # can legitimately differ and have distinct ledger keys.
+            if row.get("field") and row.get("valueBasis") != "shares":
+                unit = (row.get("unit") or "").strip().lower()
+                key += tuple(row.get(k) for k in ("field", "periodEnd", "periodType", "valueBasis"))
+                key += ("" if unit in _UNIT_POWERS else unit,)
+            elif row.get("entityKey"):
+                key += (row["entityKey"],)
             else:
-                key += (row.get("identity"),)
+                key += tuple(row.get(k) for k in ("identity", "sourcePath", "field", "periodEnd",
+                                                   "periodType", "currency", "unit", "valueBasis"))
             groups.setdefault(key, []).append(row)
         for group in groups.values():
-            if len({row["value"] for row in group}) > 1 or any(row.get("conflicted") for row in group):
+            if len(group) < 2:
+                continue
+            values = {((row.get("currency") or "").strip().upper(), _statement_amount(row)) for row in group}
+            if len(values) > 1:
                 for row in group:
                     row["conflicted"] = True
 
 
 def _check_financial_evidence(rows: list[dict]) -> None:
+    # Recompute from frozen ledger facts, never from a parent's derived
+    # verification or conflict flags. A later freeze may revoke the same ID.
+    revoked = {r["versionId"] for r in rows if r["externalConflict"] and r["versionId"]}
+    unavailable = {r["versionId"] for r in rows if r["ledgerAvailableAt"] is None and r["versionId"]}
+    for row in rows:
+        if row["versionId"] in unavailable:
+            row["ledgerAvailableAt"] = None
+        row.update(conflicted=False, verified=False, availableAt=None, evidence="none")
     _mark_conflicts(rows)
-    # Check again after merging a parent. A second fetch of a changed
-    # value is still an observation, even in a separate generation.
-    baseline: dict[str, str] = {}
+    # Preserve a ledger-only conflict until both sides are present. Once
+    # directly provable, the same bodies yield identical partitions regardless
+    # of whether the first freeze preceded the ledger update.
+    baseline: dict[str, Decimal | str] = {}
     for row in sorted(rows, key=lambda r: r.get("observedAt") or 0):
-        if row.get("conflicted"):
-            row.update(verified=False, availableAt=None, evidence="none")
-        if not row.get("verified"):
+        row["externalConflict"] = row["versionId"] in revoked and not row["conflicted"]
+        row["conflicted"] |= row["externalConflict"]
+        if row["conflicted"] or row["ledgerAvailableAt"] is None:
             continue
         key = row["identity"]
-        if key in baseline and row["value"] != baseline[key] and not row.get("revision"):
-            row.update(verified=False, availableAt=None, evidence="none")
+        value = _comparison_value(row["value"])
+        if key in baseline and value != baseline[key] and not row.get("revision"):
             continue
-        baseline[key] = row["value"]
+        row.update(availableAt=row["ledgerAvailableAt"], verified=True, evidence="observed")
+        baseline[key] = value
 
 
 def _financial_history(records: list[dict], versions: list[dict]) -> list[dict]:
@@ -421,6 +486,7 @@ def _financial_history(records: list[dict], versions: list[dict]) -> list[dict]:
         evidence.setdefault(key, []).append(version)
     for record in records:
         row = record["row"]
+        row.update(ledgerAvailableAt=None, externalConflict=False)
         key = tuple(row[k] for k in keys) + (row["value"],)
         matches = evidence.get(key, [])
         if not row["validObservation"] or len(matches) != 1:
@@ -433,10 +499,10 @@ def _financial_history(records: list[dict], versions: list[dict]) -> list[dict]:
         revision = version.get("revision")
         if not isinstance(revision, str) or not revision.strip() or revision == row["digest"]:
             revision = None
-        row.update(versionId=version.get("id"), revision=revision, conflicted="conflict" in flags)
+        row.update(versionId=version.get("id"), revision=revision, externalConflict="conflict" in flags)
         if (row["versionId"] and type(available) is int and available >= 0 and row["observedAt"] >= 0
-                and not {"conflict", "unverified", "unconfirmed"}.intersection(flags)):
-            row.update(availableAt=available, verified=True, evidence="observed")
+                and not {"unverified", "unconfirmed"}.intersection(flags)):
+            row["ledgerAvailableAt"] = available
     _check_financial_evidence([record["row"] for record in records])
     return records
 
@@ -451,6 +517,37 @@ def _valid_series_item(field: str, item: dict, period: str) -> bool:
         if field.startswith(prefix):
             return period == expected and (field != prefix + "TotalRevenue" or data_id in (None, "EQT07"))
     return False
+
+
+def _extract_shares(capture: dict, result: dict, symbol: str, observed_at: int) -> list[dict]:
+    stamps, counts = result.get("timestamp"), result.get("shares_out")
+    if not isinstance(stamps, list) or not isinstance(counts, list) or len(stamps) != len(counts):
+        return []
+    market = _market({}, symbol, capture["scope_key"], capture["query"])
+    records = []
+    for stamp, count in zip(stamps, counts):
+        if not all(type(token) in (int, float, _NumberToken) for token in (stamp, count)):
+            continue
+        seconds, value = _finite(stamp), _finite(count)
+        if (not seconds or not seconds.is_integer() or not 0 < seconds <= 253402300799
+                or not value or value <= 0 or not _in_window(capture["query"], int(seconds) * 1000)):
+            continue
+        date = datetime.fromtimestamp(int(seconds), timezone.utc).date().isoformat()
+        # recordSeries keys point observations by both exact second and count.
+        text = str(int(value)) if value.is_integer() and value < 1e21 else str(value)
+        entity = f"{symbol}|{capture['path']}|shares_out|{date}|point||shares|{int(seconds)}|{text}"
+        row = {
+            "identity": entity, "entityKey": entity, "symbol": symbol, "market": market,
+            "field": "shares_out", "periodEnd": date, "periodType": "point", "unit": "shares",
+            "currency": "", "value": text, "numericValue": value, "valueBasis": "shares",
+            "validObservation": Decimal(str(count)) == Decimal(text), "verified": False, "conflicted": False,
+            "timestampMs": int(seconds) * 1000, "observedAt": observed_at, "availableAt": None,
+            "evidence": "none", "source": "yahoo", "sourcePath": capture["path"],
+            "runId": capture["run_id"], "captureId": capture["capture_id"], "digest": capture["digest"],
+            "seq": capture["seq"], "revision": None, "versionId": None,
+        }
+        records.append(_record("financials", market, date[:7], entity, row))
+    return records
 
 
 def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
@@ -469,6 +566,13 @@ def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[d
         symbol = str(symbol[0] if isinstance(symbol, list) else symbol).upper()
         if not symbol or (scope_symbol and symbol != scope_symbol):
             continue
+        symbols = meta.get("symbol")
+        valid_source = (not series.get("error") and capture.get("task_status") in (None, "complete")
+                        and observed_at is not None and bool(path) and bool(capture.get("digest"))
+                        and isinstance(symbols, list) and len(symbols) == 1 and isinstance(symbols[0], str)
+                        and symbol == scope_symbol and isinstance(meta.get("type"), list))
+        if valid_source and "shares_out" in requested and "shares_out" in meta["type"]:
+            records.extend(_extract_shares(capture, result, symbol, observed_at))
         currency_meta = meta.get("currencyCode") or ""
         if isinstance(currency_meta, list):
             currency_meta = currency_meta[0]
@@ -504,10 +608,7 @@ def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[d
                     identity = entity + "|" + unit
                     if unit:
                         entity = identity
-                    valid = (not series.get("error") and capture.get("task_status") in (None, "complete")
-                             and observed_at is not None and bool(path) and bool(capture.get("digest"))
-                             and meta.get("symbol") == [symbol] and symbol == scope_symbol
-                             and field in requested and isinstance(meta.get("type"), list) and field in meta["type"]
+                    valid = (valid_source and field in requested and field in meta["type"]
                              and _valid_series_item(field, item, period) and _in_window(query, period_ms))
                     # A raw observation, even if structurally valid, has no
                     # verified availability until joined to the frozen ledger.
@@ -671,7 +772,7 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
     for obj in manifest["objects"]:
         meta = obj["metadata"] if "metadata" in obj else _legacy_metadata(conn, obj)
         dataset = obj["dataset"]
-        if not 200 <= meta["httpStatus"] < 300 or meta["error"]:
+        if meta["httpStatus"] != 200 or meta["error"]:
             continue
         if dataset == "chart" and meta["taskStatus"] not in (None, "complete"):
             continue
@@ -697,6 +798,11 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
             records.extend(_extract_news(capture, body))
     records.extend(_financial_history(financials, manifest.get("versions", [])))
     records.extend(_members(conn, manifest["runIds"], manifest.get("members")))
+    for cut in manifest.get("universes", []):
+        # Keep boundaries in the same immutable partition as the listings.
+        # Null identities are never returned as members.
+        row = {**cut, "id": None, "symbol": None, "firstSeen": cut["observedAt"]}
+        records.append(_record("members", cut["market"], "all", cut["versionId"], row))
     return records
 
 
@@ -707,7 +813,15 @@ def _parent_manifest(conn: sqlite3.Connection, parent_id: str, library_id: str) 
     ).fetchone()
     if row is None:
         raise ValueError("parent warehouse manifest missing")
-    parent = json.loads(row[0])
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='yahoo_library'").fetchone():
+        from .queries import _load_manifest
+
+        generation = conn.execute("SELECT through FROM yahoo_generations WHERE id=?", (parent_id,)).fetchone()
+        if not generation:
+            raise ValueError("parent warehouse generation missing")
+        parent, _, _ = _load_manifest(conn, parent_id, generation[0])
+    else:
+        parent = json.loads(row[0])
     if (parent.get("id") != parent_id or parent.get("libraryId") != library_id
             or parent.get("rootPath") != row[2] or parent.get("schema") != 1):
         raise ValueError("parent warehouse manifest identity mismatch")
@@ -741,7 +855,9 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
     for part in parent.get("partitions", []):
         dataset = part["dataset"]
         fields = json.loads(part["schema"])
-        if dataset == "financials" and not {"validObservation", "digest", "seq"}.issubset(fields):
+        if dataset == "financials" and not {
+            "validObservation", "digest", "seq", "ledgerAvailableAt", "externalConflict",
+        }.issubset(fields):
             rebuild.add(dataset)
         if dataset in {"daily", "intraday"} and "verified" not in fields and (
             dataset == "intraday" or "close_ms" in fields or "adjustment" in fields
@@ -765,6 +881,34 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
     return rebuild
 
 
+def _parent_rows(data: bytes) -> list[dict]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # A verified partition is one in-memory file. A dataset scanner may
+    # keep a worker alive at interpreter shutdown after staging is complete.
+    with pq.ParquetFile(pa.BufferReader(data)) as reader:
+        return reader.read(use_threads=False).to_pylist()
+
+
+def _merge_financial_periods(groups: dict, parents: dict, parent: dict, rebuild: set[str]) -> dict:
+    # Region determines storage, not ledger identity. Gather all markets in
+    # the touched statement months before deciding which partitions changed.
+    periods = {period for dataset, _, period in groups if dataset == "financials"}
+    loaded = {}
+    if "financials" not in rebuild:
+        for key, part in parents.items():
+            dataset, market, period = key
+            if dataset != "financials" or period not in periods:
+                continue
+            relative = Path("partitions/financials") / _safe(market) / f"{_safe(period)}.parquet"
+            data = _parent_bytes(parent, part, relative)
+            groups.setdefault(key, []).extend(_parent_rows(data))
+            loaded[key] = data
+    _check_financial_evidence([row for key, rows in groups.items() if key[0] == "financials" for row in rows])
+    return loaded
+
+
 def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: set[str]) -> list[dict]:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -776,6 +920,7 @@ def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: 
     for record in extracted:
         key = (record["dataset"], record["market"], record["period"])
         groups.setdefault(key, []).append(record["row"])
+    financial_parents = _merge_financial_periods(groups, parents, parent, rebuild)
     partitions = []
     for key in sorted(groups.keys() | parents.keys()):
         dataset, market, period = key
@@ -783,7 +928,9 @@ def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: 
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         part = parents.get(key)
-        data = _parent_bytes(parent, part, relative) if part else None
+        data = financial_parents.pop(key, None)
+        if part and data is None:
+            data = _parent_bytes(parent, part, relative)
         if dataset in rebuild:
             if key not in groups:
                 continue
@@ -793,8 +940,8 @@ def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: 
             # Each input can cover only a subset of this business month. Keep
             # every observation, collapsing only exact replays of the same row.
             rows = groups.get(key, [])
-            if data is not None:
-                previous = pq.read_table(pa.BufferReader(data)).to_pylist()
+            if data is not None and dataset != "financials":
+                previous = _parent_rows(data)
                 if upgrade_daily:
                     # Older builders classified weekly/monthly bars as daily
                     # and used UTC midnight as the close. Re-evaluate the
@@ -811,15 +958,19 @@ def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: 
                 rows.extend(previous)
             if not rows:
                 continue
-            if dataset == "financials":
-                _check_financial_evidence(rows)
+            # Arrow materializes absent columns as null. Normalize sparse
+            # records before hashing so replays match their Parquet parents.
+            names = sorted({name for row in rows for name in row})
+            for row in rows:
+                if len(row) != len(names):
+                    for name in names:
+                        row.setdefault(name, None)
             unique = {_canonical(row): row for row in rows}
             ordered = sorted(unique)
             rows = [unique[k] for k in ordered]
             source_digest = hashlib.sha256(("[" + ",".join(ordered) + "]").encode()).hexdigest()
             if not part or part.get("sourceDigest") != source_digest:
                 # Include fields added after an older parent was written.
-                names = sorted({name for row in rows for name in row})
                 table = pa.table({name: [row.get(name) for row in rows] for name in names})
                 pq.write_table(table, target, compression="zstd")
                 data = target.read_bytes()

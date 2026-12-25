@@ -36,7 +36,7 @@ def _publish(db, generation, objects, members, parent=None):
     input_id = input_id_for(library, through, 1, objects, members)
     db.execute("""INSERT INTO yahoo_inputs
         (id,library_id,through,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json)
-        VALUES (?,?,?,'["r"]','2026-12-24.v1','1','1',CURRENT_TIMESTAMP,?)""",
+        VALUES (?,?,?,'["r"]','2026-12-24.v1','2026-12-24.v1','2026-12-24.v1',CURRENT_TIMESTAMP,?)""",
         (input_id, library, through, json.dumps(members)))
     for obj in objects:
         db.execute("""INSERT INTO yahoo_input_objects
@@ -52,11 +52,16 @@ def _publish(db, generation, objects, members, parent=None):
     db.execute("""INSERT INTO yahoo_warehouse_manifests VALUES
                   (?,?,?,?,?,?,1,CURRENT_TIMESTAMP)""",
                (generation, input_id, str(root), str(root / "manifest.json"), json.dumps(manifest), manifest["digest"]))
+    for part in manifest["partitions"]:
+        db.execute("""INSERT INTO yahoo_generation_files
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (generation, *(part[k] for k in (
+                          "dataset", "market", "period", "rows", "bytes", "digest", "format",
+                          "relativePath", "schema", "sourceDigest"))))
     return input_id
 
 
 def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", "USD", 14, 30),
-             member_updates=(), **member_changes):
+             member_updates=(), universes=(), **member_changes):
     symbol, market, exchange, currency, hour, minute = listing
     path = tmp_path / "archive.sqlite"
     monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path / "warehouse"))
@@ -110,7 +115,7 @@ def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", 
             db.execute("INSERT INTO yahoo_capture_refs VALUES ('r',?,?,0,?,CURRENT_TIMESTAMP)",
                        (capture, digest, seq))
             objects.append({"captureId": capture, "runId": "r", "digest": digest, "seq": seq, "dataset": "chart"})
-        input_id = _publish(db, "gen-1", objects, members)
+        input_id = _publish(db, "gen-1", objects, [*members, *universes])
         db.commit()
     return path, {"sqlite": input_id, "warehouse": "gen-1"}
 
@@ -332,6 +337,9 @@ def test_warehouse_checks_mixed_daily_partition_independently(archive):
         (root / "manifest.json").write_text(json.dumps(manifest))
         db.execute("UPDATE yahoo_warehouse_manifests SET manifest_json=?, manifest_digest=?",
                    (json.dumps(manifest), manifest["digest"]))
+        db.execute("""UPDATE yahoo_generation_files SET row_count=?,file_bytes=?,digest=?
+                      WHERE generation_id='gen-1' AND dataset='daily'""",
+                   (part["rows"], part["bytes"], part["digest"]))
         db.commit()
     batch = _read(archive, "warehouse")
     assert [row.close for row in batch.rows] == [11]
@@ -401,3 +409,68 @@ def test_v6_contract_defaults_to_observed():
         yahoo_v6=YahooV6Request(version_id="gen-1", as_of_ms=1_704_400_000_000),
     )
     assert request.availability_policy == "observed"
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_complete_universe_removal_applies_at_session_close(tmp_path, monkeypatch, reader):
+    archive = _archive(tmp_path, monkeypatch, validUntil=None, bars=[
+        (2, "1d", 11, at(3)), (3, "1d", 12, at(4)),
+    ], member_updates=[{"versionId": "mv-2", "id": "US:MSFT", "symbol": "MSFT",
+                        "observedAt": ms(3), "availableAt": ms(3)}],
+        universes=[{"completeUniverse": True, "versionId": "mv-2", "market": "US",
+                    "observedAt": ms(3), "availableAt": ms(3)}])
+    batch = _read(archive, reader)
+    assert [r.close for r in batch.rows] == [11]
+    assert batch.quality["excluded"] == 1
+
+
+@pytest.mark.parametrize(("status", "kind", "error", "pending"), [
+    (200, "evidence", None, 1), (206, "body", None, 0), (200, "body", "failed", 0),
+])
+def test_pending_chart_uses_capture_status_not_object_kind(archive, status, kind, error, pending):
+    from stock_quant.warehouse.queries import query
+
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute("UPDATE yahoo_objects SET kind=?", (kind,))
+        db.execute("""INSERT INTO yahoo_captures
+            (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,fetched_at,
+             http_status,byte_length,digest,body_text,redacted_paths_json,error)
+            SELECT run_id,'extra','extra',dataset,scope_key,variant,method,host,path,query_json,fetched_at,
+                   ?,byte_length,digest,body_text,redacted_paths_json,? FROM yahoo_captures WHERE id='c1'""",
+                   (status, error))
+        db.execute("""INSERT INTO yahoo_capture_refs SELECT 'r','extra',digest,0,8,CURRENT_TIMESTAMP
+                      FROM yahoo_captures WHERE id='extra'""")
+        result = query(db, "latest", {"query": "daily", "requireLatest": True})
+        assert result["pendingCommits"] == pending
+        assert bool(result["rows"]) == (pending == 0)
+
+
+def test_delayed_complete_directory_preserves_its_own_member(tmp_path, monkeypatch):
+    from stock_quant.warehouse.queries import query
+
+    cut = {"versionId": "mv-2", "market": "US", "observedAt": ms(2), "availableAt": ms(3)}
+    archive = _archive(tmp_path, monkeypatch, member_updates=[cut],
+                       universes=[{**cut, "completeUniverse": True}])
+    with closing(sqlite3.connect(archive[0])) as db:
+        for day, version in [(2, "mv-1"), (3, "mv-2")]:
+            rows = query(db, "latest", {"query": "members", "asOfMs": ms(day)})["rows"]
+            assert [r["versionId"] for r in rows] == [version]
+    for reader in READERS:
+        assert [bar.close for bar in _read(archive, reader).rows] == [11, 12]
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE yahoo_generations SET parent_id='other'",
+    "UPDATE yahoo_inputs SET parser_version='other'",
+    "UPDATE yahoo_inputs SET members_json='[]'",
+    "DELETE FROM yahoo_generation_files WHERE dataset='daily'",
+])
+def test_damaged_publication_cannot_seed_increment_or_serve_query(archive, damage):
+    from stock_quant.warehouse.queries import query
+
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute(damage)
+        with pytest.raises(ValueError):
+            query(db, "latest", {"query": "daily", "requireLatest": True})
+        with pytest.raises(ValueError):
+            build("next", archive[1]["sqlite"], db, "gen-1")

@@ -8,9 +8,10 @@ import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
 import { checkWarehouse, buildWarehouse, queryWarehouse, runWorker, warehouseJobActive } from "../src/quant/warehouse.js";
 import { freezeInput, inputIdFor } from "../src/storage/yahoo-input.js";
-import { recordVersion } from "../src/services/yahoo-quality.js";
+import { readVersions, recordVersion, selectVersion } from "../src/services/yahoo-quality.js";
+import { readSeriesPage, recordSeries } from "../src/services/yahoo-backfill.js";
 import { stageObject } from "../src/storage/yahoo-objects.js";
-import type { Capture } from "../src/providers/yahoo-contracts.js";
+import { makeTask, type Capture } from "../src/providers/yahoo-contracts.js";
 
 function makeCapture(id: string, dataset: string, scopeKey: string, variant: string, body: unknown, query: Record<string, string> = {}): Capture {
   const text = JSON.stringify(body);
@@ -73,8 +74,8 @@ warehouseTest(
       }, { interval: "1d" }),
       makeCapture("options", "options", "symbol:AAPL", "root", {
         optionChain: { result: [{ underlyingSymbol: "AAPL", quote: { currency: "USD" }, options: [{ expirationDate: 1737072000,
-          calls: [{ contractSymbol: "AAPL250117C00010000", strike: 100, lastPrice: 5, bid: 4.9, ask: 5.1, volume: 10, openInterest: 50, impliedVolatility: 0.3, inTheMoney: true, currency: "USD" }],
-          puts: [{ contractSymbol: "AAPL250117P00010000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 8, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
+          calls: [{ contractSymbol: "AAPL250117C00100000", strike: 100, lastPrice: 5, bid: 4.9, ask: 5.1, volume: 10, openInterest: 50, impliedVolatility: 0.3, inTheMoney: true, currency: "USD" }],
+          puts: [{ contractSymbol: "AAPL250117P00100000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 8, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
       }),
       makeCapture("financials", "series", "symbol:AAPL", "history:annualTotalRevenue", {
         timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["annualTotalRevenue"], currencyCode: ["USD"] }, annualTotalRevenue: [
@@ -84,8 +85,8 @@ warehouseTest(
       {
         ...makeCapture("options-later", "options", "symbol:AAPL", "root", {
           optionChain: { result: [{ underlyingSymbol: "AAPL", quote: { currency: "USD" }, options: [{ expirationDate: 1737072000,
-            calls: [{ contractSymbol: "AAPL250117C00010000", strike: 100, lastPrice: 5, bid: 4.9, ask: 5.1, volume: 11, openInterest: 50, impliedVolatility: 0.3, inTheMoney: true, currency: "USD" }],
-            puts: [{ contractSymbol: "AAPL250117P00010000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 9, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
+            calls: [{ contractSymbol: "AAPL250117C00100000", strike: 100, lastPrice: 5, bid: 4.9, ask: 5.1, volume: 11, openInterest: 50, impliedVolatility: 0.3, inTheMoney: true, currency: "USD" }],
+            puts: [{ contractSymbol: "AAPL250117P00100000", strike: 100, lastPrice: 4, bid: 3.9, ask: 4.1, volume: 9, openInterest: 40, impliedVolatility: 0.31, inTheMoney: false, currency: "USD" }] }] }] },
         }),
         fetchedAt: "2026-12-23T00:10:00.000Z",
       },
@@ -378,7 +379,7 @@ warehouseTest("Node freezes mixed series and tied captures for strict Python ver
 });
 
 warehouseTest("option pagination covers every contract once across the 500-row boundary", async (dbPath) => {
-  const contracts = Array.from({ length: 517 }, (_, i) => "AAPL270115C" + String(i + 1).padStart(8, "0"));
+  const contracts = Array.from({ length: 517 }, (_, i) => "AAPL270115C" + String((i + 1) * 1000).padStart(8, "0"));
   const input = await freezeRun(dbPath, "chain", [
     makeCapture("chain", "options", "symbol:AAPL", "root", {
       optionChain: { result: [{ underlyingSymbol: "AAPL", quote: { currency: "USD" }, options: [{
@@ -420,6 +421,237 @@ warehouseTest("strict queries exclude incomplete bars and financials without fro
   assert.deepEqual((daily.rows as any[]).map(row => [row.close, row.adjustedClose, row.adjustment]),
     [[100, 80, "price_return_unadjusted"]]);
   assert.deepEqual((await queryWarehouse(built.id, { query: "financials" })).rows, []);
+});
+
+const assetKey = "AAPL|/fixture/series|annualTotalAssets|2023-12-31|12M|USD|reported";
+const january = (day: number) => Date.UTC(2024, 0, day);
+
+async function archiveAssets(db: ReturnType<typeof openDatabase>["db"], dbPath: string, run: string,
+  region: string, observations: [day: number, value: number, symbol?: string, path?: string][]) {
+  const query = { type: "annualTotalAssets", period1: "0", period2: "1704067200", region };
+  const captures = observations.map(([day, value, symbol = "AAPL", path = "/fixture/series"], index) => ({
+    ...makeCapture("c" + index, "series", "symbol:" + symbol.toUpperCase(), "assets", {
+      timeseries: { result: [{ meta: { symbol: [symbol], type: [query.type] },
+        annualTotalAssets: [{ asOfDate: "2023-12-31", periodType: "12M", currencyCode: "USD",
+          reportedValue: { raw: value } }] }] },
+    }, query),
+    path, fetchedAt: new Date(january(day)).toISOString(),
+  }));
+  db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+    VALUES (?,'{}','test','success',?,?)`).run(run, captures[0].fetchedAt, captures.at(-1)!.fetchedAt);
+  await persistCaptures(db, dbPath + "-objects", run, captures);
+  for (const capture of captures) {
+    const { dataset, scopeKey, variant, method, host, path } = capture;
+    const task = makeTask({ dataset, scopeKey, variant, request: { method, host, path, query } });
+    recordSeries(db, run, task, capture, readSeriesPage(task, capture), { fullHistory: false });
+  }
+}
+
+for (const mode of ["incremental", "combined"]) {
+  warehouseTest("financial conflicts preserve January 3 across " + mode + " builds", async (dbPath) => {
+    const conn = openDatabase(dbPath);
+    const db = conn.db;
+    try {
+      const publish = async (...runs: string[]) => {
+        const built = await buildWarehouse(freezeInput(db, runs).id);
+        assert.equal(built.status, "complete", built.reasons.join(" "));
+        const page = await queryWarehouse("latest", {
+          query: "financials", market: "US", symbols: ["AAPL"], asOfMs: january(3), requireLatest: true,
+        });
+        assert.equal(page.latestState, "ready");
+        assert.equal(selectVersion(readVersions(db, assetKey), january(3), true)?.value, "100");
+        assert.deepEqual((page.rows as any[]).map(r => [r.observedAt, r.value]), [[january(3), "100"]]);
+        return db.prepare("SELECT manifest_digest FROM yahoo_warehouse_manifests WHERE generation_id=?")
+          .get(built.id)!.manifest_digest;
+      };
+      await archiveAssets(db, dbPath, "A", "US", [[3, 100], [4, 100]]);
+      if (mode === "incremental") await publish("A");
+      await archiveAssets(db, dbPath, "B", "US", [[4, 110]]);
+      if (mode === "incremental") await publish("B");
+      else await publish("A", "B");
+      await archiveAssets(db, dbPath, "C", "US", [[6, 100]]);
+      const digest = await publish("C");
+      assert.equal(await publish("A", "B", "C"), digest);
+    } finally {
+      conn.close();
+    }
+  });
+}
+
+warehouseTest("financial conflict in HK invalidates only affected US evidence and preserves pinned data", async (dbPath) => {
+  const conn = openDatabase(dbPath);
+  const db = conn.db;
+  try {
+    await archiveAssets(db, dbPath, "A", "US", [[4, 100], [4, 200, "MSFT"]]);
+    const frozen = freezeInput(db, ["A"]);
+    const first = await buildWarehouse(frozen.id);
+    assert.equal(first.status, "complete", first.reasons.join(" "));
+    const request = { query: "financials", market: "US", symbols: ["AAPL"], asOfMs: january(4), requireLatest: true };
+    // An unversioned body alone cannot revoke a different region's evidence.
+    const raw = await freezeRun(dbPath, "raw", [{
+      ...makeCapture("raw", "series", "symbol:AAPL", "assets", {
+        timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["annualTotalAssets"] },
+          annualTotalAssets: [{ asOfDate: "2023-12-31", periodType: "12M", currencyCode: "USD",
+            reportedValue: { raw: 120 } }] }] },
+      }, { type: "annualTotalAssets", region: "JP" }),
+      fetchedAt: new Date(january(4)).toISOString(),
+    }]);
+    assert.equal((await buildWarehouse(raw)).status, "complete");
+    assert.deepEqual(((await queryWarehouse("latest", request)).rows as any[]).map(r => r.value), ["100"]);
+    await archiveAssets(db, dbPath, "B", "HK", [[4, 110]]);
+    assert.equal(selectVersion(readVersions(db, assetKey), january(4), true), null);
+    const pending = await queryWarehouse("latest", request);
+    assert.equal(pending.state, "not_ready");
+    assert.equal(pending.pendingCommits, 1);
+    assert.deepEqual(pending.rows, []);
+    const other = await queryWarehouse("latest", { ...request, symbols: ["MSFT"] });
+    assert.equal(other.latestState, "ready");
+    assert.deepEqual((other.rows as any[]).map(r => r.value), ["200"]);
+    assert.equal((await queryWarehouse("latest", { ...request, market: "JP" })).latestState, "ready");
+    const replay = await buildWarehouse(frozen.id);
+    assert.equal(replay.status, "complete", replay.reasons.join(" "));
+    const delta = freezeInput(db, ["B"]);
+    assert.equal((await queryWarehouse("latest", { ...request, symbols: ["MSFT"] })).latestState, "ready");
+    assert.equal((await queryWarehouse("latest", { ...request, market: "JP" })).latestState, "ready");
+    const second = await buildWarehouse(delta.id);
+    assert.equal(second.status, "complete", second.reasons.join(" "));
+    const latest = await queryWarehouse("latest", request);
+    assert.equal(latest.latestState, "ready");
+    assert.equal(latest.pendingCommits, 0);
+    assert.deepEqual(latest.rows, []);
+    for (const generation of [first.id, replay.id]) {
+      const pinned = await queryWarehouse(generation, { ...request, requireLatest: false });
+      assert.deepEqual((pinned.rows as any[]).map(r => r.value), ["100"]);
+    }
+  } finally {
+    conn.close();
+  }
+});
+
+warehouseTest("financial evidence revoked without a new capture stays revoked after a stale replay", async (dbPath) => {
+  const conn = openDatabase(dbPath);
+  const db = conn.db;
+  try {
+    await archiveAssets(db, dbPath, "A", "US", [[3, 100], [4, 100]]);
+    const initial = freezeInput(db, ["A"]);
+    assert.equal((await buildWarehouse(initial.id)).status, "complete");
+    const request = { query: "financials", market: "US", symbols: ["AAPL"], requireLatest: true };
+    db.prepare(`UPDATE yahoo_versions SET flags_json='["unverified"]' WHERE observed_at=?`).run(january(4));
+    assert.equal((await queryWarehouse("latest", request)).state, "not_ready");
+    const revoked = freezeInput(db, ["A"]);
+    for (const input of [revoked, initial]) {
+      assert.equal((await buildWarehouse(input.id)).status, "complete");
+      const page = await queryWarehouse("latest", request);
+      assert.equal(page.latestState, "ready");
+      assert.deepEqual((page.rows as any[]).map(r => r.observedAt), [january(3)]);
+    }
+  } finally {
+    conn.close();
+  }
+});
+
+warehouseTest("requireLatest detects unfrozen identical observations across runs and ancestor deltas", async (dbPath) => {
+  const conn = openDatabase(dbPath);
+  try {
+    async function commit(runId: string, fetchedAt: string) {
+      const capture = { ...makeCapture("revenue", "series", "symbol:AAPL", "history:annualTotalRevenue", {
+        timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["annualTotalRevenue"] },
+          annualTotalRevenue: [{ asOfDate: "2024-09-30", periodType: "12M", currencyCode: "USD",
+            reportedValue: { raw: 100 } }] }] },
+      }, { type: "annualTotalRevenue", region: "US" }), fetchedAt };
+      conn.db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+        VALUES (?,'{}','test','success',?,?)`).run(runId, fetchedAt, fetchedAt);
+      await persistCaptures(conn.db, dbPath + "-objects", runId, [capture]);
+      recordVersion(conn.db, {
+        entityKey: "AAPL|/fixture/series|annualTotalRevenue|2024-09-30|12M|USD|reported",
+        source: { runId, captureId: capture.id, digest: capture.digest, seq: 1 },
+        observedAt: Date.parse(fetchedAt), availableAt: Date.parse(fetchedAt), value: "100",
+      });
+    }
+    const request = { query: "financials", symbols: ["aapl"], requireLatest: true };
+    await commit("a", "2024-11-01T00:00:00Z");
+    assert.equal((await buildWarehouse(freezeInput(conn.db, ["a"]).id, "gen-a")).status, "complete");
+    await commit("b", "2024-11-02T00:00:00Z");
+    const strict = await queryWarehouse("latest", request);
+    assert.equal(strict.state, "not_ready");
+    assert.deepEqual(strict.rows, []);
+    const pinned = await queryWarehouse("gen-a", { ...request, requireLatest: false });
+    assert.deepEqual((pinned.rows as any[]).map(r => [r.runId, r.value]), [["a", "100"]]);
+    assert.equal(pinned.latestState, "not_ready");
+    assert.equal(pinned.pendingCommits, 1);
+    assert.equal((await queryWarehouse("latest", { ...request, market: "HK" })).latestState, "ready");
+    assert.equal((await queryWarehouse("latest", { ...request, symbols: ["MSFT"] })).latestState, "ready");
+    assert.equal((await queryWarehouse("latest", { ...request, query: "daily" })).latestState, "ready");
+    assert.equal((await buildWarehouse(freezeInput(conn.db, ["b"]).id, "gen-b")).status, "complete");
+    const delta = await freezeRun(dbPath, "c", [bar("MSFT", 20, "2024-11-03T00:00:00Z")]);
+    assert.equal((await buildWarehouse(delta, "gen-c")).status, "complete");
+    const latest = await queryWarehouse("latest", request);
+    assert.equal(latest.latestState, "ready");
+    assert.equal(latest.pendingCommits, 0);
+    assert.deepEqual((latest.rows as any[]).map(r => [r.runId, r.value]), [["b", "100"]]);
+  } finally {
+    conn.close();
+  }
+});
+
+warehouseTest("members as of expiry never restore a superseded ancestor", async (dbPath) => {
+  const expiry = Date.parse("2024-01-04T21:00:00Z");
+  const conn = openDatabase(dbPath);
+  try {
+    for (const [version, at, until] of [
+      ["mv-1", "2024-01-01T00:00:00Z", null], ["mv-2", "2024-01-03T00:00:00Z", expiry],
+    ] as const) {
+      conn.db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+        VALUES (?,'{}','test','success',?,?)`).run(version, at, at);
+      conn.db.prepare(`INSERT INTO yahoo_member_versions
+        (id,run_id,scope_key,raw_unique,total,matched,member_complete,rank_complete,gaps_json,created_at)
+        VALUES (?,?,'universe:US',1,1,1,1,0,'[]',?)`).run(version, version, at);
+      conn.db.prepare(`INSERT INTO yahoo_members(version_id,id,symbol,market,exchange,asset,first_seen,valid_until)
+        VALUES (?,'AAPL','AAPL','US','NMS','EQUITY',?,?)`).run(version, Date.parse(at), until);
+      if (version === "mv-2") {
+        const pending = await queryWarehouse("latest", { query: "members", requireLatest: true });
+        assert.equal(pending.state, "not_ready");
+      }
+      const built = await buildWarehouse(freezeInput(conn.db, [version]).id, "gen-" + version);
+      assert.equal(built.status, "complete", built.reasons.join(" "));
+    }
+    for (const [asOfMs, expected] of [
+      [Date.parse("2024-01-02T00:00:00Z"), ["mv-1"]], [expiry - 1, ["mv-2"]], [expiry, []], [expiry + 1, []],
+    ] as const) {
+      const page = await queryWarehouse("latest", { query: "members", asOfMs, limit: 1, expectedCount: 1 });
+      assert.deepEqual((page.rows as any[]).map(r => r.versionId), expected);
+      assert.equal(page.nextCursor, null);
+      assert.equal(page.missingCount, 1 - expected.length);
+    }
+    const filtered = await queryWarehouse("latest", {
+      query: "members", asOfMs: expiry, toMs: Date.parse("2024-01-02T00:00:00Z"),
+    });
+    assert.deepEqual(filtered.rows, []);
+    const history = await queryWarehouse("latest", { query: "members", requireLatest: true });
+    assert.equal(history.latestState, "ready");
+    assert.deepEqual((history.rows as any[]).map(r => r.versionId).sort(), ["mv-1", "mv-2"]);
+  } finally {
+    conn.close();
+  }
+});
+
+warehouseTest("only uncovered commits for the requested chart interval block latest", async (dbPath) => {
+  const t1 = "2024-01-02T21:01:00Z", t2 = "2024-01-03T21:01:00Z";
+  const first = await freezeRun(dbPath, "first", [bar("AAPL", 11, t1)]);
+  assert.equal((await buildWarehouse(first, "first")).status, "complete");
+  const conn = openDatabase(dbPath);
+  try {
+    const intraday = { ...bar("AAPL", 12, t2), id: "minute", query: { interval: "1m" } };
+    await persistCaptures(conn.db, dbPath + "-objects", "first", [intraday]);
+    conn.db.prepare("UPDATE yahoo_capture_refs SET commit_index=2 WHERE capture_id='minute'").run();
+    const request = { query: "daily", requireLatest: true };
+    assert.equal((await queryWarehouse("latest", request)).latestState, "ready");
+    assert.equal((await queryWarehouse("latest", { ...request, query: "intraday" })).state, "not_ready");
+    conn.db.prepare("UPDATE yahoo_capture_refs SET commit_index=3 WHERE run_id='first' AND capture_id='AAPL'").run();
+    assert.equal((await queryWarehouse("latest", request)).state, "not_ready");
+  } finally {
+    conn.close();
+  }
 });
 
 warehouseTest("requireLatest checks frozen inputs across runs even when counters decrease", async (dbPath) => {
@@ -576,4 +808,160 @@ warehouseTest("a foreign manifest at an expired job's path blocks recovery witho
   writeFileSync(join(final, "manifest.json"), foreign);
   assert.equal((await buildWarehouse(input, "stopped")).status, "failed");
   assert.equal(readFileSync(join(final, "manifest.json"), "utf8"), foreign);
+});
+
+warehouseTest("complete universe replaces prior membership, including an empty snapshot", async dbPath => {
+  const conn = openDatabase(dbPath);
+  try {
+    const db = conn.db;
+    for (const [day, symbol, complete] of [[1, "AAPL", 1], [2, "MSFT", 0], [3, "MSFT", 1], [4, null, 1]] as const) {
+      const id = "u" + day, at = new Date(january(day)).toISOString();
+      db.prepare(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+        VALUES (?,'{}','test','success',?,?)`).run(id, at, at);
+      const count = symbol ? 1 : 0;
+      db.prepare(`INSERT INTO yahoo_member_versions
+        (id,run_id,scope_key,raw_unique,total,matched,member_complete,rank_complete,gaps_json,created_at)
+        VALUES (?,?,'universe:US',?,?,?,?,0,'[]',?)`).run(id, id, count, count, count, complete, at);
+      if (symbol) db.prepare(`INSERT INTO yahoo_members(version_id,id,symbol,market,exchange,asset,first_seen)
+        VALUES (?,?,?,'US','NMS','EQUITY',?)`).run(id, symbol, symbol, january(day));
+      const result = await buildWarehouse(freezeInput(db, [id]).id, id);
+      assert.equal(result.status, "complete", result.reasons.join(" "));
+    }
+    const members = async (day: number, generation = "latest", symbols?: string[]) => {
+      const page = await queryWarehouse(generation, { query: "members", asOfMs: january(day), market: "US", symbols });
+      return (page.rows as any[]).map(r => r.symbol);
+    };
+    assert.deepEqual(await members(2), ["AAPL", "MSFT"]);
+    assert.deepEqual(await members(3), ["MSFT"]);
+    assert.deepEqual(await members(3, "latest", ["AAPL"]), []);
+    assert.deepEqual(await members(4), []);
+    assert.deepEqual(await members(4, "u1"), ["AAPL"]);
+  } finally { conn.close(); }
+});
+
+warehouseTest("missing manifest blocks both reading and committed-job recovery", async (dbPath, root) => {
+  const input = await freezeRun(dbPath, "r", [bar("AAPL", 11, "2024-01-03T00:00:00Z")]);
+  for (const id of ["file", "record"]) assert.equal((await buildWarehouse(input, id)).status, "complete");
+  const conn = openDatabase(dbPath);
+  try { conn.db.exec("DELETE FROM yahoo_warehouse_manifests WHERE generation_id='record'"); }
+  finally { conn.close(); }
+  const path = join(root, "generations", "file", "manifest.json");
+  renameSync(path, path + ".missing");
+  for (const id of ["record", "file"]) {
+    await assert.rejects(queryWarehouse(id, { query: "daily" }), /manifest/);
+    assert.equal((await buildWarehouse(input, id)).status, "failed");
+  }
+});
+
+warehouseTest("frozen library and version mismatch prevent publication and query", async dbPath => {
+  const input = await freezeRun(dbPath, "r", [bar("AAPL", 11, "2024-01-03T00:00:00Z")]);
+  assert.equal((await buildWarehouse(input, "good")).status, "complete");
+  const conn = openDatabase(dbPath);
+  try {
+    for (const column of ["parser_version", "calendar_version", "mapping_version", "library_id"]) {
+      const table = column === "library_id" ? "yahoo_library" : "yahoo_inputs";
+      const original = conn.db.prepare(`SELECT ${column} AS v FROM ${table}`).get()!.v;
+      const set = conn.db.prepare(`UPDATE ${table} SET ${column}=?`);
+      set.run("unsupported");
+      assert.equal((await buildWarehouse(input, column)).status, "failed", column);
+      await assert.rejects(queryWarehouse("good", { query: "daily" }), /version|library/i);
+      assert.equal((await buildWarehouse(input, "good")).status, "failed");
+      set.run(original);
+    }
+  } finally { conn.close(); }
+});
+
+warehouseTest("strict query rejects future timestamps even after exchange close", async dbPath => {
+  const input = await freezeRun(dbPath, "r", [{ ...makeCapture("chart", "chart", "symbol:AAPL", "history:1d", {
+    chart: { result: [{ meta: { symbol: "AAPL", exchangeName: "NMS", dataGranularity: "1d" },
+      timestamp: [Date.parse("2024-01-02T23:00:00Z") / 1000],
+      indicators: { quote: [{ open: [10], high: [12], low: [9], close: [11] }] } }] },
+  }, { interval: "1d" }), fetchedAt: "2024-01-02T22:00:00Z" }]);
+  assert.equal((await buildWarehouse(input, "future")).status, "complete");
+  assert.deepEqual((await queryWarehouse("future", { query: "daily", asOfMs: january(3) })).rows, []);
+});
+
+warehouseTest("scoped readiness counts uncovered evidence once across overlapping inputs", async dbPath => {
+  const first = await freezeRun(dbPath, "a", [bar("AAPL", 11, "2024-01-03T00:00:00Z")]);
+  assert.equal((await buildWarehouse(first)).status, "complete");
+  const conn = openDatabase(dbPath);
+  try {
+    await archiveAssets(conn.db, dbPath, "b", "HK", [[4, 123, "XYZ"]]);
+    freezeInput(conn.db, ["b"]);
+    const request = { query: "daily", market: "US", symbols: ["AAPL"], requireLatest: true };
+    const before = await queryWarehouse("latest", request);
+    assert.equal(before.latestState, "ready");
+    assert.equal((await buildWarehouse(freezeInput(conn.db, ["a", "b"]).id)).status, "complete");
+    for (const query of ["daily", "financials"]) {
+      const page = await queryWarehouse("latest", { query, requireLatest: true });
+      assert.equal(page.latestState, "ready");
+      assert.equal(page.pendingInputs, 0);
+    }
+  } finally { conn.close(); }
+});
+
+warehouseTest("warehouse preflight checks the configured destination", async (_, root) => {
+  const invalid = join(root, "file");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(invalid, "keep");
+  process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT = invalid;
+  assert.equal(await checkWarehouse(), false);
+  assert.equal(readFileSync(invalid, "utf8"), "keep");
+});
+
+warehouseTest("mixed-case HK conflict removes US value on incremental and combined builds", async dbPath => {
+  const conn = openDatabase(dbPath);
+  try {
+    const db = conn.db;
+    await archiveAssets(db, dbPath, "us", "US", [[4, 100]]);
+    assert.equal((await buildWarehouse(freezeInput(db, ["us"]).id)).status, "complete");
+    await archiveAssets(db, dbPath, "hk", "HK", [[4, 110, "aapl"]]);
+    for (const runs of [["hk"], ["us", "hk"]]) {
+      const published = await buildWarehouse(freezeInput(db, runs).id);
+      assert.equal(published.status, "complete", published.reasons.join(" "));
+      const page = await queryWarehouse("latest", { query: "financials", market: "US", requireLatest: true });
+      assert.equal(page.latestState, "ready");
+      assert.deepEqual(page.rows, []);
+    }
+  } finally { conn.close(); }
+});
+
+warehouseTest("cross-path disagreements in a round exclude both paths and retain prior evidence", async dbPath => {
+  const conn = openDatabase(dbPath);
+  try {
+    const db = conn.db;
+    await archiveAssets(db, dbPath, "old", "US", [[3, 100]]);
+    await archiveAssets(db, dbPath, "new", "US", [[4, 100], [5, 110, "AAPL", "/other/series"]]);
+    const pub = await buildWarehouse(freezeInput(db, ["old", "new"]).id);
+    assert.equal(pub.status, "complete", pub.reasons.join(" "));
+    const page = await queryWarehouse(pub.id, { query: "financials", asOfMs: january(6) });
+    assert.deepEqual((page.rows as any[]).map(row => [row.runId, row.value]), [["old", "100"]]);
+  } finally { conn.close(); }
+});
+
+warehouseTest("shares_out retains distinct share counts at a single timestamp", async dbPath => {
+  const conn = openDatabase(dbPath);
+  try {
+    const query = { type: "shares_out", period1: "0", period2: "1704067200" };
+    const capture = makeCapture("s", "series", "symbol:AAPL", "shares", {
+      timeseries: { result: [{ meta: { symbol: ["AAPL"], type: ["shares_out"] },
+        timestamp: [1700000000, 1700000000], shares_out: [42, 43] }] },
+    }, query);
+    const { dataset, scopeKey, variant, method, host, path } = capture;
+    const task = makeTask({ dataset, scopeKey, variant, request: { method, host, path, query } });
+    const db = conn.db;
+    db.exec(`INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+      VALUES ('shares','{}','test','success',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`);
+    await persistCaptures(db, dbPath + "-objects", "shares", [capture]);
+    recordSeries(db, "shares", task, capture, readSeriesPage(task, capture), { fullHistory: false });
+    const input = freezeInput(db, ["shares"]);
+    assert.equal(input.versions.length, 2);
+    const pub = await buildWarehouse(input.id);
+    assert.equal(pub.status, "complete", pub.reasons.join(" "));
+    const page = await queryWarehouse(pub.id, { query: "financials", requireLatest: true });
+    assert.deepEqual((page.rows as any[]).map(row => [row.value, row.valueBasis, row.timestampMs]),
+      [["42", "shares", 1700000000000], ["43", "shares", 1700000000000]]);
+    const before = await queryWarehouse(pub.id, { query: "financials", asOfMs: Date.parse(capture.fetchedAt) - 1 });
+    assert.deepEqual(before.rows, []);
+  } finally { conn.close(); }
 });

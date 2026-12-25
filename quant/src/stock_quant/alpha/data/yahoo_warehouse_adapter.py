@@ -19,6 +19,7 @@ def _generation_input(conn, request):
     symbols = set(request.symbols)
     seen = set()
     members = []
+    universes = []
     leaf = None
     while generation is not None:
         if generation in seen:
@@ -45,8 +46,9 @@ def _generation_input(conn, request):
         elif any(frozen[k] != leaf[k] for k in ("calendarVersion", "parserVersion", "mappingVersion")):
             raise ValueError("Incompatible frozen Yahoo generation versions")
         members.extend(m for m in frozen["members"] if m["symbol"] in symbols)
+        universes.extend(frozen["universes"])
         generation = parent
-    return {**leaf, "members": members}
+    return {**leaf, "members": members, "universes": universes}
 
 
 def _query_rows(conn, request, manifest, kind, **filters):

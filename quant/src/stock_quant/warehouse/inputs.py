@@ -50,7 +50,7 @@ def _manifest_id(library_id, through, schema, objects, members, quality, version
             int(item["seq"]), text(item["captureId"]), "" if legacy else item["runId"],
         )),
         "members": sorted(members or [], key=lambda item: (
-            text(item["market"]), text(item["id"]), "" if legacy else item.get("versionId", ""),
+            text(item["market"]), text(item.get("id", "")), "" if legacy else item.get("versionId", ""),
         )),
         "quality": sorted(quality or [], key=lambda item: (
             text(item["runId"]), text(item["symbol"]), text(item["seriesKey"]),
@@ -96,7 +96,34 @@ def verify_object(conn: sqlite3.Connection, digest: str) -> Path:
     return path
 
 
+def validate_input_header(conn: sqlite3.Connection, input_id: str, library_id: str, through: int) -> None:
+    row = conn.execute("""SELECT library_id,through,schema,calendar_version,parser_version,mapping_version
+                          FROM yahoo_inputs WHERE id=?""", (input_id,)).fetchone()
+    if not row or row[0] != library_id or row[1] != through or row[2] != 1:
+        raise ValueError("warehouse input library, watermark or schema mismatch")
+    # The caller's library argument can itself come from the copied input.
+    # Anchor it to the local singleton on every migrated archive.
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE name IN ('yahoo_library','yahoo_generation_files')")}
+    if tables:
+        if "yahoo_library" not in tables or not conn.execute(
+            "SELECT 1 FROM yahoo_library WHERE id=1 AND library_id=?", (library_id,)
+        ).fetchone():
+            raise ValueError("warehouse library identity mismatch")
+    versions = tuple(row[3:])
+    if versions != ("2026-12-24.v1",) * 3 and (tables or versions != ("1",) * 3):
+        raise ValueError("unsupported Yahoo input calendar, parser or mapping version")
+
+
 def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict[str, Any]:
+    manifest = read_input_manifest(conn, library_id, input_id)
+    for obj in manifest["objects"]:
+        verify_object(conn, obj["digest"])
+    return manifest
+
+
+def read_input_manifest(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict[str, Any]:
+    """Check frozen references without reopening raw bodies for Parquet queries."""
     row = conn.execute(
         """SELECT id,library_id,through,schema,run_ids_json,calendar_version,
                   parser_version,mapping_version,created_at
@@ -116,6 +143,7 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
     through = int(raw["through"])
     if through < 0:
         raise ValueError("input watermark must be non-negative")
+    validate_input_header(conn, input_id, library_id, through)
     run_ids = json.loads(str(raw["run_ids_json"]))
     if not isinstance(run_ids, list) or not all(isinstance(item, str) and item for item in run_ids):
         raise ValueError("input run_ids_json is invalid")
@@ -150,7 +178,6 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
     for obj in objects:
         if not 0 < obj["seq"] <= through or obj["runId"] not in run_ids:
             raise ValueError("input object outside frozen run or sequence boundary")
-        verify_object(conn, obj["digest"])
     watermarks = []
     try:
         watermarks = [
@@ -173,7 +200,8 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
         "mappingVersion": str(raw["mapping_version"]),
         "createdAt": str(raw["created_at"]),
         "objects": objects,
-        "members": members,
+        "members": [m for m in members if not m.get("completeUniverse")],
+        "universes": [m for m in members if m.get("completeUniverse")],
         "quality": quality,
         "versions": versions,
         "standard": standard,

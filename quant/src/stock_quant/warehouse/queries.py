@@ -3,9 +3,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
+
+from .inputs import read_input_manifest
 
 QUERY_DATASETS = {
     "members": "members",
@@ -51,15 +54,18 @@ def _sqlite_row_matches(kind: str, row: dict[str, Any], request: dict[str, Any],
         observed_at = row.get("observedAt", available_at)
         if observed_at is None or int(observed_at) > int(request["asOfMs"]):
             return False
+    if kind == "daily" and stamp is not None:
+        observed = row.get("observedAt", available_at)
+        if observed is None or stamp > observed:
+            return False
     if kind == "daily" and (row.get("closed") is not True or row.get("interval", "1d") != "1d"
                             or row.get("verified") is False or row.get("evidence", "observed") != "observed"
                             or (row.get("close") or 0) <= 0):
         return False
     if kind == "financials" and (row.get("verified") is not True or row.get("conflicted") is True):
         return False
-    if kind == "members":
-        valid_until = row.get("validUntil")
-        if request.get("asOfMs") is not None and valid_until is not None and int(valid_until) <= int(request["asOfMs"]):
+    if kind == "members" and request.get("asOfMs") is not None:
+        if int(row.get("firstSeen", 0)) > request["asOfMs"]:
             return False
     return True
 
@@ -67,6 +73,9 @@ def _sqlite_row_matches(kind: str, row: dict[str, Any], request: dict[str, Any],
 def _cursor_binding(kind: str, request: dict[str, Any]) -> str:
     binding = {
         "kind": kind,
+        "library": request.get("_library"),
+        "input": request.get("_input"),
+        "expectedCount": request.get("expectedCount"),
         "market": request.get("market"),
         "symbols": sorted(str(item).upper() for item in request.get("symbols") or []),
         "fromMs": request.get("fromMs"),
@@ -136,12 +145,12 @@ def _safe_join(root: Path, relative: str) -> Path:
 
 def _load_manifest(conn: sqlite3.Connection, generation_id: str, through: int) -> tuple[dict[str, Any], Path, list[Path]]:
     row = conn.execute(
-        """SELECT root_path,manifest_path,manifest_json,manifest_digest
+        """SELECT root_path,manifest_path,manifest_json,manifest_digest,input_id,schema
            FROM yahoo_warehouse_manifests WHERE generation_id = ?""",
         (generation_id,),
     ).fetchone()
     if row is None:
-        return {}, Path(), []
+        raise ValueError("published warehouse manifest missing")
     root = Path(str(row[0])).resolve()
     manifest_path = Path(str(row[1])).resolve()
     if root not in manifest_path.parents and manifest_path != root / "manifest.json":
@@ -150,8 +159,12 @@ def _load_manifest(conn: sqlite3.Connection, generation_id: str, through: int) -
         manifest = json.loads(str(row[2]))
     except (TypeError, ValueError) as exc:
         raise ValueError("stored warehouse manifest is invalid") from exc
-    if manifest.get("id") != generation_id or int(manifest.get("through", -1)) != int(through):
+    if (manifest.get("id") != generation_id or manifest.get("through") != through
+            or manifest.get("inputId") != row[4] or manifest.get("schema") != row[5] or row[5] != 1):
         raise ValueError("warehouse manifest identity does not match generation")
+    frozen = read_input_manifest(conn, manifest.get("libraryId"), row[4])
+    if frozen["through"] != through:
+        raise ValueError("warehouse input watermark mismatch")
     digest = str(manifest.get("digest") or "")
     if digest != str(row[3]) or len(digest) != 64:
         raise ValueError("warehouse manifest digest mismatch")
@@ -159,8 +172,26 @@ def _load_manifest(conn: sqlite3.Connection, generation_id: str, through: int) -
         on_disk = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError("warehouse manifest file is missing or invalid") from exc
-    if on_disk.get("digest") != digest:
+    if on_disk.get("digest") != digest or any(on_disk.get(k) != manifest.get(k) for k in
+            ("id", "inputId", "libraryId", "through", "parentId", "schema", "partitions")):
         raise ValueError("warehouse manifest file digest mismatch")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='yahoo_library'").fetchone():
+        generation = conn.execute(
+            "SELECT input_id,parent_id,through FROM yahoo_generations WHERE id=?", (generation_id,)
+        ).fetchone()
+        if (not generation or tuple(generation) != (row[4], manifest.get("parentId"), through)
+                or manifest.get("rootPath") != str(root) or manifest_path != root / "manifest.json"
+                or on_disk != manifest):
+            raise ValueError("published warehouse manifest mismatch")
+        fields = ("dataset", "market", "period", "rows", "bytes", "digest", "format",
+                  "relativePath", "schema", "sourceDigest")
+        files = conn.execute("""SELECT dataset,market,period,row_count,file_bytes,digest,format,
+                                       relative_path,schema_json,source_digest
+                                FROM yahoo_generation_files WHERE generation_id=?""", (generation_id,))
+        indexed = {tuple(file) for file in files}
+        parts = manifest["partitions"]
+        if len(indexed) != len(parts) or indexed != {tuple(p.get(k) for k in fields) for p in parts}:
+            raise ValueError("warehouse partition index mismatch")
     return manifest, root, []
 
 
@@ -252,8 +283,7 @@ def _option_page(con, relation, columns, expiry, where, params, base_sql, base_p
 
 def _duckdb_query(
     generation_id: str,
-    manifest: dict[str, Any],
-    root: Path,
+    files: list[Path],
     kind: str,
     request: dict[str, Any],
     limit: int,
@@ -262,8 +292,6 @@ def _duckdb_query(
 ) -> dict[str, Any]:
     import duckdb
 
-    dataset = QUERY_DATASETS[kind]
-    files = _partition_files(manifest, root, dataset)
     con = duckdb.connect(":memory:")
     try:
         if files:
@@ -306,9 +334,13 @@ def _duckdb_query(
             clause = "timestampMs < ?"
             base_where.append(clause)
             base_params.append(int(request["toMs"]))
-        where.extend(base_where)
-        params.extend(base_params)
         as_of = request.get("asOfMs")
+        member_snapshot = kind == "members" and as_of is not None
+        if kind == "members" and "completeUniverse" in columns:
+            base_where.append("completeUniverse IS NOT TRUE")
+        if not member_snapshot:
+            where.extend(base_where)
+            params.extend(base_params)
         if as_of is not None:
             if "availableAt" in columns:
                 where.append("availableAt IS NOT NULL AND availableAt <= ?")
@@ -323,6 +355,8 @@ def _duckdb_query(
             if "observedAt" in columns:
                 where.append("observedAt IS NOT NULL")
         if kind == "daily":
+            if {"timestampMs", "observedAt"} <= columns:
+                where.append("timestampMs <= observedAt")
             where.append("closed IS TRUE AND close > 0" if {"closed", "close"} <= columns else "FALSE")
             if "verified" in columns:
                 where.append("verified IS NOT FALSE")
@@ -339,15 +373,42 @@ def _duckdb_query(
             where.append("verified IS TRUE" if "verified" in columns else "FALSE")
             if "conflicted" in columns:
                 where.append("(conflicted IS NULL OR conflicted IS FALSE)")
-        if kind == "members" and as_of is not None and "validUntil" in columns:
-            where.append("(validUntil IS NULL OR validUntil > ?)")
+        if member_snapshot and "firstSeen" in columns:
+            where.append("firstSeen <= ?")
             params.append(int(as_of))
         base_sql = " AND ".join(base_where) if base_where else "TRUE"
         where_sql = " AND ".join(where) if where else "TRUE"
         expiry_column = "expiration" if "expiration" in columns else ("expiry" if "expiry" in columns else None)
         gaps: list[str] = []
         missing = 0
-        if kind in {"daily", "financials"}:
+        if member_snapshot:
+            # Expiry ends the winning version. Filtering it before ranking
+            # would bring an older, open-ended membership back to life.
+            identity = "id" if "id" in columns else "symbol"
+            key = f"market, {identity}" if "market" in columns else identity
+            clock = "observedAt" if "observedAt" in columns else "availableAt"
+            rank = f"{clock} DESC" + (", versionId DESC" if "versionId" in columns else "")
+            # Compute the market boundary before symbol filtering, including
+            # complete snapshots which have no positive listing rows.
+            boundary = ""
+            if "completeUniverse" in columns:
+                boundary = """ AND COALESCE(ROW(observedAt, versionId) >=
+                    MAX(ROW(observedAt, versionId)) FILTER (WHERE completeUniverse)
+                    OVER (PARTITION BY market), TRUE)"""
+            eligible = (f"(SELECT * FROM {relation} WHERE {where_sql} "
+                        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {key} ORDER BY {rank}) = 1{boundary})")
+            active = base_sql
+            params.extend(base_params)
+            if "validUntil" in columns:
+                active += " AND (validUntil IS NULL OR validUntil > ?)"
+                params.append(as_of)
+            base_total = con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0]
+            total = con.execute(f"SELECT COUNT(*) FROM {eligible} WHERE {active}", params).fetchone()[0]
+            rows = con.execute(
+                f"SELECT * FROM {eligible} WHERE {active} ORDER BY {key} LIMIT ? OFFSET ?",
+                [*params, limit, cursor],
+            ).fetchall()
+        elif kind in {"daily", "financials"}:
             # Rank only after the as-of and quality filters. A later revision
             # must never displace the last known good value at an earlier time.
             keys = (["market", "symbol", "date"] if kind == "daily" else
@@ -358,7 +419,18 @@ def _duckdb_query(
             business_key = ", ".join(f'"{k}"' for k in keys if k in columns)
             rank = ", ".join(f'"{k}" DESC' for k in
                              ("observedAt", "availableAt", "revision", "captureId", "rowKey") if k in columns)
-            eligible = (f"(SELECT * FROM {relation} WHERE {where_sql} "
+            visible = f"SELECT * FROM {relation} WHERE {where_sql}"
+            if kind == "financials" and "revision" in columns:
+                # Compare suffixes only within the same source sequence.
+                # Length then digits preserves arbitrary precision, even for
+                # revisions too large for an integer cast.
+                revision = "CAST(revision AS VARCHAR)"
+                prefix = f"regexp_extract({revision}, '^(.*?)[0-9]+$', 1)"
+                digits = f"ltrim(regexp_extract({revision}, '[0-9]+$'), '0')"
+                visible += (f" QUALIFY DENSE_RANK() OVER (PARTITION BY {business_key}, {prefix}, "
+                            f"regexp_matches({revision}, '[0-9]+$') "
+                            f"ORDER BY length({digits}) DESC, {digits} DESC) = 1")
+            eligible = (f"(SELECT * FROM ({visible}) "
                         f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {business_key} ORDER BY {rank}) = 1)")
             base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
             if kind == "daily" and "close" in columns and "availableAt" in columns:
@@ -392,7 +464,12 @@ def _duckdb_query(
                 f"SELECT * FROM {relation} WHERE {where_sql} ORDER BY {order_column} LIMIT ? OFFSET ?",
                 [*params, limit, cursor],
             ).fetchall()
-        decoded = [dict(zip([desc[0] for desc in con.description], row)) for row in rows]
+        names = [desc[0] for desc in con.description]
+        decoded = [dict(zip(names, row)) for row in rows]
+        if kind == "financials":
+            for row in decoded:
+                row.pop("ledgerAvailableAt", None)
+                row.pop("externalConflict", None)
     finally:
         con.close()
     if kind == "daily" and total == 0:
@@ -419,18 +496,40 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
         "SELECT row_json,market FROM yahoo_partition_rows WHERE generation_id = ? AND dataset = ? ORDER BY row_key",
         (generation_id, QUERY_DATASETS[kind]),
     ).fetchall()
-    matches = []
-    for raw, market in raw_rows:
-        row = json.loads(raw)
-        if _sqlite_row_matches(kind, row, request, market):
-            matches.append((row, market))
+    candidates = ((json.loads(raw), market) for raw, market in raw_rows)
+    if kind == "financials":
+        from .partitions import _mark_conflicts
+        # A conflicting counterpart may be unverified or stored in another
+        # market. Resolve it before filtering either side out of the snapshot.
+        financials = list(candidates)
+        _mark_conflicts([row for row, _ in financials])
+        candidates = iter(financials)
+    as_of = request.get("asOfMs")
+    if kind == "members" and as_of is None:
+        candidates = ((row, market) for row, market in candidates if not row.get("completeUniverse"))
+    if kind == "members" and as_of is not None:
+        versions = {}
+        boundaries = {}
+        for row, market in candidates:
+            if not _sqlite_row_matches(kind, row, {"asOfMs": as_of}, market):
+                continue
+            rank = (row.get("observedAt", row["availableAt"]), row.get("versionId") or "")
+            market = row.get("market", market)
+            if row.get("completeUniverse"):
+                boundaries[market] = max(rank, boundaries.get(market, rank))
+                continue
+            key = (market, row.get("id", row["symbol"]))
+            if key not in versions or rank > versions[key][0]:
+                versions[key] = (rank, row, market)
+        candidates = ((row, market) for rank, row, market in (versions[k] for k in sorted(versions))
+                      if rank >= boundaries.get(market, rank)
+                      and (row.get("validUntil") is None or row["validUntil"] > as_of))
+    matches = [(row, market) for row, market in candidates if _sqlite_row_matches(kind, row, request, market)]
     decoded = [row for row, _ in matches]
     if kind in {"daily", "financials"}:
-        if kind == "financials":
-            from .partitions import _mark_conflicts
-            _mark_conflicts(decoded)
         versions = {}
         observations = {}
+        sequences = {}
         for row, partition_market in matches:
             if row.get("conflicted"):
                 continue
@@ -443,6 +542,16 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
                     "source", "identity", "sourcePath", "field", "periodEnd", "periodType", "unit", "currency", "valueBasis",
                 ))
             rank = (row.get("observedAt") or row.get("availableAt") or 0, row.get("availableAt") or 0)
+            if kind == "financials" and (sequence := re.fullmatch(r"(.*?)([0-9]+)", row.get("revision") or "")):
+                digits = sequence[2].lstrip("0")
+                order = len(digits), digits, rank
+                series = key, sequence[1]
+                if series not in sequences or order > sequences[series][0]:
+                    sequences[series] = order, row
+                continue
+            if key not in versions or rank > versions[key][0]:
+                versions[key] = (rank, row)
+        for (key, _), ((_, _, rank), row) in sequences.items():
             if key not in versions or rank > versions[key][0]:
                 versions[key] = (rank, row)
         decoded = [versions[key][1] for key in sorted(versions)]
@@ -490,41 +599,190 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
     }
 
 
+def _pending_commits(kind: str, request: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Count archive evidence missing from the head and all its ancestors."""
+    symbols = [s.upper() for s in request.get("symbols") or []]
+    if kind == "members":
+        # Membership is frozen in members_json, independently of capture refs.
+        market = str(request["market"]).upper() if request.get("market") else None
+        return """
+            SELECT COUNT(DISTINCT version_id) FROM (
+                SELECT version_id,upper(market),id FROM yahoo_members
+                WHERE (? IS NULL OR upper(market)=?)
+                  AND (?=0 OR upper(symbol) IN (SELECT value FROM json_each(?)))
+                UNION ALL
+                SELECT id,upper(substr(scope_key,10)),NULL FROM yahoo_member_versions
+                WHERE member_complete=1 AND total=matched AND scope_key LIKE 'universe:%'
+                  AND instr(substr(scope_key,10),':')=0
+                  AND (? IS NULL OR upper(substr(scope_key,10))=?)
+                EXCEPT
+                SELECT json_extract(j.value,'$.versionId'),json_extract(j.value,'$.market'),
+                       json_extract(j.value,'$.id')
+                FROM published p, json_each(p.members_json) j
+            )
+        """, [market, market, len(symbols), json.dumps(symbols), market, market]
+
+    datasets = _capture_datasets(kind)
+    filters = ["c.dataset IN (" + ",".join("?" for _ in datasets) + ")"]
+    params = list(datasets)
+    if symbols:
+        filters.append("upper(c.scope_key) IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(["SYMBOL:" + symbol for symbol in symbols]))
+    if request.get("market") and kind not in {"daily", "intraday"}:
+        # Chart exchange metadata can override region. An unknown market
+        # cannot safely exclude an unpublished observation.
+        filters.append("""coalesce(nullif(upper(trim(json_extract(c.query_json,'$.region'))),''),
+                            nullif(upper(trim(json_extract(c.query_json,'$.market'))),''),?) = ?""")
+        params.extend([str(request["market"]).upper()] * 2)
+    if kind in {"daily", "intraday"}:
+        # Without an explicit interval the extractor uses the archived body.
+        interval = "json_extract(c.query_json,'$.interval')"
+        allowed = "('1d')" if kind == "daily" else "('1m','2m','5m','15m','30m','60m','90m','1h')"
+        filters.append(f"({interval} IS NULL OR {interval} IN {allowed})")
+    return f"""
+        SELECT COUNT(*) FROM (
+            SELECT c.run_id,c.id,r.commit_index,r.object_digest,c.dataset
+            FROM yahoo_captures c
+            LEFT JOIN yahoo_capture_refs r ON c.run_id=r.run_id AND c.id=r.capture_id
+            WHERE c.http_status=200 AND c.dataset NOT IN ('discovery-page','discovery-asset')
+              AND coalesce(c.error,'')='' AND {" AND ".join(filters)}
+            EXCEPT
+            SELECT f.run_id,f.capture_id,f.seq,f.digest,f.dataset
+            FROM published p JOIN yahoo_input_objects f ON f.input_id=p.id
+            WHERE f.dataset IN ({",".join("?" for _ in datasets)})
+        )
+    """, [*params, *datasets]
+
+
+def _capture_datasets(kind: str) -> tuple[str, ...]:
+    return {
+        "financials": ("series", "statements"), "daily": ("chart",), "intraday": ("chart",),
+        "news": ("search", "news"), "options": ("options",),
+    }[kind]
+
+
+def _input_evidence(kind: str, request: dict) -> tuple[str, list]:
+    """Match leases to their scope and freezes to evidence already in the lineage."""
+    symbols = [s.upper() for s in request.get("symbols") or []]
+    market = str(request["market"]).upper() if request.get("market") else None
+    if kind == "members":
+        # Complete boundaries apply even to a symbol absent from the new list.
+        return """
+            SELECT i.id, j.value AS evidence FROM local_inputs i, json_each(i.members_json) j
+            WHERE (? IS NULL OR json_extract(j.value,'$.market')=?)
+              AND (?=0 OR json_extract(j.value,'$.completeUniverse')=1 OR
+                   upper(json_extract(j.value,'$.symbol')) IN (SELECT value FROM json_each(?)))
+        """, [market, market, len(symbols), json.dumps(symbols)]
+    datasets = _capture_datasets(kind)
+    filters = ["f.dataset IN (" + ",".join("?" for _ in datasets) + ")"]
+    args = list(datasets)
+    if symbols:
+        filters.append("""(f.metadata_json IS NULL OR
+                         upper(json_extract(f.metadata_json,'$.scopeKey')) IN (SELECT value FROM json_each(?)))""")
+        args.append(json.dumps(["SYMBOL:" + s for s in symbols]))
+    if kind in {"daily", "intraday"}:
+        intervals = "('1d')" if kind == "daily" else "('1m','2m','5m','15m','30m','60m','90m','1h')"
+        filters.append(f"(json_extract(q,'$.interval') IS NULL OR json_extract(q,'$.interval') IN {intervals})")
+    elif market:
+        filters.append("""coalesce(nullif(upper(trim(json_extract(q,'$.region'))),''),
+                                   nullif(upper(trim(json_extract(q,'$.market'))),''),?)=?""")
+        args.extend([market, market])
+    return f"""
+        SELECT i.id,json_array(f.run_id,f.capture_id,f.seq,f.digest,f.dataset,f.metadata_json) AS evidence
+        FROM local_inputs i JOIN (
+            SELECT *,json_extract(metadata_json,'$.queryJson') AS q FROM yahoo_input_objects
+        ) f ON f.input_id=i.id WHERE {" AND ".join(filters)}
+    """, args
+
+
+_REVOKED_FINANCIALS = """
+    SELECT json_group_array(DISTINCT v.id)
+    FROM published p JOIN scoped s ON s.id=p.id, json_each(p.versions_json) f
+    JOIN yahoo_versions v ON v.id=json_extract(f.value,'$.id')
+    WHERE v.is_projection=0 AND json_extract(f.value,'$.availableAt') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM json_each(f.value,'$.flags')
+                      WHERE value IN ('conflict','unverified','unconfirmed'))
+      AND (v.available_at IS NULL OR EXISTS (
+          SELECT 1 FROM json_each(v.flags_json) WHERE value IN ('conflict','unverified','unconfirmed')))
+"""
+
+
+def _pending_revocations(conn: sqlite3.Connection, generation_id: str, files: list[Path] | None,
+                         request: dict, revoked: list[str]) -> int:
+    # The live ledger affects freshness only. An ancestor's original freeze
+    # can still be clean after a newer partition has applied the conflict.
+    # Count only captures whose revoked version is still trusted by the head,
+    # across the entire requested scope, independently of rank and pagination.
+    if files is None:
+        scope = {key: request.get(key) for key in ("market", "symbols")}
+        ids = set(revoked)
+        rows = conn.execute("SELECT row_json,market FROM yahoo_partition_rows WHERE generation_id=? AND dataset='financials'",
+                            (generation_id,))
+        return len({(row["runId"], row["captureId"]) for raw, market in rows
+                    if (row := json.loads(raw)).get("versionId") in ids
+                    and _sqlite_row_matches("financials", row, scope, market)})
+
+    import duckdb
+
+    if not files:
+        return 0
+    # Raw-only partitions have a null versionId column. Resolve the common
+    # schema before applying the string-valued filter.
+    filters = ["verified IS TRUE", "CAST(versionId AS VARCHAR) IN (SELECT unnest(?))"]
+    args = [[str(path) for path in files], revoked]
+    if request.get("market"):
+        filters.append("upper(market)=?")
+        args.append(str(request["market"]).upper())
+    if request.get("symbols"):
+        filters.append("upper(symbol) IN (SELECT unnest(?))")
+        args.append([s.upper() for s in request["symbols"]])
+    with duckdb.connect(":memory:") as con:
+        return con.execute(f"""SELECT COUNT(DISTINCT ROW(runId,captureId))
+            FROM read_parquet(?, union_by_name=true) WHERE {" AND ".join(filters)}""", args).fetchone()[0]
+
+
 def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -> dict[str, Any]:
     kind, limit, raw_cursor, normalized = _parse_request(request)
     if generation_id == "latest":
         latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").fetchone()
         if latest_row is None:
-            raise ValueError("generation not found: latest")
+            return {
+                "generationId": None, "latestGenerationId": None, "requestedIsLatest": False,
+                "state": "not_ready", "latestState": "not_ready", "gaps": ["not_ready"],
+                "rows": [], "nextCursor": None, "excludedCount": 0,
+                "missingCount": normalized.get("expectedCount") or 0, "sources": ["yahoo"],
+                "sourceVersions": [],
+            }
         generation_id = str(latest_row[0])
     gen = conn.execute("SELECT id, input_id, through FROM yahoo_generations WHERE id = ?", (generation_id,)).fetchone()
     if gen is None:
         raise ValueError(f"generation not found: {generation_id}")
-    binding = _cursor_binding(kind, normalized)
-    cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
     input_id = str(gen[1])
     through = int(gen[2])
     try:
         manifest, root, _ = _load_manifest(conn, generation_id, through)
     except sqlite3.OperationalError as exc:
-        if "no such table: yahoo_warehouse_manifests" not in str(exc):
+        if "no such table: yahoo_warehouse_manifests" not in str(exc) or conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='yahoo_library'"
+        ).fetchone():
             raise
         manifest, root = {}, Path()
-    if manifest:
-        if manifest.get("inputId") != input_id:
-            raise ValueError("warehouse manifest input does not match generation")
-        library_row = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
-        if library_row is None or manifest.get("libraryId") != str(library_row[0]):
-            raise ValueError("warehouse manifest library does not match frozen input")
+    if manifest and manifest.get("inputId") != input_id:
+        raise ValueError("warehouse manifest input does not match generation")
+    library = (conn.execute("SELECT library_id, through FROM yahoo_inputs WHERE id=?", (input_id,)).fetchone()
+               if manifest or conn.execute("SELECT 1 FROM sqlite_master WHERE name='yahoo_inputs'").fetchone() else None)
+    library_id = str(library[0]) if library is not None else None
+    normalized.update(_library=library_id, _input=input_id)
+    binding = _cursor_binding(kind, normalized)
+    cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
+    files = _partition_files(manifest, root, QUERY_DATASETS[kind]) if manifest else None
     result = (
-        _duckdb_query(generation_id, manifest, root, kind, normalized, limit, cursor, through)
-        if manifest
+        _duckdb_query(generation_id, files, kind, normalized, limit, cursor, through)
+        if files is not None
         else _sqlite_fallback(conn, generation_id, kind, normalized, limit, cursor, through)
     )
     result.update({"inputId": input_id, "sources": ["yahoo"]})
     try:
-        library = conn.execute("SELECT library_id, through FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
-        library_id = str(library[0]) if library is not None else None
         if library is not None:
             result["libraryId"] = library_id
             result["inputThrough"] = int(library[1])
@@ -536,6 +794,12 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any])
         ).fetchone()
         jobs = ("yahoo_active_generation_jobs" if migrated else
                 "(SELECT input_id FROM yahoo_generation_jobs WHERE state IN ('staged','staging','running'))")
+        archive = conn.execute("SELECT 1 FROM sqlite_master WHERE name='yahoo_capture_refs'").fetchone()
+        commits, args = _pending_commits(kind, normalized) if archive else ("SELECT 0", [])
+        financials = archive and kind == "financials"
+        scope, scope_args = (_input_evidence(kind, normalized) if archive else
+                             ("SELECT id,id AS evidence FROM local_inputs", []))
+        revoked = _REVOKED_FINANCIALS if financials else "SELECT '[]'"
         latest = conn.execute(f"""
             WITH RECURSIVE head AS (
                 SELECT id,through,input_id,parent_id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1
@@ -543,15 +807,31 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any])
                 SELECT id,input_id,parent_id FROM head
                 UNION
                 SELECT g.id,g.input_id,g.parent_id FROM yahoo_generations g JOIN lineage ON g.id=lineage.parent_id
+            ), local_inputs AS (
+                SELECT * FROM yahoo_inputs WHERE library_id=?
+            ), published AS (
+                SELECT * FROM local_inputs WHERE id IN (SELECT input_id FROM lineage)
+            ), refs AS ({scope}), scoped AS (
+                SELECT DISTINCT id FROM refs
+            ), covered AS (
+                SELECT DISTINCT evidence FROM refs WHERE id IN (SELECT input_id FROM lineage)
             )
             SELECT head.id,head.through,
-                (SELECT COUNT(*) FROM {jobs} j JOIN yahoo_inputs i ON i.id=j.input_id WHERE i.library_id=?),
-                (SELECT COUNT(*) FROM yahoo_inputs WHERE library_id=? AND id NOT IN (SELECT input_id FROM lineage))
+                (SELECT COUNT(*) FROM {jobs} j JOIN scoped i ON i.id=j.input_id),
+                (SELECT COUNT(DISTINCT id) FROM refs WHERE evidence NOT IN (SELECT evidence FROM covered)),
+                ({commits}), ({revoked})
             FROM head
-        """, (library_id, library_id)).fetchone()
+        """, (library_id, *scope_args, *args)).fetchone()
         if latest is not None:
-            latest_id, latest_through, pending_jobs, pending_inputs = latest
-            latest_ready = library_id is not None and not pending_jobs and not pending_inputs
+            latest_id, latest_through, pending_jobs, pending_inputs, pending_commits, invalid = latest
+            if invalid != "[]":
+                head_files = files
+                if latest_id != generation_id and manifest:
+                    head, head_root, _ = _load_manifest(conn, latest_id, latest_through)
+                    head_files = _partition_files(head, head_root, "financials")
+                pending_commits += _pending_revocations(conn, latest_id, head_files, normalized, json.loads(invalid))
+            latest_ready = library_id is not None and not (pending_jobs or pending_inputs or pending_commits)
+            result["pendingCommits"] = pending_commits
             result["pendingJobs"] = pending_jobs
             result["pendingInputs"] = pending_inputs
             result["latestGenerationId"] = latest_id

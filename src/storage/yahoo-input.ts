@@ -1,6 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { SqliteConnection } from "./database.js";
 import { withSqliteTransaction } from "./sqlite.js";
+
+export const YAHOO_INPUT_VERSION = "2026-12-24.v1";
 
 export interface InputObjectRef {
   captureId: string;
@@ -28,6 +30,16 @@ export interface InputMemberRef {
   asset: string;
   firstSeen: number;
   validUntil: number | null;
+  versionId: string;
+  observedAt: number;
+  availableAt: number;
+}
+
+// A complete directory supersedes the previous snapshot even if it is empty.
+// Store its boundary in the hashed member evidence, separately from listings.
+interface UniverseBoundary {
+  completeUniverse: true;
+  market: string;
   versionId: string;
   observedAt: number;
   availableAt: number;
@@ -77,6 +89,7 @@ export interface InputManifest {
   mappingVersion: string;
   objects: InputObjectRef[];
   members: InputMemberRef[];
+  universes: UniverseBoundary[];
   quality: InputQualityRef[];
   versions: InputVersionRef[];
   standard: InputStandardRef[];
@@ -94,7 +107,7 @@ export function inputIdFor(
   libraryId: string,
   through: number,
   refs: InputObjectRef[],
-  members: InputMemberRef[] = [],
+  members: (InputMemberRef | UniverseBoundary)[] = [],
   quality: InputQualityRef[] = [],
   versions: InputVersionRef[] = [],
   standard: InputStandardRef[] = []
@@ -104,7 +117,8 @@ export function inputIdFor(
     through,
     schema: 1,
     objects: [...refs].sort((a, b) => a.seq - b.seq || compareText(a.captureId, b.captureId) || compareText(a.runId, b.runId)),
-    members: [...members].sort((a, b) => compareText(a.market, b.market) || compareText(a.id, b.id) || compareText(a.versionId, b.versionId)),
+    members: [...members].sort((a, b) => compareText(a.market, b.market) ||
+      compareText("id" in a ? a.id : "", "id" in b ? b.id : "") || compareText(a.versionId, b.versionId)),
     quality: [...quality].sort((a, b) => compareText(a.runId, b.runId) || compareText(a.symbol, b.symbol) || compareText(a.seriesKey, b.seriesKey)),
     versions: [...versions].sort((a, b) => compareText(a.id, b.id)),
     standard: [...standard].sort((a, b) => compareText(a.runId, b.runId) || a.instrumentId - b.instrumentId),
@@ -113,16 +127,11 @@ export function inputIdFor(
 }
 
 function libraryIdFor(db: SqliteConnection["db"]): string {
-  try {
-    const row = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get() as any;
-    if (row?.library_id) return String(row.library_id);
-    const id = randomUUID();
-    db.prepare("INSERT OR IGNORE INTO yahoo_library(id,library_id,created_at) VALUES (1,?,?)")
-      .run(id, new Date().toISOString());
-    return id;
-  } catch {
-    return createHash("sha256").update("legacy-library").digest("hex").slice(0, 16);
-  }
+  // Migration 0017 assigns this identity. Regenerating it would silently
+  // detach an existing library from its historical inputs and cursors.
+  const id = db.prepare("SELECT library_id FROM yahoo_library WHERE id = 1").get()?.library_id;
+  if (typeof id !== "string" || !id.trim()) throw new Error("missing Yahoo library identity");
+  return id;
 }
 
 export function freezeInput(db: SqliteConnection["db"], runIds: string[]): InputManifest {
@@ -132,22 +141,31 @@ export function freezeInput(db: SqliteConnection["db"], runIds: string[]): Input
 }
 
 function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputManifest {
+  const libraryId = libraryIdFor(db);
   const objects: InputObjectRef[] = [];
+  let through = 0;
   const watermarks = new Map<string, { scopeKey: string; dataset: string; through: number }>();
   for (const runId of runIds) {
     const rows = db.prepare(
-      `SELECT r.capture_id,r.object_digest,r.commit_index,c.dataset,c.scope_key,c.variant,c.http_status,
+      `SELECT c.id AS capture_id,r.object_digest,r.commit_index,c.dataset,c.scope_key,c.variant,c.http_status,
+              c.digest,c.byte_length,o.bytes,
               c.fetched_at,c.query_json,c.path,c.error,t.status AS task_status
-       FROM yahoo_capture_refs r
-       JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
+       FROM yahoo_captures c
+       LEFT JOIN yahoo_capture_refs r ON c.run_id = r.run_id AND c.id = r.capture_id
        LEFT JOIN yahoo_tasks t ON t.run_id = c.run_id AND t.task_key = c.task_key
-       JOIN yahoo_objects o ON o.digest = r.object_digest
-       WHERE r.run_id = ? AND c.http_status >= 200 AND c.http_status < 300 AND o.kind IN ('body','empty')
+       LEFT JOIN yahoo_objects o ON o.digest = r.object_digest
+       WHERE c.run_id = ? AND c.http_status = 200 AND c.dataset NOT IN ('discovery-page','discovery-asset')
        ORDER BY r.commit_index`
     ).all(runId);
     for (const row of rows) {
+      // The bytes may also be referenced by a failed request. The capturing
+      // response determines eligibility, not the first writer of the gzip.
+      if (row.bytes == null) throw new Error(`missing object reference for ${runId}/${row.capture_id}`);
+      if (row.object_digest !== row.digest || row.bytes !== row.byte_length)
+        throw new Error(`capture digest or length mismatch for ${runId}/${row.capture_id}`);
       const dataset = String(row.dataset ?? "unknown");
       const seq = Number(row.commit_index);
+      through = Math.max(through, seq);
       const scopeKey = String(row.scope_key);
       objects.push({
         captureId: String(row.capture_id),
@@ -172,11 +190,13 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
     }
   }
   const members: InputMemberRef[] = [];
+  const boundaries = new Map<string, UniverseBoundary>();
   if (runIds.length) {
     const placeholders = runIds.map(() => "?").join(",");
     const memberRows = db.prepare(
-      `SELECT m.version_id,m.id,m.symbol,m.market,m.exchange,m.asset,m.first_seen,m.valid_until,v.created_at
-       FROM yahoo_members m JOIN yahoo_member_versions v ON v.id = m.version_id
+      `SELECT v.id AS version_id,v.scope_key,v.member_complete,v.total,v.matched,
+              m.id,m.symbol,m.market,m.exchange,m.asset,m.first_seen,m.valid_until,v.created_at
+       FROM yahoo_member_versions v LEFT JOIN yahoo_members m ON v.id = m.version_id
        WHERE v.run_id IN (${placeholders})
           OR v.id IN (SELECT j.value FROM yahoo_runs r, json_each(r.calendar_json,'$.refresh.versions') j
             WHERE r.id IN (${placeholders}) AND NOT EXISTS (
@@ -186,6 +206,15 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
     for (const row of memberRows as any[]) {
       const firstSeen = Number(row.first_seen);
       const observedAt = Date.parse(String(row.created_at));
+      if (!Number.isSafeInteger(observedAt) || observedAt < 0) throw new Error("invalid member observation time");
+      const universe = /^universe:([^:]+)$/.exec(row.scope_key);
+      if (universe && row.member_complete === 1 && row.total === row.matched) {
+        boundaries.set(row.version_id, {
+          completeUniverse: true, market: universe[1].toUpperCase(), versionId: row.version_id,
+          observedAt, availableAt: observedAt,
+        });
+      }
+      if (row.id == null) continue;
       members.push({
         id: String(row.id),
         symbol: String(row.symbol),
@@ -195,8 +224,8 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
         firstSeen,
         validUntil: row.valid_until == null ? null : Number(row.valid_until),
         versionId: String(row.version_id),
-        observedAt: Number.isFinite(observedAt) ? observedAt : firstSeen,
-        availableAt: Number.isFinite(observedAt) ? observedAt : firstSeen,
+        observedAt,
+        availableAt: observedAt,
       });
     }
   }
@@ -221,9 +250,8 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
      JOIN yahoo_capture_refs r ON r.run_id = v.run_id AND r.capture_id = v.capture_id
        AND r.object_digest = v.object_digest AND r.commit_index = v.commit_index
      JOIN yahoo_captures c ON c.run_id = r.run_id AND c.id = r.capture_id
-     JOIN yahoo_objects o ON o.digest = r.object_digest
-     WHERE r.run_id IN (${placeholders}) AND c.http_status BETWEEN 200 AND 299
-       AND v.is_projection = 0 AND c.dataset IN ('series','statements') AND o.kind IN ('body','empty')
+     WHERE r.run_id IN (${placeholders}) AND c.http_status = 200
+       AND v.is_projection = 0 AND c.dataset IN ('series','statements')
      ORDER BY v.id`
   ).all(...runIds).filter(row => Date.parse(String(row.fetched_at)) === Number(row.observed_at)).map(row => ({
     id: String(row.id),
@@ -252,20 +280,21 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
         status: String(row.status),
       }))
     : [];
-  const libraryId = libraryIdFor(db);
-  const through = Math.max(0, ...objects.map((o) => o.seq));
-  const id = inputIdFor(libraryId, through, objects, members, quality, versions, standard);
+  const universes = [...boundaries.values()];
+  const memberEvidence = [...members, ...universes];
+  const id = inputIdFor(libraryId, through, objects, memberEvidence, quality, versions, standard);
   const manifest: InputManifest = {
     id,
     libraryId,
     through,
     schema: 1,
     runIds: [...runIds],
-    calendarVersion: "2026-12-24.v1",
-    parserVersion: "2026-12-24.v1",
-    mappingVersion: "2026-12-24.v1",
+    calendarVersion: YAHOO_INPUT_VERSION,
+    parserVersion: YAHOO_INPUT_VERSION,
+    mappingVersion: YAHOO_INPUT_VERSION,
     objects,
     members,
+    universes,
     quality,
     versions,
     standard,
@@ -286,7 +315,7 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
     manifest.parserVersion,
     manifest.mappingVersion,
     new Date().toISOString(),
-    JSON.stringify(manifest.members),
+    JSON.stringify(memberEvidence),
     JSON.stringify(manifest.quality),
     JSON.stringify(manifest.versions),
     JSON.stringify(manifest.standard)

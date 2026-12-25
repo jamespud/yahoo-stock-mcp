@@ -42,6 +42,28 @@ def _db():
     return db
 
 
+def test_member_supersession_precedes_expiry_and_pagination():
+    db = _db()
+    for version, observed, available, until in [
+        ("v2", 2, 3, None), ("v3", 2, 3, 4), ("v4", 5, 6, None),
+    ]:
+        row = {"id": "A", "symbol": "A", "versionId": version, "observedAt": observed,
+               "availableAt": available, "validUntil": until, "timestampMs": observed}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','members','US','2025-01',?,?)",
+                   (version, json.dumps(row)))
+    db.execute("""INSERT INTO yahoo_partition_rows VALUES
+        ('g1','members','HK','2025-01','A','{"symbol":"A","id":"A","availableAt":1}')""")
+    request = {"query": "members", "market": "US", "limit": 1, "expectedCount": 1}
+    for at, expected in [(2, [None]), (3, ["v3"]), (4, []), (5, []), (6, ["v4"])]:
+        page = query(db, "g1", {**request, "asOfMs": at})
+        assert [r.get("versionId") for r in page["rows"]] == expected
+        assert page["nextCursor"] is None
+        assert page["missingCount"] == 1 - len(expected)
+    assert query(db, "g1", {**request, "asOfMs": 4, "toMs": 2})["rows"] == []
+    assert len(query(db, "g1", {"query": "members", "asOfMs": 4})["rows"]) == 1
+    assert len(query(db, "g1", {"query": "members"})["rows"]) == 5
+
+
 def test_daily_conflict_checked_after_visibility_before_pagination():
     db = _db()
     for key, volume, available in [("1", 100, 2), ("2", 100, 2), ("3", 101, 3)]:
@@ -62,6 +84,22 @@ def test_daily_observations_respect_partition_market_and_verification():
         db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','daily',?,'2025-01',?,?)",
                    (market, key, json.dumps(row)))
     assert sorted(r["close"] for r in query(db, "g1", {"query": "daily"})["rows"]) == [10, 25]
+
+
+def test_financial_conflicts_use_all_frozen_regions_before_filtering_without_spreading_to_equal_values():
+    db = _db()
+    for market, run, stamp, value, verified in [
+        ("US", "a", 3, "100", True), ("US", "a", 4, "100", True), ("HK", "b", 4, "110", False),
+    ]:
+        row = {"symbol": "XYZ", "identity": "assets", "observedAt": stamp, "runId": run,
+               "value": value, "verified": verified, "conflicted": not verified,
+               "availableAt": stamp if verified else None}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','financials',?,'2025-01',?,?)",
+                   (market, run + str(stamp), json.dumps(row)))
+    request = {"query": "financials", "market": "US", "symbols": ["XYZ"]}
+    for cutoff in (3, 4):
+        rows = query(db, "g1", {**request, "asOfMs": cutoff})["rows"]
+        assert [(r["observedAt"], r["value"]) for r in rows] == [(3, "100")]
 
 
 def test_four_queries_respect_evidence():
@@ -163,3 +201,46 @@ def test_empty_expiry_marks_absent_contracts_without_exposing_a_placeholder():
     assert current["rows"] == []
     assert current["missingCount"] == 2
     assert "missing-option-contracts" in current["gaps"]
+
+
+def test_cursor_rejects_same_generation_in_another_library():
+    request = {"query": "options", "limit": 1}
+    cursor = query(_db(), "g1", request)["nextCursor"]
+    other = _db()
+    other.execute("UPDATE yahoo_inputs SET library_id='another'")
+    with pytest.raises(ValueError, match="cursor"):
+        query(other, "g1", {**request, "cursor": cursor})
+
+
+def test_unpublished_latest_has_no_rows_or_cursor():
+    db = _db()
+    db.execute("DELETE FROM yahoo_generations")
+    result = query(db, "latest", {"query": "daily", "requireLatest": True, "expectedCount": 2})
+    assert result["state"] == result["latestState"] == "not_ready"
+    assert result["missingCount"] == 2
+    assert result["rows"] == [] and result["nextCursor"] is None
+    with pytest.raises(ValueError, match="generation not found"):
+        query(db, "unknown", {"query": "daily"})
+
+
+def test_sqlite_asof_rejects_future_bar_and_respects_empty_directory():
+    db = _db()
+    db.execute("""UPDATE yahoo_partition_rows SET row_json=json_set(row_json,'$.timestampMs',3)
+                  WHERE dataset='daily'""")
+    db.execute("""INSERT INTO yahoo_partition_rows VALUES ('g1','members','US','all','empty',
+               '{"completeUniverse":true,"versionId":"v2","observedAt":2,"availableAt":2}')""")
+    assert not query(db, "g1", {"query": "daily", "asOfMs": 2})["rows"]
+    assert not query(db, "g1", {"query": "members", "symbols": ["A"], "asOfMs": 2})["rows"]
+    assert len(query(db, "g1", {"query": "members"})["rows"]) == 1
+
+
+def test_sqlite_numeric_revision_precedence_with_delayed_availability():
+    db = _db()
+    for observed, available, revision in [(1, 3, "r10"), (2, 2, "r2"), (4, 4, "other1")]:
+        row = {"symbol": "X", "identity": "assets", "revision": revision, "value": str(observed),
+               "verified": True, "observedAt": observed, "availableAt": available}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','financials','US','all',?,?)",
+                   (revision, json.dumps(row)))
+    for cutoff, expected in [(2, "r2"), (3, "r10"), (4, "other1")]:
+        result = query(db, "g1", {"query": "financials", "symbols": ["X"], "asOfMs": cutoff})
+        assert [row["revision"] for row in result["rows"]] == [expected]

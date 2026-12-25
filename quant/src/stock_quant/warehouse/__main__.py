@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from .inputs import iter_rows, open_input
-from .partitions import build
+from .partitions import _warehouse_root, build
 from .queries import query
 
 
@@ -31,8 +31,8 @@ def _check(db_path: str) -> tuple[bool, dict]:
         details.update({"pyarrow": pyarrow, "duckdb": duckdb})
         if not (21 <= _version_tuple(pyarrow)[0] < 27):
             raise RuntimeError("pyarrow version must be >=21,<27")
-        if not (1 <= _version_tuple(duckdb)[0] < 2):
-            raise RuntimeError("duckdb version must be >=1,<2")
+        if not (1, 3) <= _version_tuple(duckdb) < (2,):
+            raise RuntimeError("duckdb version must be >=1.3,<2")
         if sys.version_info < (3, 12):
             raise RuntimeError("Python >=3.12 is required")
         import duckdb as duckdb_module  # noqa: F401
@@ -44,11 +44,22 @@ def _check(db_path: str) -> tuple[bool, dict]:
             conn.execute("SELECT 1").fetchone()
         finally:
             conn.close()
-        parent = Path(db_path).resolve().parent
-        with tempfile.NamedTemporaryFile(prefix=".yahoo-warehouse-check-", dir=parent, delete=True) as handle:
-            handle.write(b"ok")
-            handle.flush()
-            os.fsync(handle.fileno())
+        root = _warehouse_root(db_path)
+        # Probe the nearest existing parent for a first build. A dry run
+        # should not leave a staging tree behind.
+        devices = set()
+        for directory in (root / ".staging", root / "generations"):
+            if directory.is_symlink():
+                raise ValueError("unsafe warehouse directory")
+            while not directory.exists() and directory != directory.parent:
+                directory = directory.parent
+            devices.add(directory.stat().st_dev)
+            with tempfile.NamedTemporaryFile(prefix=".yahoo-warehouse-check-", dir=directory) as handle:
+                handle.write(b"ok")
+                handle.flush()
+                os.fsync(handle.fileno())
+        if len(devices) != 1:
+            raise ValueError("warehouse publication crosses filesystems")
         details["sqlite"] = "ro"
         details["staging"] = "same-filesystem"
         return True, details

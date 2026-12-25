@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import sqlite3
+from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -39,6 +41,9 @@ def eligible_at(row: dict, as_of_ms: int) -> int | None:
             or not all(_millis(t) for t in (close, observed, available, as_of_ms))):
         return None
     if not close <= observed <= as_of_ms or not close <= available <= as_of_ms:
+        return None
+    stamp = row.get("timestampMs")
+    if stamp is not None and (not _millis(stamp) or stamp > observed):
         return None
     revision = row.get("revisionAt")
     if revision is not None and (not _millis(revision) or revision > as_of_ms):
@@ -151,6 +156,16 @@ def daily_batch(request: StockDatasetRequest, manifest: dict, members: Iterable[
                 daily: Iterable[dict], *, excluded: int = 0) -> StockHistoryBatch:
     v6 = request.yahoo_v6
     by_symbol = _members(request, manifest, members)
+    boundaries = defaultdict(set)
+    for cut in manifest.get("universes", []):
+        visible = max(cut["observedAt"], cut["availableAt"])
+        boundaries[cut["market"]].add((visible, (cut["observedAt"], cut["versionId"])))
+    # Availability gates visibility. An older snapshot arriving late cannot
+    # supersede a newer observation or exclude its own listings.
+    timelines = {}
+    for market, cuts in boundaries.items():
+        times, ranks = zip(*sorted(cuts))
+        timelines[market] = times, list(accumulate(ranks, max))
     calendar, mappings = _calendar(request, by_symbol, manifest)
     timezone_name = calendar.shards[0].timezone if isinstance(calendar, CalendarShardManifest) else calendar.timezone
     sessions = {s.date.isoformat(): s for s in calendar.sessions}
@@ -182,6 +197,12 @@ def daily_batch(request: StockDatasetRequest, manifest: dict, members: Iterable[
             key=lambda m: (m["observedAt"], m["versionId"]), default=None,
         )
         if member is None or (member["validUntil"] is not None and close_ms >= member["validUntil"]):
+            excluded += 1
+            continue
+        # A later complete directory can remove a listing without an explicit expiry.
+        times, ranks = timelines.get(member["market"], ((), ()))
+        pos = bisect_right(times, close_ms)
+        if pos and (member["observedAt"], member["versionId"]) < ranks[pos - 1]:
             excluded += 1
             continue
         if (row.get("source") != "yahoo" or row.get("market") != member["market"]
