@@ -258,8 +258,8 @@ assert.equal(discovered[0].query.symbol, "AAPL");
 const assets = extractDiscoveryAssetUrls('<script src="/app.js"></script><script src="https://evil.example/x.js"></script>', "https://finance.yahoo.com/quote/AAPL/");
 assert.deepEqual(assets, ["https://finance.yahoo.com/app.js"]);
 const dry = planYahooFull({ symbols: ["AAPL"], regions: ["US"], includeDiscovery: true }, Date.UTC(2026, 11, 23));
-assert.equal(dry.knownRequests, 257);
-assert.equal(dry.byDataset.statements, 21);
+assert.equal(dry.knownRequests, 258);
+assert.equal(dry.byDataset.statements, 22);
 
 const tempDir2 = mkdtempSync(resolve(tmpdir(), "yahoo-full-runner-"));
 const dbPath2 = resolve(tempDir2, "runner.db");
@@ -287,9 +287,9 @@ const fakeFullFetch: any = async (url: string, init: any = {}) => {
   if (u.pathname.includes("/v7/finance/options/AAPL")) {
     const date = u.searchParams.get("date");
     if (!date) {
-      return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, 1702592000], options: [{ expirationDate: 1700000000, calls: [{ contractSymbol: "AAPL231114C00042000", expiration: 1700000000 }], puts: [] }], underlyingSymbol: "AAPL" }] } }));
+      return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, 1702592000], options: [{ expirationDate: 1700000000, calls: [{ contractSymbol: "AAPL231114C00042000", strike: 42, expiration: 1700000000 }], puts: [] }], underlyingSymbol: "AAPL" }] } }));
     }
-    return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, Number(date)], options: [{ expirationDate: Number(date), calls: [{ contractSymbol: "AAPL231214C00042000", expiration: Number(date) }], puts: [] }], underlyingSymbol: "AAPL" }] }, n: ++seq }));
+    return response(JSON.stringify({ optionChain: { result: [{ expirationDates: [1700000000, Number(date)], options: [{ expirationDate: Number(date), calls: [{ contractSymbol: "AAPL231214C00042000", strike: 42, expiration: Number(date) }], puts: [] }], underlyingSymbol: "AAPL" }] }, n: ++seq }));
   }
   if (u.pathname.startsWith("/v1/finance/screener")) {
     let offset = 0;
@@ -305,8 +305,16 @@ const fakeFullFetch: any = async (url: string, init: any = {}) => {
       tag = String(u.searchParams.get("scrIds") ?? tag);
     }
     const n = Math.max(0, Math.min(pageSize, 623 - offset));
-    const quotes = Array.from({ length: n }, (_, i) => ({ symbol: `S${offset + i}`, idx: ++seq }));
-    return response(JSON.stringify({ finance: { result: [{ total: 623, start: offset, count: n, quotes }] }, tag, offset }));
+    const rawCriteria = {
+      quoteType: "EQUITY", sortField: "ticker", sortType: "DESC",
+      query: { operator: "and", operands: [{ operator: "eq", operands: ["region", "us"] }] },
+    };
+    const quotes = Array.from({ length: n }, (_, i) => ({
+      symbol: `S${String(623 - offset - i).padStart(3, "0")}`, region: "US", exchange: "NMS", quoteType: "EQUITY", idx: ++seq,
+    }));
+    return response(JSON.stringify({ finance: { result: [{
+      total: 623, start: offset, count: n, quotes, rawCriteria, snapshotId: "us-equities-v1",
+    }] }, tag, offset }));
   }
   if (u.pathname === "/v1/finance/search") {
     const start = Number(u.searchParams.get("start") ?? 0);
@@ -442,10 +450,10 @@ agent.get("https://query1.finance.yahoo.com").intercept({
     responseOptions: { headers: { "content-type": "application/json" } },
   };
 }).persist();
-const yahooLegacy = await import("../src/providers/yahoo.js");
+const canary = await import("./yahoo-canary-client.js");
 const from = "2026-12-01";
 const to = "2026-12-15";
-const intraday = await yahooLegacy.fetchYahooIntradayBars("AAPL", "1m", from, to);
+const intraday = await canary.fetchYahooIntradayBars("AAPL", "1m", from, to);
 assert.ok(seenIntradayWindows.length >= 2, `expected multiple windows, got ${seenIntradayWindows.length}`);
 assert.equal(Number(seenIntradayWindows[1].p1), Number(seenIntradayWindows[0].p2) - 86400, "retain a day of volume context");
 assert.equal(intraday.some((b) => b.close === 3), false, "out-of-window appended bar must be filtered");

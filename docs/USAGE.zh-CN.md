@@ -68,7 +68,7 @@ yahoo-stock-mcp server
 
 ## Yahoo 激进全覆盖
 
-`all` 模式是持久化、可续跑的全量采集引擎。它同时保存脱敏原文和无损 JSON Pointer 叶子索引，新出现的深层字段不需要先写解析器就能查询。
+`all` 模式是持久化、可续跑的全量采集引擎。它把脱敏原文保存为内容寻址 gzip 对象，读取时重建无损 JSON Pointer 叶子，并在 SQLite 中保存清单、预算和标准投影。新出现的深层字段不需要先写解析器就能查询。
 
 ```bash
 # 只生成计划，不联网也不写数据库
@@ -85,17 +85,88 @@ yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
 # 显式遍历市场范围（所有发现的标的进入可续跑 Yahoo 队列）
 yahoo-stock-mcp sync --yahoo all --universe US,HK
 
-# 仍保留旧的轻量路径
+# 选择 V6 轻量采集范围
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模式，直到显式切回 `--yahoo compact`。首次登记新标的并写入常规查询表，请使用上面的 compact 命令。已登记标的在无预算的 CLI 全量归档结束后还会调用原同步流程，更新 Investing、常规表和同步状态。指定预算或处于暂停状态时跳过该步骤。MCP 的 `sync_yahoo` 只写归档，常规同步仍用 `sync_stock`。
+CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的范围。单标的和批量同步都可以用 `--yahoo compact` 选择 V6 轻量范围，包括报价、公司概况、日线、按需指定的分钟线、核心财报、期权首个响应和首批新闻。轻量任务不追踪其他到期日和新闻分页。Yahoo 响应统一先归档、校验，再投影到常规查询表，可直接登记新标的。
 
-`--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的 all 任务，不能和 `--resume` 同用。显式参数优先于清单值。
+两种范围都支持预演、预算和恢复。批量任务共享预算。指定预算或任务暂停时跳过 Investing 刷新。MCP 的 `sync_yahoo` 默认写归档，清单可显式请求标准投影或分析仓库。常规同步使用 `sync_stock`。
 
-请求和字节上限按整次运行累计。鉴权和重试计入请求数，单个响应放不下时暂停，增加预算后重新获取。HTTP 429 会返回 `retryAt`，到期后用原 ID 续跑。MCP 每次分配 20 秒，超时保留待办。单只股票也会触发所在市场的筛选，叶子索引可能占用数 GB。只有 `--universe` 会进一步逐股采集，建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
+`--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的任务，不能和 `--resume` 同用。显式参数优先于清单值。
 
-退出码 `0` 表示全部任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+请求和字节上限按整次运行累计，预算账本同时记录 UTC 日与市场维度；可选的 `global`、`global:day:<UTC日期>`、`market:<地区>` 和 `market:<地区>:day:<UTC日期>` 限额会与运行剩余额度取最小值。鉴权、重试、跳转和推送握手均计入请求数；响应超出归档上限时暂停且不提交半个正文。HTTP 429 按主机隔离，其他 Yahoo 主机可以继续，同一主机在 `retryAt` 后续跑。MCP 每次分配 20 秒，超时保留待办。单个标的范围不会注入市场级筛选。永久叶子表已退役，相同正文共享一个压缩对象，只有 `--universe` 会把发现成员进一步展开为逐股任务。建议先设置预算。筛选总数漂移时整组重试一次，仍不一致则报告失败。
+
+退出码 `0` 表示全部必需任务完成，`2` 表示存在上游限制、无有效数据或可恢复的暂停，`1` 表示存在真实失败或待办阻塞。MCP 通过 `sync_yahoo`、`probe_yahoo`、`get_yahoo_coverage`、`get_yahoo_history`、`get_yahoo_payload`、`get_yahoo_series`、`get_yahoo_analytics`、`get_yahoo_catalog` 提供相同状态和无损读取。新采集的历史数据 `pointInTimeSafe=false`，不会自动进入 Alpha。
+
+### v6 归档、作用域与可选分析
+
+显式列出的每个标的、市场、标的池、榜单、查询、行业、板块或探测都成为独立必需范围运行。`--market US,HK` 只采集市场范围，不展开成员。清单可以请求 `outputs: ["archive"]`、`["standard"]` 或 `["analytics"]`；标准投影从已归档对象重建，不发起第二次 Yahoo 请求；分析请求在第一次 HTTP 前预检依赖。MCP 每片 20 秒后持久化暂停。共享取数工作绑定冻结快照、范围、语言、地区、数据集、规则版本、规范请求和固定时间窗，只在 5 分钟新鲜度内复用，实时推送不复用。冻结输入同时绑定成员版本和按范围水位，增量仓库代次会继承未受影响的父代分区。
+
+新库先运行 `db:init`，已有 v6 库运行 `db:migrate`。组合运行的各个范围共享请求和归档字节上限。使用组合 ID 恢复整组任务，增加上限时传入新的累计值。前台调度会保存运行 ID 和下次执行时间。达到预算后停止，遇到限流按主机等待。请求在取得响应前失败且仍可重试时，调度器保留原运行 ID 和已消耗的预算。到达 `retryAt` 后用同一份清单再次运行，只补采未完成的任务。使用 `--cycles 1` 可只运行一次。订阅窗口结束后，即使还剩调度轮次，也需要显式发起下一次订阅。
+
+使用同一份清单和预算运行 `schedule --dry-run` 可预览初始范围，不联网、不写库。预估数按逻辑任务统计，认证和重定向会额外消耗请求额度。包括财报日历在内的分页、历史回填、期权到期日和成员扩展都可能使请求上限未知。调度报价时会在预算内查询交易时段。目录每日复核，只有取得市场匹配、带明确时区偏移的交易时段才触发收盘刷新。财报披露或模板变化会触发财报检查，另有每周巡检。短窗口数据在已观测交易时段内每 5 分钟刷新，其他时间每 6 小时刷新。
+
+下载、推测的 6M 和 9M、额外 trailing 键及未验证动态路径默认作为诊断项，已知限制会保留在覆盖报告中。显式指定对应数据集后转为必需项。传输失败和完整性错误仍会阻止成功。
+
+`sync_stock` 按已解析的标的身份投影 Yahoo 归档，然后独立刷新 Investing。只有 Yahoo 采集、标准投影和 Investing 都成功，才会更新全量同步成功时间。暂停时把返回的 `resumeId` 传给 `sync_yahoo.resume`。从 `get_yahoo_analytics` 直接启动的构建可以在两次调用之间继续运行，恢复时沿用原 `inputId`，并将返回的作业 `id` 作为 `jobId`。已经提交的作业即使移除可选运行环境也能查询原结果。
+
+已有 v6 库先执行 `db:migrate` 应用到 0033。归档未变化时，CLI 可离线重试失败的本地投影。报价、K 线与期权写入按观测时间排序，避免重放旧响应覆盖较新的数据。迁移前的 K 线和期权不推算观测时间。0032 会把 Yahoo 分钟线时间统一为 UTC 秒级格式，使区间查询可读。相同时刻已有标准格式的行时保留该行。
+
+0033 让新建的纯报价任务共享相同版本的冻结字段目录，并省去财报探测计划。历史任务仍可通过各自的 `runId` 查询字段。同步状态和完成记录一起提交。如果本地提交失败，恢复时复用已保存的 Investing 结果。
+
+在 `get_quote` 中，已有市场时间的成交价不会被更早或缺少市场时间的报价覆盖。有成交价时，`quote` 中的 `runId`、`captureId`、`observedAt` 和 `marketTime` 对应该笔成交。买价和卖价分别通过 `bidEvidence` 和 `askEvidence` 标明来源。若币种更正后旧报价失效，原响应仍保留在归档中，当前价格留空，直到收到币种匹配的成交价。
+
+清单中显式指定的每个数据集都要在选定范围、深度和时间窗口内可执行。若指定深度，期权至少需要第 3 层。推送需要指定 `streamSeconds`。预演执行相同的校验。Yahoo 合约代码使用 `BRKB` 时，标的身份仍保留为 `BRK-B`。
+
+财报回放会重新检查冲突。同一标准字段存在多个币种或口径时，采用最新可信观测，同一时刻优先采用 reported。已发布的 Yahoo 值失去可信证据时，恢复上一条可信投影。没有可恢复的版本时撤下该值。
+
+v5 离线导入会跟随符号链接读取实际数据库和 WAL。主文件有多个硬链接时，预演和导入均会拒绝，避免漏读其他文件名对应的 WAL。请使用独立的一致性 SQLite 快照。
+
+Yahoo v6 的 Alpha 数据默认使用 `availability_policy=observed`。只有开启探索模式并显式选择 `modeled_bar_end_plus_delay` 才使用 5 分钟推算延迟。缺少可信修订证据的历史观测仍会被严格查询排除。
+
+`get_yahoo_history` 按解压后字节数限制每次扫描，`scanBytes` 是软上限。最多 4 KiB 的小对象可一次读取，大对象可能需要多次扫描才返回第一行。即使返回空页，只要有 `nextCursor` 就应保持查询条件并传入 `cursor` 继续。
+
+```bash
+# 显式市场与范围组合
+yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
+yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
+
+# 显式预算的前台调度；server 启动不会自动派工
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --dry-run
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
+
+# 只读市场诊断，不写业务快照、不改变预算
+yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
+
+# v5 离线导入与校验后备份恢复
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
+yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
+yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored
+
+# 可选分析仓库（Python >=3.12、pyarrow、duckdb）
+yahoo-stock-mcp analytics check
+yahoo-stock-mcp analytics build --input-id <inputId> --job-id <可选续跑ID>
+yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
+```
+
+开启 `requireLatest` 后，若请求代次落后或仍有待发布数据，查询会返回 `state: "not_ready"` 和空结果。即使尚未冻结输入，已提交且未被发布代覆盖的相关采集也会计入 `pendingCommits`。其他市场的同一财报出现冲突时，已发布且仍被视为可信的受影响记录也会计入待处理数。关闭该选项可继续读取固定旧代。按 `asOfMs` 查询成员时，先选取当时可见的最新成员版本，再检查有效期。
+
+重复使用已提交的 `--job-id` 会直接返回原结果，无需启动 Python。新作业可在中断后续跑。
+
+基础 npm 安装仍不依赖 Python。显式请求 `outputs:["analytics"]` 而分析运行环境不可用时，会在联网前失败。已发布的 Parquet 代不可变，查询会拒绝缺失、被篡改或跨库的清单。SQLite 与 Parquet 研究读取使用同一套证据规则，缺少或冲突的可用时间证据会被排除。
+
+### 在源码目录验收本地归档
+
+使用独立的 v5 快照、新导入目录和归档外的新报告文件。验收器拒绝覆盖已有文件。
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-import --packed --output ./audit.json
+```
+
+导入验收以源库主文件大小核对 25% 存储目标。使用 `--db` 验收时通过 `--baseline-bytes` 传入原始大小，未提供基准则空间结果为未验证。验收器核对捕获和对象的关联，并按写入回执和观测时间比对日线与分钟线收盘价。`--packed` 额外通过本地 npm 包启动 stdio 回放。单独执行 `--live` 只核对三个市场的对照请求，不能证明目录全覆盖。
 
 ### 模板目录与历史回填
 
@@ -117,7 +188,7 @@ yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
 
 清单的 `fullHistory` 可覆盖上述回填默认值。各非 TTM 财报序列以当页最早新增记录日期的前一秒为下次截止时间，截止时间相同的键合批请求。没有更早记录的键停止回填。无效观测会标记为受限，不能据此确认历史边界。股本直接按时间戳配对，TTM 单独保留。请求预算包含历史任务。离线 dry-run 展示内置计划，实际请求数还取决于以往探测、发现、重试及回填。禁用发现可用 `"includeDiscovery":false`，仍可使用目录快照。
 
-MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`。用返回的 runId 调用 `get_yahoo_series`，例如 `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`。支持 `fields`（目录及口径）、`templates`（来源、摘要与变动）、`capabilities`（标的逐键状态）、`observations`（数值与采集出处）。使用 `nextOffset` 作为下页 `offset`，每页最多 500 行。稳定分页请在任务完成后读取。
+MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`。用返回的 runId 调用 `get_yahoo_series`，例如 `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`。支持 `fields`（目录及口径）、`templates`（来源、摘要与变动）、`capabilities`（标的逐键状态）、`observations`（数值与采集出处）。每页最多 500 行。将 `nextCursor` 作为下一页的 `cursor`，保持视图和过滤条件不变，即使运行仍在写入也能读取同一快照。
 
 `EQT07` 对应总营收，`EQ2CG` 是补充披露。保留 reported 与 restated 及币种，存在冲突时返回多条并标记 conflict。模板名称或单位冲突时 canonical 留空。期间末日期与抓取时间均不能证明当时已披露。标准化扩展数据保存在独立归档，供 MCP 查询，不自动写入 Alpha。
 
@@ -133,6 +204,9 @@ Commands:
   db:init               创建本地 SQLite 数据库并应用全部迁移
   db:migrate            对已有数据库执行尚未应用的迁移
   sync                  从 Yahoo Finance / Investing.com 拉取股票数据到 SQLite
+  schedule              运行显式预算的前台 Yahoo 调度切片
+  probe                 运行只读 Yahoo 市场诊断
+  analytics             检查、构建或查询可选版本化分析仓库
   version               打印版本号
   help [command]        查看总帮助或某个命令的帮助
 
@@ -221,6 +295,10 @@ Investing GraphQL transport 对 HTTP / HTTPS 正向代理都使用 CONNECT 隧�
 | `YAHOO_STOCK_MCP_BARS_START_DATE` | 2000-01-01 | 全量同步起点 |
 | `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` | yahoo | 两家都有值时以谁为准（yahoo/investing），另一家只补主源缺失的数据 |
 | `YAHOO_STOCK_MCP_NEWS_COUNT` | 20 | 每次抓取的新闻条数 |
+| `YAHOO_STOCK_MCP_OBJECT_ROOT` | `<sqlite>-objects` | 内容寻址的脱敏 gzip 对象目录 |
+| `YAHOO_STOCK_MCP_WAREHOUSE_ROOT` | `<sqlite>-warehouse` | 可选不可变 Parquet 分析仓库目录 |
+| `YAHOO_STOCK_MCP_PYTHON` | 本地 `.venv` 或 `python3` | 可选分析 worker 使用的 Python 解释器 |
+| `QUANT_ENABLED` | 未设置 | 设为 `1` 时注册 Quant MCP 工具 |
 
 
 ## 从 v0.4.0 升级

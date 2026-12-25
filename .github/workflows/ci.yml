@@ -15,14 +15,18 @@ concurrency:
 
 jobs:
   node:
-    name: Node runtime
+    name: Node ${{ matrix.node }} runtime
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ github.event_name == 'push' && 24 || 22 }}
+          node-version: ${{ matrix.node }}
           cache: npm
 
       # SQLite is the only backend and is created on demand by the tests.

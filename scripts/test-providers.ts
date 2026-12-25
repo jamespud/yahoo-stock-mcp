@@ -27,11 +27,13 @@ import {
 import {
   buildYahooFundamentalsUrl,
   buildYahooNewsUrl,
+  requireYahooCoreStatements,
+} from "./yahoo-canary-client.js";
+import {
   classifyYahooFinancialStatement,
   extractRatiosFromSummary,
   YAHOO_SUMMARY_MODULES,
   parseYahooFundamentalsResponse,
-  requireYahooCoreStatements,
   extractCalendarEvents,
   extractDividendsFromSummary,
   extractInstitutionalHolders,

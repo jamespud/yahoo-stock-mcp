@@ -104,16 +104,35 @@ class DatasetManifest(StrictModel):
         return self
 
 
-class StockDatasetRequest(StrictModel):
+class YahooV6Request(StrictModel):
+    reader: Literal["sqlite", "warehouse"] = "warehouse"
+    version_id: Identifier
+    as_of_ms: int = Field(ge=0, strict=True)
+    exploratory: bool = Field(default=False, strict=True)
+
+    @field_validator("version_id")
+    @classmethod
+    def pinned_version(cls, value: str) -> str:
+        if not value.strip() or value != value.strip() or value.lower() == "latest":
+            raise ValueError("Yahoo v6 requires a pinned version_id")
+        return value
+
+
+def default_stock_availability(data: dict[str, Any]) -> Literal["observed", "modeled_bar_end_plus_delay"]:
+    return "observed" if data.get("yahoo_v6") is not None else "modeled_bar_end_plus_delay"
+
+
+class StockDatasetInput(StrictModel):
+    """Preparation jobs and direct readers must resolve the same Yahoo time policy."""
+
     source: Identifier = "yahoo"
     symbols: list[Identifier] = Field(min_length=1, max_length=1000)
     start: AwareDatetime
     end: AwareDatetime
     price_basis: PriceBasis = "price_basis_unverified"
     calendar_version: Identifier = "caller-supplied"
-    universe_definition: dict[str, Any] = Field(default_factory=dict)
-    availability_policy: AvailabilityPolicy = "modeled_bar_end_plus_delay"
-    adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
+    yahoo_v6: YahooV6Request | None = None
+    availability_policy: AvailabilityPolicy = Field(default_factory=default_stock_availability)
 
     @field_validator("symbols")
     @classmethod
@@ -129,7 +148,19 @@ class StockDatasetRequest(StrictModel):
     def period(self):
         if self.start >= self.end:
             raise ValueError("start must be before end")
+        if self.yahoo_v6 is not None:
+            if self.source != "yahoo":
+                raise ValueError("yahoo_v6 requires source=yahoo")
+            if self.availability_policy != "observed" and not (
+                self.yahoo_v6.exploratory and self.availability_policy == "modeled_bar_end_plus_delay"
+            ):
+                raise ValueError("Yahoo v6 requires observed availability outside explicit exploration")
         return self
+
+
+class StockDatasetRequest(StockDatasetInput):
+    universe_definition: dict[str, Any] = Field(default_factory=dict)
+    adjustment: Literal["raw", "split", "total_return", "unknown"] = "unknown"
 
 
 class OptionDatasetRequest(StrictModel):

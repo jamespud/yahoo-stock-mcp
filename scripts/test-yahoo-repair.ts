@@ -27,6 +27,11 @@ const now = Date.UTC(2026, 11, 24);
 const catalog = buildCatalogTasks({ symbols: ["AAPL"], regions: ["US"] }, now);
 const task = (dataset: string) => catalog.find((t) => t.dataset === dataset)!;
 const custom = catalog.find((t) => t.dataset === "screener" && t.request.method === "POST")!;
+const regionalRule = {
+  quoteType: "EQUITY", sortField: "ticker", sortType: "DESC",
+  query: { operator: "and", operands: [{ operator: "eq", operands: ["region", "us"] }] },
+};
+const regionalEquity = (symbol: string) => ({ symbol, region: "US", exchange: "NMS", quoteType: "EQUITY" });
 const series = (type: string) =>
   makeTask({ ...task("statements"), request: { ...task("statements").request, query: { type } } });
 const transport = (cb: (url: URL, body: any) => any) =>
@@ -74,6 +79,8 @@ test("429 retains work and retry deadline", async () => {
     }),
   });
   assert.equal(later.requestsUsed, r.requestsUsed);
+  const { sqliteDatabase } = await import("../src/storage/sqlite.js");
+  (await sqliteDatabase()).prepare("DELETE FROM yahoo_host_retry_at").run();
 });
 test("cookie and crumb consume the last two slots without losing quote", async () => {
   const r = await run([task("quote")], () => ({}), { symbols: ["AAPL"], maxRequests: 2 });
@@ -94,7 +101,7 @@ test("reject empty, wrong expiry and missing revenue", async () => {
               underlyingSymbol: "AAPL",
               expirationDates: [10, 20],
               options: [
-                { expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10 }], puts: [] },
+                { expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10, strike: 42 }], puts: [] },
               ],
             },
           ],
@@ -120,7 +127,9 @@ test("short pages use actual rows not requested count, clamped repeats fail clos
           {
             total: 2,
             start: repeat ? 0 : body.offset,
-            quotes: [{ symbol: repeat ? "A" : "S" + body.offset, price: body.offset }],
+            rawCriteria: regionalRule,
+            snapshotId: "short-pages",
+            quotes: [{ ...regionalEquity(repeat ? "A" : body.offset ? "AAPL" : "MSFT"), price: body.offset }],
           },
         ],
       },
@@ -340,12 +349,22 @@ test("screener drift triggers a fresh snapshot without mixing the old generation
     if (!body.offset) generation++;
     const total = generation === 1 && !body.offset ? 3 : 2;
     return {
-      finance: { result: [{ start: body.offset, total, quotes: [{ symbol: generation + "-" + body.offset }] }] },
+      finance: { result: [{
+        start: body.offset, total, rawCriteria: regionalRule, snapshotId: "round-" + generation,
+        quotes: [regionalEquity(generation === 1 ? "NVDA" : body.offset ? "AAPL" : "MSFT")],
+      }] },
     };
   });
   assert.equal(result.status, "success");
   assert.equal(generation, 2);
   assert.equal(result.captures, 4);
+  const { sqliteDatabase } = await import("../src/storage/sqlite.js");
+  const db = await sqliteDatabase();
+  const members = db.prepare(
+    `SELECT m.symbol, m.exchange, v.member_complete FROM yahoo_members m
+     JOIN yahoo_member_versions v ON v.id=m.version_id WHERE v.run_id=? ORDER BY m.symbol`
+  ).all(result.runId);
+  assert.deepEqual(members.map((m: any) => [m.symbol,m.exchange,m.member_complete]), [["AAPL","NMS",1],["MSFT","NMS",1]]);
 });
 test("official screener redirect remains readable, consent scripts are never requested", async () => {
   const seed = catalog.find((t) => t.variant === "seed:3")!;
@@ -433,7 +452,7 @@ test("option contract date and direction agree with its chain", async () => {
           {
             underlyingSymbol: "AAPL",
             expirationDates: [10],
-            options: [{ expirationDate: 10, calls: [{ contractSymbol: id, expiration: 10 }], puts: [] }],
+            options: [{ expirationDate: 10, calls: [{ contractSymbol: id, expiration: 10, strike: 42 }], puts: [] }],
           },
         ],
       },
@@ -513,7 +532,10 @@ test("statement-only verification also requires quarterly revenue for other comp
 test("universe expansion uses the complete membership after a page boundary restart", async () => {
   const regional = makeTask({ ...custom, scopeKey: "universe:US" });
   const response = (_: URL, body: any) => ({
-    finance: { result: [{ start: body.offset, total: 2, quotes: [{ symbol: body.offset ? "BBB" : "AAA" }] }] },
+    finance: { result: [{
+      start: body.offset, total: 2, rawCriteria: regionalRule, snapshotId: "universe-v1",
+      quotes: [regionalEquity(body.offset ? "AAA" : "BBB")],
+    }] },
   });
   const first = await run([regional], response, { universe: ["US"], maxRequests: 3, includeDiscovery: false });
   assert.equal(first.status, "paused");
@@ -557,4 +579,59 @@ test("empty root search is limited but a continuation may finish empty", async (
   assert.equal(empty.status,"limited");
   const ok=await run([task("search")],u=>Number(u.searchParams.get("start"))===0?{quotes:[{symbol:"JPM"}]}:{quotes:[]});
   assert.equal(ok.status,"success");
+});
+
+// Keep these cases aligned with test_option_contract_identity_and_strike in the warehouse.
+for (const [contractSymbol, strike, valid] of [
+  ["AAPL250117C00010000", 10, true],
+  ["AAPL250117C00010001", 10.001, true],
+  ["MSFT250117C00010000 ", 10, false],
+  ["AAPL250117C00010000 ", 10, false],
+  ["AAPL250117C00010000", 777, false],
+  ["AAPL250117C00010000", 10.0001, false],
+  ["AAPL250117C00000000", 0, false],
+  ["AAPL250117C00010000", -10, false],
+  ["AAPL250117C00010000", "10", false],
+  ["AAPL250117C00010000", undefined, false],
+] as const) {
+  const expiration = 1737072000;
+  const body = { optionChain: { result: [{
+    underlyingSymbol: "AAPL", expirationDates: [expiration],
+    options: [{ expirationDate: expiration, calls: [{ contractSymbol, expiration, strike }], puts: [] }],
+  }] } };
+  const label = JSON.stringify([contractSymbol, strike]);
+  test("option collection checks OCC identity and strike " + label, async () => {
+    const r = await run([task("options")], () => body);
+    assert.equal(r.tasks[valid ? "complete" : "failed"], 1);
+  });
+  test("offline option verification checks OCC identity and strike " + label, () => {
+    const audit = businessAudit({ symbols: ["AAPL"], includeDiscovery: false }, now, [], []);
+    const issues: string[] = [];
+    audit.observe({ scope_key: "symbol:AAPL", dataset: "options", status: "complete", terminal: "complete", variant: "root" },
+      { http_status: 200, variant: "root", query_json: "{}", body_text: JSON.stringify(body) },
+      issue => issues.push(issue));
+    assert.equal(issues.length, valid ? 0 : 1);
+  });
+}
+
+test("offline option verification rejects foreign contract roots even in previously completed captures", () => {
+  const audit = businessAudit({ symbols: ["AAPL"], includeDiscovery: false }, now, [], []);
+  const issues: string[] = [];
+  audit.observe({ scope_key: "symbol:AAPL", dataset: "options", status: "complete", terminal: "complete", variant: "root" },
+    { http_status: 200, variant: "root", query_json: "{}", body_text: JSON.stringify({ optionChain: { result: [{
+      underlyingSymbol: "AAPL", expirationDates: [10],
+      options: [{ expirationDate: 10, calls: [{ contractSymbol: "MSFT700101C00042000", expiration: 10, strike: 42 }], puts: [] }],
+    }] } }) }, issue => issues.push(issue));
+  assert.ok(issues.some(issue => /contract/i.test(issue)));
+});
+
+test("option response must identify one underlying consistently including its embedded quote", async () => {
+  const chain = {
+    underlyingSymbol: "AAPL", expirationDates: [10],
+    options: [{ expirationDate: 10, calls: [{ contractSymbol: "AAPL700101C00042000", expiration: 10, strike: 42 }], puts: [] }],
+  };
+  for (const result of [[{ ...chain, quote: { symbol: "MSFT" } }], [chain, { ...chain, underlyingSymbol: "MSFT" }]]) {
+    const r = await run([task("options")], () => ({ optionChain: { result } }));
+    assert.equal(r.tasks.failed, 1);
+  }
 });

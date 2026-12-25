@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { YAHOO_ALL_FINANCIAL_KEYS, YAHOO_SERIES_SPECS } from "../src/providers/yahoo-financial-catalog.js";
 import { readObservations, seriesIdentity } from "../src/providers/yahoo-observations.js";
+import { needsSeriesPlan } from "../src/providers/yahoo-catalog.js";
 import { seedCatalog } from "../src/providers/yahoo-series.js";
 import type { connectArchive } from "./yahoo-verifier-archive.js";
 
@@ -10,6 +11,7 @@ const pair = (symbol: string, key: string) => JSON.stringify([symbol, key]);
 const staticKeys = new Set<string>(YAHOO_ALL_FINANCIAL_KEYS);
 
 export function seriesAudit(db: any, runId: string, manifest: any, tasks: any[], blockers: string[]) {
+  const run = db.prepare("SELECT * FROM yahoo_runs WHERE id=?").get(runId);
   const fields = new Map<string, any>();
   const ambiguous = new Set<string>();
   for (const f of db
@@ -17,7 +19,7 @@ export function seriesAudit(db: any, runId: string, manifest: any, tasks: any[],
       `SELECT r.*,m.canonical,m.ambiguous FROM yahoo_field_registry r
       LEFT JOIN yahoo_field_mappings m USING(run_id,series_key) WHERE r.run_id=? ORDER BY series_key`,
     )
-    .iterate(runId)) {
+    .iterate(run.field_source ?? runId)) {
     if (![0, 1].includes(f.ambiguous) || (f.ambiguous && f.canonical != null))
       blockers.push("invalid registry mapping " + f.series_key);
     if (f.ambiguous) ambiguous.add(f.series_key);
@@ -238,6 +240,7 @@ export function seriesAudit(db: any, runId: string, manifest: any, tasks: any[],
 
   async function finish(mcp: Archive) {
     for (const symbol of scopes) {
+      if (!needsSeriesPlan(manifest) && !plan.has(symbol) && !requested.has(symbol)) continue;
       const due = new Set(plan.get(symbol));
       const actual = requested.get(symbol) ?? new Set<string>();
       for (const [key, f] of fields) {

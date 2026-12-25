@@ -1,12 +1,8 @@
-/**
- * C5b-1b: `sync_state` transitions and the three sync entry points on SQLite.
- */
-import { useMockAgent } from "./offline-providers.js";
+/** Stock sync outcomes must never write Yahoo cursors. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { MockAgent } from "undici";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 
@@ -19,8 +15,7 @@ setup.close();
 process.env.YAHOO_STOCK_MCP_STORAGE_BACKEND = "sqlite";
 process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
 
-const { runWithInvestingRequestHandler } = await import("../src/providers/investing.js");
-const { persistSyncState, syncAll, syncOne, syncSectors } = await import("../src/services/sync.service.js");
+const { recordStockOutcome, syncInvesting, syncSectors } = await import("../src/services/sync.service.js");
 const { closeStorageBackend, sqliteDatabase } = await import("../src/storage/sqlite.js");
 const db = await sqliteDatabase();
 
@@ -37,67 +32,64 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 const readState = (id: number): any =>
   db.prepare("SELECT * FROM sync_state WHERE instrument_id = ?").get(id);
 
-await check("full + success records the full sync, clears the incremental time, sets quote time", async () => {
-  await persistSyncState(1, true, "success", "2026-09-11", [], true);
+await check("full + success records completion without inventing a quote or bar", async () => {
+  recordStockOutcome(db, 1, true, true, []);
   const row = readState(1);
   assert.equal(row.full_synced, 1);
   assert.ok(row.last_full_sync_at, "last_full_sync_at must be set");
   assert.equal(row.last_incremental_at, null, "a full sync must not set the incremental time");
-  assert.equal(row.last_bar_date, "2026-09-11");
-  assert.ok(row.last_quote_at, "quoteSucceeded=true must set last_quote_at");
+  assert.equal(row.last_bar_date, null);
+  assert.equal(row.last_quote_at, null);
   assert.equal(row.error_count, 0);
   assert.equal(row.last_error, null);
 });
 
 await check("full + failure keeps full_synced false and leaves the quote time unset", async () => {
-  await persistSyncState(2, true, "failed", null, ["boom", "last warning"], false);
+  recordStockOutcome(db, 2, true, false, ["boom", "last warning"]);
   const row = readState(2);
   assert.equal(row.full_synced, 0);
-  assert.equal(row.last_quote_at, null, "quoteSucceeded=false must not set last_quote_at");
+  assert.equal(row.last_quote_at, null);
   assert.equal(row.error_count, 2, "error_count follows the warning count");
   assert.equal(row.last_error, "last warning", "last_error is the final warning");
 });
 
-await check("full + partial records the bar date but stays not-fully-synced", async () => {
-  await persistSyncState(3, true, "partial", "2026-09-10", ["p"], true);
+await check("full + partial preserves projected cursors but stays not-fully-synced", async () => {
+  db.exec("INSERT INTO sync_state(instrument_id,last_bar_date,last_quote_at) VALUES(3,'2026-09-10','2026-09-10 00:00:00')");
+  recordStockOutcome(db, 3, true, false, ["p"]);
   const row = readState(3);
   assert.equal(row.full_synced, 0);
   assert.equal(row.last_bar_date, "2026-09-10");
-  assert.ok(row.last_quote_at);
+  assert.equal(row.last_quote_at, "2026-09-10 00:00:00");
   assert.equal(row.error_count, 1);
 });
 
 await check("incremental sets the incremental time and preserves the full-sync record", async () => {
-  await persistSyncState(4, true, "success", "2026-09-11", [], true);
+  recordStockOutcome(db, 4, true, true, []);
   const before = readState(4);
-  await persistSyncState(4, false, "success", "2026-09-12", [], true);
+  recordStockOutcome(db, 4, false, true, []);
   const after = readState(4);
   assert.equal(after.full_synced, 1, "an incremental sync must not clear full_synced");
   assert.equal(after.last_full_sync_at, before.last_full_sync_at, "the full-sync time is preserved");
   assert.ok(after.last_incremental_at, "last_incremental_at must be set");
-  assert.equal(after.last_bar_date, "2026-09-12");
+  assert.equal(after.last_bar_date, null);
 });
 
 await check("a failing incremental keeps the previous quote time", async () => {
-  await persistSyncState(5, true, "success", "2026-09-11", [], true);
+  recordStockOutcome(db, 5, true, true, []);
+  db.exec("UPDATE sync_state SET last_quote_at='2026-09-11 00:00:00' WHERE instrument_id=5");
   const first = readState(5);
-  await persistSyncState(5, false, "partial", "2026-09-11", ["q failed"], false);
+  recordStockOutcome(db, 5, false, false, ["q failed"]);
   const second = readState(5);
-  assert.equal(second.last_quote_at, first.last_quote_at, "quoteSucceeded=false must keep the old quote time");
+  assert.equal(second.last_quote_at, first.last_quote_at, "must keep the old quote time");
   assert.ok(second.last_incremental_at);
   assert.equal(second.error_count, 1);
 });
 
 await check("repeated identical writes are idempotent (no duplicate sync_state rows)", async () => {
-  await persistSyncState(6, false, "success", "2026-09-12", [], true);
-  await persistSyncState(6, false, "success", "2026-09-12", [], true);
+  recordStockOutcome(db, 6, false, true, []);
+  recordStockOutcome(db, 6, false, true, []);
   const rows: any[] = db.prepare("SELECT instrument_id FROM sync_state WHERE instrument_id = 6").all();
   assert.equal(rows.length, 1);
-});
-
-await check("syncAll on an empty SQLite database completes without MySQL or network", async () => {
-  const result = await syncAll({ full: false });
-  assert.equal(result.results.length, 0, "an empty database has nothing to sync");
 });
 
 await check("syncSectors on an empty SQLite database completes without MySQL or network", async () => {
@@ -105,22 +97,8 @@ await check("syncSectors on an empty SQLite database completes without MySQL or 
   assert.equal(result.sectors.length, 0);
 });
 
-await check("syncOne is no longer blocked by the migration guard", async () => {
-  const agent = new MockAgent();
-  useMockAgent(agent);
-  agent.get("https://fc.yahoo.com").intercept({ path: "/" }).reply(403, "");
-  try {
-    await assert.rejects(
-      runWithInvestingRequestHandler(
-        async () => ({ status: 403, text: "blocked" }),
-        () => syncOne("NOSUCHSYMBOL", { full: false })
-      ),
-      /unable to resolve instrument: NOSUCHSYMBOL/
-    );
-    agent.assertNoPendingInterceptors();
-  } finally {
-    await agent.close();
-  }
+await check("Investing cannot bootstrap a Yahoo instrument or call a hidden resolver", async () => {
+  await assert.rejects(syncInvesting("NOSUCHSYMBOL"), /missing projected instrument/);
 });
 
 closeStorageBackend();

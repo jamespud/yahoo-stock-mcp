@@ -27,6 +27,7 @@ from ..data.thetadata_adapter import (
 )
 from ..data.yahoo_option_import import YahooOptionChainImport
 from ..data.yahoo_stock_adapter import YahooStockAdapter
+from ..data.yahoo_warehouse_adapter import YahooWarehouseAdapter
 from ..errors import AlphaError, AlphaErrorCode
 from ..factors.ast import FactorSpec
 from ..factors.compiler import FactorCompileError, compile_factor_spec
@@ -169,12 +170,18 @@ def execute_alpha_job(store, claim: dict, checkpoint) -> bool:
                 raise AlphaError(AlphaErrorCode.RESOURCE_LIMIT_EXCEEDED, "Alpha job exceeded max_seconds")
             checkpoint(progress)
         if isinstance(request, PrepareStockDatasetJob):
-            database = os.environ.get("STOCK_MCP_DB_PATH")
+            database = os.environ.get("STOCK_MCP_DB_PATH") or os.environ.get("YAHOO_STOCK_MCP_SQLITE_PATH")
             if not database:
                 raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "STOCK_MCP_DB_PATH is not configured")
             req = StockDatasetRequest(source=request.source, symbols=request.symbols, start=request.start, end=request.end,
-                                      price_basis=request.price_basis, calendar_version=request.calendar_version)
-            manifest = prepare_stock_dataset(req, store=datasets, provider=YahooStockAdapter(database), checkpoint=bounded)
+                                      price_basis=request.price_basis, calendar_version=request.calendar_version,
+                                      yahoo_v6=request.yahoo_v6, availability_policy=request.availability_policy)
+            provider = (
+                YahooWarehouseAdapter(database)
+                if request.yahoo_v6 is not None and request.yahoo_v6.reader == "warehouse"
+                else YahooStockAdapter(database)
+            )
+            manifest = prepare_stock_dataset(req, store=datasets, provider=provider, checkpoint=bounded)
             pending.append(manifest)
             dataset = _manifest_payload(manifest)
             quality = ({"dataset_id": manifest.dataset_id, **dataset["data_quality"]}

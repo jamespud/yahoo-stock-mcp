@@ -63,12 +63,22 @@ export const labelSpec = z.object({
   horizon_days: z.number().int().min(1).max(252).optional(),
 }).strict();
 
+export const yahooV6Request = z.object({
+  reader: z.enum(["sqlite", "warehouse"]).default("warehouse"),
+  version_id: z.string().min(1).max(128),
+  as_of_ms: z.number().int().nonnegative(),
+  exploratory: z.boolean().default(false),
+}).strict();
+
 export const prepareAlphaDatasetInput = z.object({
   source: z.enum(["yahoo"]),
   symbols: z.array(z.string().min(1).max(64)).min(1).max(1000),
   period: alphaPeriod,
   price_basis: z.enum(["raw_attested", "adjusted", "split_adjusted", "total_return", "price_basis_unverified", "unknown"]),
   calendar_version: z.string().min(1).max(128).optional(),
+  yahoo_v6: yahooV6Request.optional(),
+  availability_policy: z.enum(["observed", "modeled_bar_end_plus_delay"]).optional()
+    .describe("Yahoo v6 defaults to observed. modeled_bar_end_plus_delay requires yahoo_v6.exploratory=true and enforces at least 300 seconds after close."),
 }).strict();
 
 export const captureOptionsSnapshotInput = z.object({

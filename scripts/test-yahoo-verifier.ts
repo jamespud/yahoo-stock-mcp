@@ -23,7 +23,9 @@ const base = { symbols: ["ABC", "FUND"], regions: ["US"], includeDiscovery: fals
 const first = Date.UTC(2030, 0, 18) / 1000;
 const next = first + 7 * 86400;
 // After 18 batches of 55, the first seven keys of batch 19 complete the 997 core series.
-const remainingCore = 7;
+// Batches 1–19 now contain only required keys. Retain seven results in
+// the first speculative batch and individually probe the omitted 48.
+const retainedProbes = 7;
 
 function response(t: YahooTask, fault: string) {
   const symbol = t.scopeKey.slice(7);
@@ -65,8 +67,8 @@ function response(t: YahooTask, fault: string) {
       const date = q.date && fault !== "expiry" ? next : first;
       const code = new Date(date * 1000).toISOString().slice(2, 10).replaceAll("-", "");
       return { optionChain: { result: equity ? [{ underlyingSymbol: symbol, expirationDates: [first, next],
-        options: [{ expirationDate: date, calls: [{ contractSymbol: symbol + code + "C00042000", expiration: date }],
-          puts: [{ contractSymbol: symbol + code + "P00042000", expiration: date }] }] }] : [] } };
+        options: [{ expirationDate: date, calls: [{ contractSymbol: symbol + code + "C00042000", strike: 42, expiration: date }],
+          puts: [{ contractSymbol: symbol + code + "P00042000", strike: 42, expiration: date }] }] }] : [] } };
     }
     case "screener": {
       const parent = t.variant === "custom:region:0";
@@ -104,9 +106,9 @@ async function verify(fault: string) {
   }
   const retained = find("1m:regular:w1");
   if (partial) {
-    for (const parent of [find("series:19"), find("series:20")]) {
+    for (const parent of [find("series:20"), find("series:21")]) {
       const keys = String(parent.request.query!.type).split(",");
-      for (const key of keys.slice(parent.variant === "series:19" ? remainingCore : 0)) {
+      for (const key of keys.slice(parent.variant === "series:20" ? retainedProbes : 0)) {
         tasks.push(makeTask({ ...parent, parentKey: parent.taskKey, variant: "single:" + key,
           request: { ...parent.request, query: { ...parent.request.query, type: key } } }));
       }
@@ -136,10 +138,10 @@ async function verify(fault: string) {
     let http = 200;
     let terminal = task === screen ? "partitioned" : "complete";
     if (partial && task.scopeKey === "symbol:ABC") {
-      if (task.variant === "series:19") {
-        payload.timeseries.result = payload.timeseries.result.slice(0, remainingCore);
+      if (task.variant === "series:20") {
+        payload.timeseries.result = payload.timeseries.result.slice(0, retainedProbes);
         terminal = "split-into-children";
-      } else if (task.variant === "series:20" || task === retained || task.variant.startsWith("single:")) {
+      } else if (task.variant === "series:21" || task === retained || task.variant.startsWith("single:")) {
         http = task === retained ? 422 : 404;
         terminal = task === retained ? "retry-retained-window" : task.variant.startsWith("single:") ? "unsupported" : "split-into-children";
         payload = { error: "unavailable" };
@@ -158,6 +160,13 @@ async function verify(fault: string) {
       status: http, fetchedAt: new Date(now).toISOString(), error: null, dynamic: false,
       byteLength: Buffer.byteLength(body.bodyText), digest: createHash("sha256").update(body.bodyText).digest("hex") };
     const seriesPage = ["series", "statements"].includes(task.dataset) ? readSeriesPage(task, capture) : undefined;
+    if (fault === "historyValid" && task.dataset === "quote" && task.scopeKey === "symbol:ABC") {
+      // A successful retry must verify with the original failed attempt still archived.
+      const error = "Yahoo network request failed";
+      await saveYahooCapture({ runId, task, status: "failed", terminal: "transport-failure", issue: error,
+        capture: { ...capture, id: "failed-quote", status: 0, error, contentType: null, byteLength: 0,
+          bodyText: "", leaves: [], digest: createHash("sha256").update("ERROR:" + error).digest("hex") } });
+    }
     await saveYahooCapture({ runId, task, capture, seriesPage,
       status: ["unsupported", "metadata-only"].includes(terminal) ? "limited" : "complete",
       terminal: empty ? "empty" : terminal });
@@ -190,11 +199,11 @@ async function verify(fault: string) {
     capability: "DELETE FROM yahoo_field_capabilities WHERE series_key='EQ001_12M'",
     status: "UPDATE yahoo_field_capabilities SET status='unsupported' WHERE series_key='EQT07_3M'",
     registry: "DELETE FROM yahoo_field_mappings WHERE series_key='EQ001_3M'",
-    integer: "UPDATE yahoo_leaves SET value_text='900719925474099312344' WHERE value_text='900719925474099312345'",
-    expiryLeaves: "DELETE FROM yahoo_leaves WHERE dataset='options' AND variant LIKE 'expiry:%'",
-    screenLeaves: "DELETE FROM yahoo_leaves WHERE dataset='screener' AND variant='custom:region:b:0'",
-    page: "DELETE FROM yahoo_leaves WHERE variant='1m:regular:w1'",
-    revenue: "DELETE FROM yahoo_leaves WHERE pointer LIKE '%/EQT07_3M/%/raw'",
+    integer: "DELETE FROM yahoo_capture_refs WHERE capture_id IN (SELECT id FROM yahoo_captures WHERE dataset='quote')",
+    expiryLeaves: "DELETE FROM yahoo_capture_refs WHERE capture_id IN (SELECT id FROM yahoo_captures WHERE dataset='options' AND variant LIKE 'expiry:%')",
+    screenLeaves: "DELETE FROM yahoo_capture_refs WHERE capture_id IN (SELECT id FROM yahoo_captures WHERE dataset='screener' AND variant='custom:region:b:0')",
+    page: "UPDATE yahoo_capture_refs SET leaf_count=leaf_count+1 WHERE capture_id IN (SELECT id FROM yahoo_captures WHERE variant='1m:regular:w1')",
+    revenue: "DELETE FROM yahoo_capture_refs WHERE capture_id IN (SELECT id FROM yahoo_captures WHERE dataset='statements')",
     coverage: "UPDATE yahoo_coverage SET leaf_count=leaf_count+1 WHERE dataset='quote'",
     catalog: "DELETE FROM yahoo_tasks WHERE scope_key='symbol:FUND' AND dataset='lookup'",
     body: "UPDATE yahoo_captures SET digest='bad' WHERE dataset='summary'",

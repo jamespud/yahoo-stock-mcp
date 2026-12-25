@@ -44,11 +44,13 @@ npm test                # 全部测试组
 | 工具 | 说明 |
 |---|---|
 | `sync_stock` | 全量/增量同步一只股票到 SQLite |
-| `sync_yahoo` | 持久化 Yahoo 全量采集，支持动态发现、预算和续跑 ID |
-| `get_yahoo_coverage` | 按 run/数据集查看任务、捕获、叶子、字节和缺口 |
+| `sync_yahoo` | 持久化 Yahoo 全量采集，支持显式范围、输出类型、预算和续跑 ID |
+| `probe_yahoo` | 只读市场诊断，不写业务快照、不改变预算 |
+| `get_yahoo_coverage` | 按 run/数据集查看任务、捕获、重建叶子、字节和缺口 |
 | `get_yahoo_history` | 无损 JSON Pointer 叶子游标分页查询 |
 | `get_yahoo_payload` | 分块读取脱敏原文，或读取单个精确 JSON Pointer 值 |
 | `get_yahoo_series` | 按 runId 查询字段、模板、标的可用性和带口径的观测值，支持 offset 分页 |
+| `get_yahoo_analytics` | 检查、构建（可选 `jobId` 续跑）或查询可选的版本化 DuckDB/Parquet 分析仓库；`latest`/`requireLatest` 落后时返回 `not_ready` 且不返回行 |
 | `get_yahoo_catalog` | 内置全量目录和固定覆盖下限 |
 | `search_symbol` | 搜索已入库标的 |
 | `get_quote` | 最新行情 + 关键指标 |

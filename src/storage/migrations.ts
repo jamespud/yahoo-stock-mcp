@@ -6,11 +6,12 @@
  * so a failed migration is fully rolled back instead of leaving a half-applied schema.
  */
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { constants, copyFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SqliteConnection } from "./database.js";
-import { withTransaction } from "./database.js";
+import { openDatabase, withTransaction } from "./database.js";
+import { migrateYahooFinancialEvidence } from "../services/yahoo-quality.js";
 
 /** Package root when compiled to dist/storage/migrations.js (``../..``) or run from src/storage. */
 const PACKAGE_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -79,6 +80,37 @@ export function applySqliteMigrations(
   conn: SqliteConnection,
   migrations: SqliteMigration[] = loadSqliteMigrations()
 ): string[] {
+  const history = conn.db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='schema_migrations'").get();
+  const applied = history ? appliedMigrations(conn) : new Map();
+  const crossing = migrations.find(m => m.version >= "0008" && !applied.has(m.version));
+  if (crossing && !applied.has("0014_retire_yahoo_leaves")) {
+    // Hold the writer lock from the emptiness check through leaf retirement.
+    // Even a pre-0007 database must be refused before running earlier DDL.
+    return withTransaction(conn, () => {
+      const tables = conn.db.prepare(`SELECT name FROM main.sqlite_schema WHERE type='table'
+        AND name <> 'schema_migrations' AND name NOT GLOB 'sqlite_*'`).all();
+      for (const { name } of tables) {
+        const table = String(name).replaceAll('"', '""');
+        if (conn.db.prepare(`SELECT 1 FROM main."${table}" LIMIT 1`).get()) {
+          throw new Error(`migration ${crossing.version} cannot upgrade a v5 database in place; use the offline importer`);
+        }
+      }
+      return runMigrations(conn, migrations, true);
+    });
+  }
+  return runMigrations(conn, migrations);
+}
+
+// Bind the import-only path to a newly created copy. No option on the normal
+// migration API can authorize dropping the original archive's leaves.
+export function openV5ImportCopy(source: string, destination: string) {
+  copyFileSync(source, destination, constants.COPYFILE_EXCL);
+  if (existsSync(source + "-wal")) copyFileSync(source + "-wal", destination + "-wal", constants.COPYFILE_EXCL);
+  const conn = openDatabase(destination);
+  return { ...conn, migrate: (migrations: SqliteMigration[]) => runMigrations(conn, migrations) };
+}
+
+function runMigrations(conn: SqliteConnection, migrations: SqliteMigration[], inTransaction = false): string[] {
   ensureMigrationTable(conn);
   const applied = appliedMigrations(conn);
   const completed: string[] = [];
@@ -96,12 +128,15 @@ export function applySqliteMigrations(
     }
 
     try {
-      withTransaction(conn, () => {
+      const apply = () => {
         conn.db.exec(migration.sql);
+        if (migration.version === "0032_yahoo_projection_evidence") migrateYahooFinancialEvidence(conn.db);
         conn.db
           .prepare("INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)")
           .run(migration.version, migration.name, migration.checksum);
-      });
+      };
+      if (inTransaction) apply();
+      else withTransaction(conn, apply);
       completed.push(migration.version);
     } catch (err: any) {
       throw new Error(`migration ${migration.version} failed: ${err?.message ?? String(err)}`);

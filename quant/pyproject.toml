@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+warehouse = [
+    "duckdb>=1.3,<2",
+]
 options = [
     "quantlib>=1.37,<2",
 ]

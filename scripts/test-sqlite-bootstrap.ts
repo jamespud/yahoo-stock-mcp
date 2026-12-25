@@ -51,19 +51,55 @@ const EXPECTED_TABLES = [
   "sectors",
   "short_interest",
   "sync_state",
+  "yahoo_budget_attempts",
+  "yahoo_budget_limits",
+  "yahoo_capture_refs",
   "yahoo_captures",
   "yahoo_compat_sync",
   "yahoo_coverage",
+  "yahoo_depth_queue",
   "yahoo_field_capabilities",
   "yahoo_field_mappings",
   "yahoo_field_registry",
-  "yahoo_leaves",
+  "yahoo_generation_files",
+  "yahoo_generation_jobs",
+  "yahoo_generation_leases",
+  "yahoo_generation_partitions",
+  "yahoo_generation_readers",
+  "yahoo_generations",
+  "yahoo_host_retry_at",
+  "yahoo_input_objects",
+  "yahoo_input_watermarks",
+  "yahoo_inputs",
+  "yahoo_library",
+  "yahoo_market_sessions",
+  "yahoo_member_versions",
+  "yahoo_members",
+  "yahoo_objects",
   "yahoo_observations",
+  "yahoo_output_jobs",
+  "yahoo_partition_rows",
+  "yahoo_preflights",
+  "yahoo_projection_receipts",
   "yahoo_runs",
+  "yahoo_scheduler_state",
+  "yahoo_schedules",
+  "yahoo_scope_groups",
+  "yahoo_scope_results",
+  "yahoo_screen_evidence",
   "yahoo_series_plan",
+  "yahoo_series_revisions",
+  "yahoo_staging_rows",
+  "yahoo_stock_refresh",
   "yahoo_sync_modes",
   "yahoo_tasks",
   "yahoo_template_versions",
+  "yahoo_versions",
+  "yahoo_warehouse_manifests",
+  "yahoo_work_captures",
+  "yahoo_work_claims",
+  "yahoo_work_consumers",
+  "yahoo_works",
 ];
 
 const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-stock-mcp-sqlite-"));
@@ -113,13 +149,13 @@ try {
   const applied = applySqliteMigrations(conn);
 
   await check("baseline applies all migrations", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan"]);
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening", "0022_yahoo_input_refs", "0023_yahoo_dispatch", "0024_yahoo_series_revisions", "0025_yahoo_dispatch_progress", "0026_yahoo_evidence", "0027_yahoo_jobs", "0028_yahoo_dispatch_outputs", "0029_yahoo_preflight", "0030_yahoo_refresh_identity", "0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
   });
 
-  await check("terminal schema exposes 44 canonical market, Yahoo and Alpha tables", () => {
+  await check("terminal schema exposes 80 canonical market, Yahoo and Alpha tables", () => {
     const names = tableNames(conn).filter((n) => n !== "schema_migrations");
     assert.deepEqual(names, EXPECTED_TABLES, `table set mismatch: ${names.join(",")}`);
-    assert.equal(names.length, 44);
+    assert.equal(names.length, 80);
   });
 
   await check("schema_migrations records version, name, checksum", () => {
@@ -135,7 +171,46 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 7);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 33);
+  });
+
+  await check("0031 preserves pre-migration options without inventing an observation time", () => {
+    const old = openDatabase(resolve(tmp, "old-options.db"));
+    try {
+      applySqliteMigrations(old, loadSqliteMigrations().slice(0, 30));
+      old.db.exec(`INSERT INTO options(instrument_id,contract_symbol,expiration,option_type,strike,last_price)
+        VALUES(1,'AAPL261225C00010000','2026-12-25','CALL','10','42')`);
+      assert.deepEqual(applySqliteMigrations(old), ["0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
+      const row = old.db.prepare("SELECT last_price,yahoo_observed_at_ms FROM options").get();
+      assert.equal(row?.last_price, "42");
+      assert.equal(row?.yahoo_observed_at_ms, null);
+      assert.deepEqual(applySqliteMigrations(old), []);
+      assert.deepEqual(old.db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      old.close();
+    }
+  });
+
+  await check("0032 unifies UTC timestamps and preserves the existing canonical quote on collisions", () => {
+    const old = openDatabase(resolve(tmp, "old-bars.db"));
+    try {
+      applySqliteMigrations(old, loadSqliteMigrations().slice(0, 31));
+      old.db.exec(`INSERT INTO intraday_bars(instrument_id,ts,bar_interval,close,source) VALUES
+        (1,'2024-01-02T14:30:00.000Z','1m','10','yahoo'),
+        (1,'2024-01-02 14:30:00','1m','99','yahoo'),
+        (1,'2024-01-02T14:30:00.000Z','5m','12','yahoo'),
+        (1,'2024-01-02T14:31:00.000Z','1m','13','other')`);
+      assert.deepEqual(applySqliteMigrations(old), ["0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
+      assert.deepEqual(old.db.prepare("SELECT ts,bar_interval,close,yahoo_observed_at_ms FROM intraday_bars ORDER BY ts,bar_interval")
+        .all().map(row => Object.values(row)), [
+          ["2024-01-02 14:30:00", "1m", "99", null],
+          ["2024-01-02 14:30:00", "5m", "12", null],
+          ["2024-01-02T14:31:00.000Z", "1m", "13", null],
+        ]);
+      assert.deepEqual(applySqliteMigrations(old), []);
+    } finally {
+      old.close();
+    }
   });
 
   await check("upgrade quarantines only prior Yahoo restated Total Revenue", () => {
@@ -146,7 +221,8 @@ try {
         VALUES (1,'INCOME','ANNUAL','2025-12-31','Total Revenue','182447000000','USD','yahoo','restated'),
           (2,'INCOME','ANNUAL','2025-12-31','Total Revenue','181847000000','USD','yahoo','reported'),
           (3,'INCOME','ANNUAL','2025-12-31','Total Revenue','181847000000','USD','investing','restated')`);
-      applySqliteMigrations(old);
+      applySqliteMigrations(old,loadSqliteMigrations().slice(0,7));
+      assert.throws(() => applySqliteMigrations(old), /offline importer/);
       const rows=old.db.prepare("SELECT * FROM financial_statements ORDER BY instrument_id").all();
       assert.equal(rows[0].value,null);
       assert.equal(rows[0].unverified_yahoo_revenue,"182447000000");
@@ -169,8 +245,10 @@ try {
         "(instrument_id, statement_type, period_type, period_end, field_name, value, currency, source) " +
         "VALUES (1, 'INCOME', 'ANNUAL', '2025-12-31', 'Total Revenue', 123.4500, 'USD', 'yahoo')"
       ).run();
-      assert.deepEqual(applySqliteMigrations(legacy), ["0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan"]);
-      assert.deepEqual(applySqliteMigrations(legacy), []);
+      const v5 = all.slice(0, 7);
+      assert.deepEqual(applySqliteMigrations(legacy, v5), v5.slice(2).map(m => m.version));
+      assert.deepEqual(applySqliteMigrations(legacy, v5), []);
+      assert.throws(() => applySqliteMigrations(legacy), /offline importer/);
       const legacyRow: any = legacy.db.prepare(
         "SELECT value, currency, value_basis FROM financial_statements WHERE field_name = 'Total Revenue'"
       ).get();
@@ -347,7 +425,8 @@ try {
       assert.throws(() => applySqliteMigrations(old, [invalid]), /0005_yahoo_mode failed/);
       assert.equal(tableNames(old).includes("yahoo_sync_modes"), false);
       assert.throws(() => old.db.prepare("SELECT retry_at_ms FROM yahoo_runs"), /no such column/);
-      assert.deepEqual(applySqliteMigrations(old), ["0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan"]);
+      assert.deepEqual(applySqliteMigrations(old, loadSqliteMigrations().slice(4, 7)), ["0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan"]);
+      assert.throws(() => applySqliteMigrations(old), /cannot upgrade a v5 database in place/);
       const restored = openDatabase(backup);
       try {
         assert.deepEqual(applySqliteMigrations(restored, loadSqliteMigrations().slice(0, 4)), []);

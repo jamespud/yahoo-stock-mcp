@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 
-import { readFileSync } from "node:fs";
-import { planYahooFull, resumeYahooFull, runYahooFull, validateManifest } from "./services/yahoo-full.service.js";
+import { existsSync, readFileSync } from "node:fs";
+import { validateManifest } from "./services/yahoo-full.service.js";
+import { execute as executeYahooCommand, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
-import type { Manifest, RunReport } from "./providers/yahoo-contracts.js";
-import { syncAll, syncOne, syncSectors, type IntradayInterval } from "./services/sync.service.js";
+import type { Manifest } from "./providers/yahoo-contracts.js";
+import { stockPlan } from "./services/yahoo-stock-refresh.js";
+import { summarizeBatchSyncStatus, syncSectors, type IntradayInterval } from "./services/sync.service.js";
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
 import { openDatabase } from "./storage/database.js";
@@ -27,6 +29,9 @@ Commands:
   db:init                Create the database if missing, then bootstrap schema + migrations
   db:migrate             Apply pending schema migrations to an existing database
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  schedule               Run explicit bounded foreground Yahoo scheduling slices
+  probe                  Run read-only Yahoo market diagnostics without business writes
+  analytics              Check, build or query the optional versioned Yahoo warehouse
   version                Print the version number
   help [command]         Show general help, or help for a specific command
 
@@ -47,7 +52,9 @@ const SYNC_HELP = `Sync stock data from Yahoo Finance / Investing.com into the l
 
 Usage:
   ${NAME} sync --symbol <SYMBOL> [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --symbol <SYMBOL> --strategy <strategy> [--dry-run]
   ${NAME} sync --all [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
+  ${NAME} sync --yahoo all --market US,HK [--strategy <strategy>] [--dry-run]
   ${NAME} sync --yahoo all --manifest <path> [--strategy <strategy>] [--dry-run]
   ${NAME} sync --yahoo all --resume <runId> [--max-requests N] [--max-bytes B]
   ${NAME} sync --sectors [--no-members]
@@ -59,10 +66,11 @@ Options:
   --no-members          With --sectors, skip the top-holdings members sync
   --full                Full sync; defaults to Yahoo all unless --yahoo compact is explicit
   --incremental         Inherit the last Yahoo mode per symbol and request incremental sync
-  --yahoo compact|all   compact = legacy lightweight path; all = persistent Yahoo capture
+  --yahoo compact|all   V6 capture scope: compact = core datasets, all = broad coverage
   --strategy incremental|full|exhaustive
-                        Override the capture strategy for a new Yahoo all run (default full)
+                        Select Yahoo all and set its capture strategy (default full)
   --manifest <path>     JSON manifest for Yahoo all capture
+  --market US,HK        Capture explicit Yahoo market scopes without symbol fanout
   --universe US,HK      Enumerate Yahoo screener universes and expand every discovered symbol
   --resume <runId>      Continue a paused Yahoo all run
   --discover            Enable public page/script discovery (default in all mode)
@@ -70,16 +78,32 @@ Options:
   --max-requests N      Stop and return a resume id after N actual HTTP requests
   --max-bytes B         Stop and return a resume id after B archived business bytes
   --stream-seconds N    Capture a bounded public Yahoo WebSocket push window
-  --dry-run             Plan a new all run without network or database writes
+  --dry-run             Plan a new run without network or database writes
                         Explicit budgets skip legacy Yahoo and Investing sync
   --intraday <int>      Also pull minute bars: ${INTRADAY_INTERVALS.join(" | ")} (default 15m)
 
 Examples:
   ${NAME} sync --symbol NVDA --full
-  ${NAME} sync --yahoo all --symbol AAPL --strategy exhaustive --dry-run
+  ${NAME} sync --symbol AAPL --strategy exhaustive --dry-run
   ${NAME} sync --yahoo all --manifest ./manifest.json --dry-run
   ${NAME} sync --yahoo all --resume <runId>
   ${NAME} sync --sectors`;
+
+const SCHEDULE_HELP = `Run explicit bounded foreground Yahoo scheduling slices.
+
+Usage:
+  ${NAME} schedule --manifest <path> --max-requests N | --max-bytes B [--cycles N] [--dry-run]
+
+Continuous scheduling requires an explicit market or universe scope and at
+least one budget ceiling. Server startup never starts a scheduler.`;
+
+const PROBE_HELP = `Run bounded read-only Yahoo market diagnostics.
+
+Usage:
+  ${NAME} probe --market <REGION> [--max-requests N] [--max-bytes B]
+
+The command does not write business snapshots or expand capture budgets. It checks live
+Yahoo responses and reports missing business values and access limits.`;
 
 const SERVER_HELP = `Start the MCP server over stdio.
 
@@ -114,6 +138,9 @@ const HELP_TOPICS: Record<string, string> = {
   "": GENERAL_HELP,
   help: GENERAL_HELP,
   sync: SYNC_HELP,
+  schedule: SCHEDULE_HELP,
+  probe: PROBE_HELP,
+  analytics: "Usage: ${NAME} analytics check | build --input-id <id> | query --generation-id <id> --request '<json>'",
   server: SERVER_HELP,
   "db:init": DBINIT_HELP,
   "db:migrate": DBMIGRATE_HELP,
@@ -130,6 +157,7 @@ function printVersion(): void {
 interface SyncArgs {
   cmd: string;
   symbol?: string;
+  market?: string;
   all: boolean;
   full: boolean;
   incremental: boolean;
@@ -143,6 +171,7 @@ interface SyncArgs {
   maxRequests?: number;
   maxBytes?: number;
   streamSeconds?: number;
+  cycles?: number;
   sectors: boolean;
   sectorMembers: boolean;
   intraday?: IntradayInterval;
@@ -168,16 +197,17 @@ function parseArgs(args: string[]): SyncArgs {
   const seen = new Set<string>();
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
-    if (cmd === "sync") {
+    if (cmd === "sync" || cmd === "schedule") {
       const key = a.startsWith("--sqlite=") ? "--sqlite" : a;
-      if (seen.has(key)) throw new Error("duplicate sync option: " + key);
+      if (seen.has(key)) throw new Error(`duplicate ${cmd} option: ` + key);
       seen.add(key);
-      if (["--symbol", "--manifest", "--resume", "--universe"].includes(a) &&
+      if (["--symbol", "--market", "--manifest", "--resume", "--universe", "--cycles"].includes(a) &&
           (!args[i + 1]?.trim() || args[i + 1].startsWith("-"))) {
         throw new Error(a + " requires a value");
       }
     }
     if (a === "--symbol" && args[i + 1]) opts.symbol = args[++i].trim();
+    else if (a === "--market" && args[i + 1]) opts.market = args[++i].trim();
     else if (a === "--all") opts.all = true;
     else if (a === "--full") opts.full = true;
     else if (a === "--incremental") opts.incremental = true;
@@ -204,6 +234,7 @@ function parseArgs(args: string[]): SyncArgs {
     else if (a === "--max-requests") opts.maxRequests = positiveIntegerFlag(a, args[++i]);
     else if (a === "--max-bytes") opts.maxBytes = positiveIntegerFlag(a, args[++i]);
     else if (a === "--stream-seconds") opts.streamSeconds = positiveIntegerFlag(a, args[++i]);
+    else if (a === "--cycles") opts.cycles = positiveIntegerFlag(a, args[++i]);
     else if (a === "--sectors") opts.sectors = true;
     else if (a === "--no-members") opts.sectorMembers = false;
     else if (a === "--sqlite") opts.sqlite = args[i + 1] && !args[i + 1].startsWith("--") ? args[++i] : ":default:";
@@ -218,6 +249,10 @@ function parseArgs(args: string[]): SyncArgs {
       opts.intraday = iv as IntradayInterval;
     } else if (cmd === "sync") throw new Error("unknown sync option: " + a);
   }
+  if (cmd === "schedule" && !opts.help) {
+    const allowed = new Set(["--manifest", "--max-requests", "--max-bytes", "--cycles", "--sqlite", "--dry-run"]);
+    for (const key of seen) if (!allowed.has(key)) throw new Error("unknown schedule option: " + key);
+  }
   if (cmd === "sync" && !opts.help) {
     if (opts.full && opts.incremental) {
       throw new Error("--full and --incremental are mutually exclusive");
@@ -228,7 +263,7 @@ function parseArgs(args: string[]): SyncArgs {
     }
     if (seen.has("--discover") && seen.has("--no-discover")) throw new Error("conflicting discovery options");
     if (opts.universe && !opts.universe.length) throw new Error("--universe requires a region");
-    const scopes = [opts.symbol, opts.all, opts.sectors, opts.manifest, opts.resume].filter(Boolean);
+    const scopes = [opts.symbol, opts.all, opts.sectors, opts.manifest, opts.resume, opts.market].filter(Boolean);
     if (scopes.length > 1 || (opts.universe && scopes.length && !opts.symbol)) {
       throw new Error("conflicting sync scopes");
     }
@@ -239,8 +274,8 @@ function parseArgs(args: string[]): SyncArgs {
         if (key !== "--sqlite" && !allowed.includes(key)) throw new Error("unsupported sync combination: " + key);
       }
     }
-    if (opts.yahoo === "compact" && (opts.resume || opts.manifest || opts.universe)) {
-      throw new Error("--resume, --manifest and --universe require Yahoo all mode");
+    if (opts.yahoo === "compact" && (opts.resume || opts.manifest || opts.universe || opts.market || opts.strategy || opts.discover || opts.streamSeconds)) {
+      throw new Error("this selection requires Yahoo all mode");
     }
   }
   return opts;
@@ -284,10 +319,19 @@ async function main() {
   }
 
   const {
-    cmd, symbol, all, full, incremental, strategy, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
-    streamSeconds, sectors, sectorMembers, intraday, sqlite, help,
+    cmd, symbol, market, all, full, incremental, strategy, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
+    streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help,
   } = parseArgs(args);
 
+  const valueAfter = (flag: string) => {
+    const index = args.indexOf(flag);
+    if (index < 0) return undefined;
+    const value = args[index + 1];
+    if (!value || value.startsWith("--") || args.lastIndexOf(flag) !== index) {
+      throw new Error(`${flag} requires a single value`);
+    }
+    return value;
+  };
   switch (cmd) {
     case "version":
       printVersion();
@@ -334,6 +378,132 @@ async function main() {
       }
     }
 
+    case "schedule": {
+      if (help) {
+        printHelp("schedule");
+        return;
+      }
+      if (!manifest) {
+        console.error("schedule requires --manifest <path>");
+        process.exitCode = 1;
+        return;
+      }
+      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
+      const raw = validateManifest(JSON.parse(readFileSync(manifest, "utf8")));
+      if (!raw.regions?.length && !raw.universe?.length) {
+        console.error("schedule requires an explicit market or universe scope");
+        process.exitCode = 1;
+        return;
+      }
+      if (maxRequests === undefined && maxBytes === undefined) {
+        console.error("schedule requires --max-requests or --max-bytes");
+        process.exitCode = 1;
+        return;
+      }
+      const last = dryRun
+        ? await executeYahooCommand(raw, {maxRequests, maxBytes, dryRun: true, scheduledPreview: true})
+        : await schedule(raw, {maxRequests,maxBytes}, cycles);
+      console.log(JSON.stringify(last, null, 2));
+      process.exitCode = last?.exitCode ?? 1;
+      break;
+    }
+
+    case "probe": {
+      if (help) {
+        printHelp("probe");
+        return;
+      }
+      if (!market) {
+        console.error("probe requires --market <REGION>");
+        process.exitCode = 1;
+        return;
+      }
+      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
+      const result = await probeYahoo(market, {maxRequests, maxBytes});
+      console.log(JSON.stringify(result, null, 2));
+      process.exitCode = result.status === "complete" ? 0 : result.status === "failed" ? 1 : 2;
+      break;
+    }
+
+    case "analytics": {
+      const operation = args[1];
+      const { checkWarehouse, buildWarehouse, queryWarehouse } = await import("./quant/warehouse.js");
+      if (operation === "check") {
+        console.log(JSON.stringify({ available: await checkWarehouse() }, null, 2));
+      } else if (operation === "build") {
+        const inputId = valueAfter("--input-id");
+        if (!inputId) throw new Error("analytics build requires --input-id");
+        const result = await buildWarehouse(inputId, valueAfter("--job-id"));
+        console.log(JSON.stringify(result, null, 2));
+        if (result.status === "failed") process.exitCode = 1;
+      } else if (operation === "query") {
+        const generationId = valueAfter("--generation-id");
+        const raw = valueAfter("--request");
+        if (!generationId) throw new Error("analytics query requires --generation-id");
+        console.log(JSON.stringify(await queryWarehouse(generationId, raw ? JSON.parse(raw) : {}), null, 2));
+      } else {
+        console.error("analytics requires check, build or query");
+        process.exitCode = 1;
+      }
+      break;
+    }
+
+    case "db:backup-yahoo":
+      if (help) {
+        printHelp("db:backup-yahoo");
+        return;
+      }
+      {
+        const root = valueAfter("--root");
+        const target = valueAfter("--target");
+        if (!root || !target) {
+          console.error("db:backup-yahoo requires --root <dir> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { backup } = await import("./storage/yahoo-maintenance.js");
+        console.log(await backup(root, target));
+      }
+      break;
+
+    case "db:restore-yahoo":
+      if (help) {
+        printHelp("db:restore-yahoo");
+        return;
+      }
+      {
+        const backupDir = valueAfter("--backup");
+        const target = valueAfter("--target");
+        if (!backupDir || !target) {
+          console.error("db:restore-yahoo requires --backup <dir> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { restore } = await import("./storage/yahoo-maintenance.js");
+        await restore(backupDir, target);
+      }
+      break;
+
+    case "db:import-yahoo":
+      if (help) {
+        printHelp("db:import-yahoo");
+        return;
+      }
+      {
+        const source = valueAfter("--source");
+        const target = valueAfter("--target");
+        if (!source || !target) {
+          console.error("db:import-yahoo requires --source <file> and --target <dir>");
+          process.exitCode = 1;
+          break;
+        }
+        const { importV5 } = await import("./storage/yahoo-import.js");
+        const dryRun = args.includes("--dry-run");
+        const report = await importV5(source, target, dryRun);
+        console.log(JSON.stringify(report, null, 2));
+      }
+      break;
+
     case "db:migrate":
       if (help) {
         printHelp("db:migrate");
@@ -363,65 +533,72 @@ async function main() {
         break;
       }
       const budgeted = maxRequests !== undefined || maxBytes !== undefined;
-      const printReport = async (report: RunReport) => {
-        const compatibility = await syncCompatibility(report, budgeted);
-        console.log(JSON.stringify({ ...report, compatibility }, null, 2));
-        if (report.tasks.failed || !["success", "skipped"].includes(compatibility.status)) process.exitCode = 1;
-        else if (report.status !== "success") process.exitCode = ["limited", "paused"].includes(report.status) ? 2 : 1;
+      const printReport = async (executed: CommandResult) => {
+        const reports = executed.reports ?? (executed.report ? [executed.report] : []);
+        const phases = [];
+        for (const report of reports) phases.push(await syncCompatibility(report, budgeted));
+        const results = phases.flatMap(phase => phase.results);
+        const compatibility = results.length
+          ? {status: summarizeBatchSyncStatus(results.map(r => r.status)), results}
+          : phases[0];
+        const failed = results.some(result => result.status === "failed");
+        const limited = !failed && results.some(result => result.status === "partial") && executed.exitCode === 0;
+        const exitCode = failed ? 1 : limited ? 2 : executed.exitCode;
+        const status = failed ? "failed" : limited ? "limited" : executed.status;
+        console.log(JSON.stringify({ ...executed, compatibility, exitCode, status }, null, 2));
+        process.exitCode = exitCode;
       };
       if (resume) {
-        await printReport(await resumeYahooFull(resume, { maxRequests, maxBytes }));
+        await printReport(await executeYahooCommand({ resume }, { maxRequests, maxBytes }));
         break;
       }
-      if (!manifest && !all && !symbol && !universe) {
+      if (!manifest && !all && !symbol && !universe && !market) {
         printHelp("sync");
         process.exitCode = 1;
         break;
       }
 
       const input: Manifest = manifest ? validateManifest(JSON.parse(readFileSync(manifest, "utf8"))) : {
-        symbols: symbol ? [symbol] : undefined, universe,
+        symbols: symbol ? [symbol] : undefined,
+        regions: market ? market.split(",").map((value) => value.trim()).filter(Boolean) : undefined,
+        universe,
       };
-      const mode = yahoo ?? (full || manifest || universe ? "all" : undefined);
+      const mode = yahoo ?? (strategy || full || manifest || universe || market ? "all" : undefined);
       const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, all ? undefined : input.symbols ?? [], mode);
-      const exhaustive = targets.filter(target => target.mode === "all");
-      if (mode === "all" || exhaustive.length) {
-        input.strategy = strategy ?? (incremental ? "incremental" : input.strategy ?? "full");
-        if (exhaustive.length) input.symbols = [...new Set(exhaustive.map(target => target.yahooSymbol))];
-        if (discover !== undefined) input.includeDiscovery = discover;
-        if (maxRequests !== undefined) input.maxRequests = maxRequests;
-        if (maxBytes !== undefined) input.maxBytes = maxBytes;
-        if (streamSeconds !== undefined) input.streamSeconds = streamSeconds;
-        const validated = validateManifest(input);
-        if (dryRun) {
-          console.log(JSON.stringify(planYahooFull(validated), null, 2));
-          break;
-        }
-        const report = await runYahooFull(validated, {
-          onCreated: id => rememberSelection(targets, { id, full, intraday }),
-        });
-        await printReport(report);
+      const stockPlans = new Map<string, Awaited<ReturnType<typeof stockPlan>>>();
+      if (targets.length) input.symbols = [...new Set(targets.map(target => target.yahooSymbol))];
+      if (all && !targets.length) {
+        console.log(JSON.stringify({status: "complete", parts: [], exitCode: 0}));
         break;
       }
-      if (strategy) throw new Error("--strategy requires Yahoo all mode");
-      if (dryRun || budgeted || streamSeconds !== undefined || discover !== undefined) {
-        throw new Error("--dry-run, budgets, streaming and discovery require Yahoo all mode");
+      const dbPath = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+      if (!dryRun && dbPath && !existsSync(dbPath)) throw new Error("Yahoo capture requires an initialized database. Run db:init first.");
+      for (const target of targets) {
+        if (target.mode !== "compact") continue;
+        if (discover || streamSeconds) throw new Error("discovery and streaming require Yahoo all mode");
+        const plan = await stockPlan(target, full, intraday, true);
+        // Explicit budgets only cover Yahoo requests, so skip Investing.
+        if (budgeted) delete plan.register;
+        stockPlans.set(target.yahooSymbol.toUpperCase(), plan);
       }
-      if (yahoo === "compact") await rememberSelection(targets);
-      if (all) {
-        const r = await syncAll({ full, intraday });
-        console.log(`sync --all status=${r.status} symbols=${r.results.length}`);
-        if (r.status !== "success") process.exitCode = 1;
-      } else if (symbol) {
-        const r = await syncOne(targets[0].symbol, { full, intraday });
-        console.log(
-          `synced ${symbol}: status=${r.status} bars=${r.bars} news=${r.news} options=${r.options} intraday=${r.intraday}`
-        );
-        if (r.status !== "success") process.exitCode = 1;
-      } else {
-        printHelp("sync");
-        process.exitCode = 1;
-      }
+      input.strategy = strategy ?? (incremental ? "incremental" : input.strategy ?? "full");
+      if (discover !== undefined) input.includeDiscovery = discover;
+      if (maxRequests !== undefined) input.maxRequests = maxRequests;
+      if (maxBytes !== undefined) input.maxBytes = maxBytes;
+      if (streamSeconds !== undefined) input.streamSeconds = streamSeconds;
+      const validated = validateManifest(input);
+      const executed = await executeYahooCommand(validated, {
+        stockPlans, dryRun,
+        onCreated: async (id, scope) => {
+          const selected = targets.filter(t => scope.symbols?.some(s => s.toUpperCase() === t.yahooSymbol.toUpperCase()));
+          await rememberSelection(selected, scope.outputs || validated.maxRequests || validated.maxBytes
+            ? undefined : { id, full, intraday });
+        },
+      });
+      if (dryRun) {
+        console.log(JSON.stringify(executed, null, 2));
+        process.exitCode = executed.exitCode;
+      } else await printReport(executed);
       break;
 
     case "server":

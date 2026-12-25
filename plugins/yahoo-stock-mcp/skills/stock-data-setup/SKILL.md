@@ -15,6 +15,9 @@ on partial syncs and on provider access denial, which govern how failures are re
 ## MCP tools used
 
 - `sync_stock` - sync one symbol; `mode: "full"` backfills complete history, `mode: "incremental"` fetches only new data; `intraday` optionally pulls minute bars
+- `sync_yahoo` - persistent scoped Yahoo capture with explicit budgets, outputs, pause and resume IDs
+- `probe_yahoo` - read-only Yahoo market diagnostics without business writes or budget changes
+- `get_yahoo_analytics` - check, build or query the optional versioned DuckDB/Parquet warehouse
 - `sync_sectors` - sync the 11 GICS sector ETFs plus SPY benchmark and their top-holding constituents
 - `search_symbol` - check whether a symbol is already stored before syncing
 - `get_quote` - verify what landed: `latestBar.trade_date`, `currency`, `syncedAt`
@@ -34,6 +37,12 @@ these where the agent has shell access; the package requires Node.js 20 or newer
 | `yahoo-stock-mcp sync --symbol NVDA --intraday 15m` | also pull minute bars |
 | `yahoo-stock-mcp sync --all --full` | every symbol already stored |
 | `yahoo-stock-mcp sync --sectors` | sector ETFs and constituents (`--no-members` skips constituents) |
+| `yahoo-stock-mcp sync --yahoo all --market US --max-requests 300` | bounded market-scope archive with resume ID |
+| `yahoo-stock-mcp probe --market US` | read-only market diagnostics without business writes |
+| `yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6 --dry-run` | estimate an isolated v5 archive import |
+| `yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup` | consistent pinned backup including objects and manifests |
+| `yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored` | verify and restore into an empty directory |
+| `yahoo-stock-mcp analytics check` | preflight optional Python/PyArrow/DuckDB warehouse support |
 | `yahoo-stock-mcp server` | start the MCP server over stdio |
 
 Configuration is read from `YAHOO_STOCK_MCP_DATABASE_URL`, or from the discrete

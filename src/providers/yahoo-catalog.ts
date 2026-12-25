@@ -153,10 +153,29 @@ function summaryTasks(symbol: string, lang: string, region: string): YahooTask[]
   }));
 }
 
+const standardSeries = new Set<string>(YAHOO_SERIES_SPECS.map(field => field.key));
+function speculativeKey(key: string) {
+  return /_(6|9)M$/.test(key) || (key.startsWith("trailing") && !standardSeries.has(key));
+}
+
+// Split requests up front. A retry or a history continuation must never
+// downgrade a required key just because a speculative key shared its batch.
+function financialBatches(symbol: string, keys: readonly string[], now: number) {
+  return [false, true].flatMap(optional =>
+    batchFinancialKeys(symbol, keys.filter(key => speculativeKey(key) === optional), now));
+}
+
+export function isDiagnostic(manifest: Manifest, dataset: string, variant: string, types?: unknown) {
+  if (manifest.datasets?.length) return false;
+  if (dataset === "dynamic" || (dataset === "extensions" && variant === "download")) return true;
+  return (dataset === "series" || dataset === "statements") &&
+    typeof types === "string" && types.split(",").every(speculativeKey);
+}
+
 function financialTasks(symbol: string, nowMs: number, strategy: Manifest["strategy"]): YahooTask[] {
   const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
   const selected = strategy === "incremental" ? YAHOO_SERIES_SPECS.map(s=>s.key) : YAHOO_ALL_FINANCIAL_KEYS;
-  return batchFinancialKeys(symbol, selected, nowMs).map((keys, i) => makeTask({
+  return financialBatches(symbol, selected, nowMs).map((keys, i) => makeTask({
     dataset: "statements",
     scopeKey: `symbol:${symbol}`,
     variant: `series:${i + 1}`,
@@ -167,7 +186,7 @@ function financialTasks(symbol: string, nowMs: number, strategy: Manifest["strat
 export function seriesTasks(symbol: string, keys: string[], endMs: number, variant = "template", parentKey?: string) {
   const path = `/ws/fundamentals-timeseries/v1/finance/timeseries/${encodeURIComponent(symbol)}`;
   const regular = keys.filter(k => k !== "shares_out");
-  const batches = batchFinancialKeys(symbol,regular,endMs);
+  const batches = financialBatches(symbol,regular,endMs);
   if (keys.includes("shares_out")) batches.push(["shares_out"]);
   return batches.map((batch,i) => makeTask({
     dataset: "series", scopeKey: "symbol:" + symbol, variant: variant + ":" + i, parentKey,
@@ -178,11 +197,11 @@ export function seriesTasks(symbol: string, keys: string[], endMs: number, varia
   }));
 }
 
-function symbolTasks(symbol: string, manifest: Manifest, nowMs: number): YahooTask[] {
+function symbolTasks(symbol: string, manifest: Manifest, nowMs: number, marketOverride?: string): YahooTask[] {
   const out: YahooTask[] = [];
   const scope = `symbol:${symbol}`;
   const lang = manifest.lang ?? "en-US";
-  const region = manifest.regions?.[0]?.toUpperCase() ?? "US";
+  const region = marketOverride?.toUpperCase() ?? manifest.regions?.[0]?.toUpperCase() ?? "US";
   out.push(makeTask({
     dataset: "quote", scopeKey: scope, variant: "quote",
     request: queryHost("/v7/finance/quote", { symbols: symbol, formatted: "false", lang, region }),
@@ -334,17 +353,117 @@ function discoveryTasks(symbol: string): YahooTask[] {
   });
 }
 
-export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[]): YahooTask[] {
+
+const datasetAliases = new Map<string, readonly string[]>([
+  ["quotes", ["quote"]],
+  ["financials", ["statements", "series"]],
+  ["bars", ["chart"]],
+  ["news", ["search"]],
+  ["market", ["screener", "taxonomy"]],
+  ["profile", ["summary"]],
+  ["research", ["peers", "insights", "lookup", "extensions"]],
+  ["discovery", ["discovery-page", "discovery-asset"]],
+]);
+
+export function datasetMatches(selector: string, dataset: string): boolean {
+  const key = selector.trim().toLowerCase();
+  return key === "all" || key === "archive" || key === dataset || !!datasetAliases.get(key)?.includes(dataset);
+}
+
+const seriesDatasets = ["series", "statements", "discovery-page", "discovery-asset"];
+
+// Explicit selectors also constrain later member expansion. Without selectors
+// a shallow universe can still drain financial work in a subsequent turn.
+export function needsSeriesPlan(input: Manifest) {
+  return !input.datasets?.length ||
+    input.datasets.some(selector => seriesDatasets.some(dataset => datasetMatches(selector, dataset)));
+}
+
+export function usesSeriesCatalog(task: YahooTask) {
+  return seriesDatasets.includes(task.dataset);
+}
+
+export function taskLayer(task: YahooTask): 0 | 1 | 2 | 3 | 4 {
+  if (["market", "screener", "taxonomy", "probe"].includes(task.dataset)) return 0;
+  if (["symbol-seed", "quote", "summary"].includes(task.dataset) ||
+      (task.dataset === "chart" && task.request.query?.interval === "1d")) return 1;
+  if (["series", "statements", "discovery-page", "discovery-asset", "dynamic"].includes(task.dataset)) return 2;
+  return task.dataset === "stream" ? 4 : 3;
+}
+
+export function applyScopeFilters(tasks: YahooTask[], input: Manifest): YahooTask[] {
+  const fromSec = input.from ? Math.floor(Date.parse(input.from) / 1000) : null;
+  const toSec = input.to ? Math.floor(Date.parse(input.to) / 1000) : null;
+  const filtered = tasks.filter(task => {
+    if (input.depth !== undefined && taskLayer(task) > input.depth) return false;
+    if (task.dataset === "symbol-seed") return true;
+    if (task.scopeKey.startsWith("universe:") && task.dataset === "screener" && task.request.method === "POST") return true;
+    return !input.datasets?.length || input.datasets.some(selector => datasetMatches(selector, task.dataset));
+  });
+  if (fromSec == null && toSec == null) return filtered;
+  const out: YahooTask[] = [];
+  for (const task of filtered) {
+    const query = task.request.query;
+    if (!query || (query.period1 === undefined && query.period2 === undefined)) {
+      out.push(task);
+      continue;
+    }
+    const period1 = Number(query.period1 ?? 0);
+    const period2 = Number(query.period2 ?? Math.floor(Date.now() / 1000));
+    const next1 = fromSec == null ? period1 : Math.max(period1, fromSec);
+    const next2 = toSec == null ? period2 : Math.min(period2, toSec);
+    if (!Number.isFinite(next1) || !Number.isFinite(next2) || next1 >= next2) continue;
+    out.push(makeTask({
+      dataset: task.dataset,
+      scopeKey: task.scopeKey,
+      variant: task.variant,
+      parentKey: task.parentKey,
+      dynamic: task.dynamic,
+      request: { ...task.request, query: { ...query, period1: next1, period2: next2 } },
+    }));
+  }
+  return out;
+}
+
+export function probeTasksForMarket(marketRaw: string, lang = "en-US", nowMs = Date.now()): YahooTask[] {
+  const market = marketRaw.trim().toUpperCase();
+  const scope = `probe:${market}`;
+  const nowSec = Math.floor(nowMs / 1000);
+  return [
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "market-summary", request: queryHost("/v6/finance/quote/marketSummary", { lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "market-time", request: queryHost("/v6/finance/markettime", { market, lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "screener-day-gainers", request: queryHost("/v1/finance/screener/predefined/saved", { scrIds: "day_gainers", count: 1, start: 0, lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "template-aapl", request: queryHost("/v10/finance/quoteSummary/AAPL", { modules: "price,assetProfile,financialData", formatted: "false", lang, region: market }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "chart-window-aapl", request: queryHost("/v8/finance/chart/AAPL", { interval: "1d", range: "5d" }) }),
+    makeTask({ dataset: "probe", scopeKey: scope, variant: "known-value-aapl", request: queryHost("/ws/fundamentals-timeseries/v1/finance/timeseries/AAPL", { type: "EQT07_12M,shares_out", period1: 0, period2: nowSec }) }),
+  ];
+}
+
+// A scheduled stock refresh needs the exchange's own session evidence
+// even when the user only requested quotes. This is a regular billed task.
+export function withTradingHours(tasks: YahooTask[], manifest: Manifest, now: number) {
+  const region = manifest.universe?.[0] ?? manifest.regions?.[0];
+  if (!region || tasks.some(t => t.dataset === "market" && t.variant === "time")) return tasks;
+  if (manifest.depth === 0 || manifest.datasets?.every(d => d === "stream")) return tasks;
+  const scope = manifest.universe?.length ? "universe:" + region.toUpperCase() : undefined;
+  const clock = regionTasks(region, manifest, now, scope).find(t => t.dataset === "market" && t.variant === "time")!;
+  return [clock, ...tasks];
+}
+
+export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor?: (symbol:string)=>string[], marketOverride?: string): YahooTask[] {
   const symbols = [...new Set((input.symbols ?? []).map((s) => s.trim()).filter(Boolean))];
   const regions = [...new Set((input.regions ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   const tasks: YahooTask[] = [];
   const staticKeys = new Set(YAHOO_ALL_FINANCIAL_KEYS);
-  const fallback = !seriesFor && symbols.length ? [...seedCatalog(input.strategy).keys()] : [];
+  const fallback = !seriesFor && symbols.length && needsSeriesPlan(input) ? [...seedCatalog(input.strategy).keys()] : [];
   for (const symbol of symbols) {
-    tasks.push(...symbolTasks(symbol, input, nowMs));
+    tasks.push(...symbolTasks(symbol, input, nowMs, marketOverride));
     tasks.push(...seriesTasks(symbol, (seriesFor?.(symbol) ?? fallback).filter(k=>!staticKeys.has(k)), nowMs));
   }
   for (const region of regions) tasks.push(...regionTasks(region, input, nowMs));
+  for (const market of [...new Set((input.probeMarkets ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))]) {
+    tasks.push(...probeTasksForMarket(market, input.lang ?? "en-US", nowMs));
+  }
   const universe = [...new Set((input.universe ?? []).map((r) => r.trim().toUpperCase()).filter(Boolean))];
   for (const region of universe) tasks.push(...regionTasks(region, input, nowMs, `universe:${region}`));
   const sectors = input.sectors?.length ? input.sectors : regions.length ? [...YAHOO_SECTORS] : [];
@@ -373,7 +492,7 @@ export function buildCatalogTasks(input: Manifest, nowMs = Date.now(), seriesFor
   }
   if (input.includeDiscovery !== false) for (const symbol of symbols) tasks.push(...discoveryTasks(symbol));
   const seen = new Set<string>();
-  return tasks.filter((task) => {
+  return applyScopeFilters(tasks, input).filter((task) => {
     if (seen.has(task.taskKey)) return false;
     seen.add(task.taskKey);
     return true;

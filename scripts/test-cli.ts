@@ -76,13 +76,21 @@ async function testYahooSync() {
       const url = new URL(raw);
       if (url.hostname === "fc.yahoo.com") return new Response("", { headers: { "set-cookie": "test=1" } });
       if (url.pathname.endsWith("getcrumb")) return new Response("test");
-      if (url.pathname.includes("/chart/") && !url.searchParams.has("events")) {
-        return Response.json({ chart: { result: [{ timestamp: [Number(url.searchParams.get("period1"))],
+      if (url.pathname.includes("/chart/")) {
+        return Response.json({ chart: { result: [{
+          meta: { symbol: decodeURIComponent(url.pathname.split("/").pop()), dataGranularity: url.searchParams.get("interval") },
+          timestamp: [Number(url.searchParams.get("period1"))],
           indicators: { quote: [{ close: [42], volume: [100] }] } }] } });
       }
-      if (url.pathname.includes("timeseries/") && url.searchParams.get("type")?.includes("annualNetIncome")) {
-        const obs = [{ asOfDate: "2025-12-31", currencyCode: "USD", reportedValue: { raw: 123 } }];
-        return Response.json({ timeseries: { result: [{ annualTotalRevenue: obs, EQT07_12M: obs }] } });
+      if (url.pathname.includes("timeseries/") && /(?:annualTotalRevenue|EQT07_3M|EQT07_12M)/.test(url.searchParams.get("type"))) {
+        const symbol = decodeURIComponent(url.pathname.split("/").pop());
+        const obs = [{ asOfDate: "2025-12-31", periodType: "12M", currencyCode: "USD", reportedValue: { raw: 123 } }];
+        const result = url.searchParams.get("type").split(",").map(type => ({
+          meta: { symbol: [symbol], type: [type] },
+          [type]: type === "annualTotalRevenue" ? obs : /^EQT07_(3M|12M)$/.test(type) ?
+            [{ ...obs[0], periodType: type.split("_")[1], restatedValue: { raw: 123 } }] : [],
+        }));
+        return Response.json({ timeseries: { result } });
       }
       return new Response("restricted", { status: 403 });
     };
@@ -102,7 +110,7 @@ async function testYahooSync() {
   try {
     writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], includeDiscovery: false }));
     const plan = await report("--manifest", manifest, "--dry-run");
-    assert.equal(plan.dynamicRequests, 0, "implicit discovery must preserve manifest false");
+    assert.equal(plan.manifest.includeDiscovery, false, "implicit discovery must preserve manifest false");
     const exhaustive = await report("--symbol", "LOCAL", "--yahoo", "all", "--strategy", "exhaustive", "--no-discover", "--dry-run");
     assert.equal(exhaustive.manifest.strategy, "exhaustive");
     assert.equal(plan.manifest.strategy, "full", "new Yahoo all plans default to full");
@@ -111,8 +119,12 @@ async function testYahooSync() {
     writeFileSync(manifest, JSON.stringify({ symbols: ["LOCAL"], strategy: "exhaustive" }));
     assert.equal((await report("--manifest", manifest, "--dry-run")).manifest.strategy, "exhaustive");
     assert.equal((await report("--manifest", manifest, "--strategy", "incremental", "--dry-run")).manifest.strategy, "incremental");
+    const light = await report("--symbol", "NEW", "--yahoo", "compact", "--dry-run");
+    assert.equal(light.byDataset.statements, 1);
+    assert.equal(light.byDataset.chart, 1);
+    assert.deepEqual(light.manifest.outputs, ["standard"]);
     for (const args of [
-      ["--symbol", "NEW", "--dry-run"], ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
+      ["--sectors", "--dry-run"], ["--resume", "unknown", "--dry-run"],
       ["--symbol", "NEW", "--yahoo", "compact", "--max-requests", "1"],
       ["--symbol", "NEW", "--all"], ["--manifest", manifest, "--symbol", "NEW"],
       ["--resume", "unknown", "--no-discover"], ["--all", "--full", "--dry-run"],
@@ -162,6 +174,7 @@ async function testYahooSync() {
       assert.equal(throttled.compatibility.reason, "paused");
       assert.equal(db.prepare("SELECT COUNT(*) n FROM sync_state").get()?.n, 0);
       db.prepare("UPDATE yahoo_runs SET retry_at_ms=0 WHERE id=?").run(throttled.runId);
+      db.prepare("DELETE FROM yahoo_host_retry_at").run();
       // Simulate a process killed after claiming the compatible projection.
       assert.equal(db.prepare("UPDATE yahoo_compat_sync SET status='running' WHERE run_id=?").run(throttled.runId).changes, 1);
       const result = await report("--resume", throttled.runId);
@@ -173,15 +186,18 @@ async function testYahooSync() {
       assert.equal(Number((await getBars("LOCAL", "1d"))?.[0].close), 42);
       assert.equal(Number((await getFinancials("LOCAL"))?.periods[0].fields["Total Revenue"]), 123);
       const after = readFileSync(log, "utf8");
-      assert.match(after, /chart\/REMOTE\?interval=1d&period1=946684800&/, "full history survives resume");
-      assert.match(after, /chart\/REMOTE\?interval=5m&[^\n]*includePrePost=false(?:\n|$)/, "5m survives resume");
+      assert.doesNotMatch(after, /chart\/REMOTE\?interval=1d&period1=946684800&/, "compatibility must not repeat Yahoo history fetch");
       const repeated = await report("--resume", result.runId);
       assert.deepEqual(repeated.compatibility.results, result.compatibility.results);
       assert.equal(readFileSync(log, "utf8"), after, "terminal resume must not repeat legacy sync");
       const mixed = await report("--all", "--incremental", "--no-discover");
-      assert.deepEqual(mixed.compatibility.results.map((r: any) => r.symbol), ["LOCAL", "OTHER"]);
-      const stored = db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(mixed.runId);
-      assert.deepEqual(JSON.parse(String(stored?.manifest_json)).symbols, ["REMOTE"]);
+      assert.deepEqual(mixed.compatibility.results.map((r: any) => r.symbol), ["LOCAL"]);
+      assert.equal(mixed.reports.length, 2);
+      assert.ok(mixed.parts.some((p: any) => p.id.startsWith("investing:")));
+      const stored = mixed.reports.map((r: any) =>
+        JSON.parse(db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(r.runId).manifest_json));
+      assert.deepEqual(stored.map((m: any) => m.symbols[0]).sort(), ["OTHER", "REMOTE"]);
+      assert.deepEqual(stored.find((m: any) => m.symbols[0] === "OTHER").outputs, ["standard"]);
       const beforeBudget = readFileSync(log, "utf8");
       const budget = await report("--symbol", "LOCAL", "--full", "--no-discover", "--max-requests", "5000");
       assert.notEqual(budget.status, "paused");
@@ -192,7 +208,17 @@ async function testYahooSync() {
       assert.equal(unknown.compatibility.results.length, 0);
       assert.equal(db.prepare("SELECT COUNT(*) n FROM instruments").get()?.n, 2);
       await sync("--symbol", "LOCAL", "--yahoo", "compact");
-      assert.match((await sync("--symbol", "LOCAL")).stdout, /synced LOCAL/);
+      const lightRun = await report("--symbol", "LOCAL");
+      assert.ok(lightRun.parts.some((p: any) => p.id === "project:" + lightRun.id));
+      assert.ok(db.prepare("SELECT 1 FROM yahoo_capture_refs WHERE run_id=?").get(lightRun.id));
+      const beforeBatch = readFileSync(log, "utf8");
+      const capped = await report("--all", "--yahoo", "compact", "--max-requests", "1");
+      assert.equal(capped.resumeId, capped.id);
+      assert.equal(capped.reports.length, 2);
+      assert.equal(readFileSync(log, "utf8").slice(beforeBatch.length).trim().split("\n").length, 1);
+      const resumed = await report("--resume", capped.id, "--max-requests", "30");
+      assert.deepEqual(resumed.reports.map((r: any) => r.runId), capped.reports.map((r: any) => r.runId));
+      assert.doesNotMatch(readFileSync(log, "utf8").slice(beforeBatch.length), /investing.com/);
     } finally {
       conn.close();
     }
@@ -352,9 +378,9 @@ async function main() {
   const dryPlan = JSON.parse(dryRun.stdout);
   assert.equal(dryPlan.manifest.strategy, "full");
   assert.ok(dryPlan.knownRequests > 100, "dry-run must expose the exhaustive task floor");
-  assert.equal(dryPlan.byDataset.statements, 21);
+  assert.equal(dryPlan.byDataset.statements, 22);
   assert.ok(dryPlan.byDataset.series > 0, "full plans include series even without discovery");
-  assert.equal(dryPlan.dynamicRequests, 0);
+  assert.equal(dryPlan.manifest.includeDiscovery, false);
 
   // unknown command -> error on stderr + exit 1.
   const bad = await runCli(["frobnicate"]);

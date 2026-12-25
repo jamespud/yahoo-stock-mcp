@@ -1,5 +1,5 @@
 // Provider smoke test (no DB required): verifies both data sources are reachable.
-import { fetchYahooSummary, fetchYahooBars, fetchYahooNews } from "../src/providers/yahoo.js";
+import { fetchYahooSummary, fetchYahooBars, fetchYahooNews } from "./yahoo-canary-client.js";
 import { fetchInvestingSnapshot } from "../src/providers/investing.js";
 
 const symbol = process.argv[2] ?? "NVDA";

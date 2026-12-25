@@ -2,7 +2,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { resolveTargets } from "../services/yahoo-sync-mode.js";
-import { syncOne, syncSectors } from "../services/sync.service.js";
+import { execute as executeYahooCommand, probe as probeYahooCommand } from "../services/yahoo-command.js";
+import { buildSlice } from "../services/yahoo-output-job.js";
+import { checkWarehouse, queryWarehouse } from "../quant/warehouse.js";
+import { refreshStock } from "../services/yahoo-stock-refresh.js";
+import { syncSectors } from "../services/sync.service.js";
 import {
   catalogForQuery,
   planYahooFull,
@@ -462,7 +466,7 @@ server.tool(
 
 server.tool(
   "sync_stock",
-  "Sync a stock from providers into the local SQLite database. full = complete history from 2000; incremental = only new data.",
+  "Refresh one stock from archived Yahoo responses and independent Investing data. Resume a paused refresh with sync_yahoo using resumeId.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     mode: z.enum(["incremental", "full"]).default("incremental"),
@@ -470,8 +474,7 @@ server.tool(
   },
   async ({ symbol, mode, intraday }) =>
     guard(async () => {
-      const r = await syncOne(symbol, { full: mode === "full", intraday: intraday ?? null });
-      return { synced: symbol, mode, syncedIntraday: intraday ?? null, ...r };
+      return refreshStock(symbol, mode, intraday, { timeBudgetMs: 20_000 });
     })
 );
 
@@ -481,6 +484,13 @@ const yahooManifestSchema = z.object({
   symbols: z.array(z.string().min(1)).optional(),
   regions: z.array(z.string().min(1)).optional(),
   universe: z.array(z.string().min(1)).optional(),
+  probeMarkets: z.array(z.string().min(1)).optional(),
+  depth: z.number().int().min(0).max(4).optional(),
+  priority: z.number().int().optional(),
+  datasets: z.array(z.string().min(1)).optional(),
+  outputs: z.array(z.enum(["archive", "standard", "analytics"])).optional(),
+  from: z.string().min(1).optional(),
+  to: z.string().min(1).optional(),
   queries: z.array(z.string().min(1)).optional(),
   screens: z.array(z.string().min(1)).optional().describe("Yahoo predefined screener IDs"),
   sectors: z.array(z.string().min(1)).optional(),
@@ -510,7 +520,7 @@ server.tool(
     if (resume) {
       if (strategy !== undefined) throw new Error("strategy cannot be changed on resume");
       if (dryRun) throw new Error("dryRun requires manifest and cannot resume a run");
-      return resumeYahooFull(resume, options);
+      return executeYahooCommand({ resume }, { ...options, dryRun: false });
     }
     if (!manifest) throw new Error("one of manifest or resume is required");
     const validated = validateManifest({
@@ -523,9 +533,15 @@ server.tool(
       const targets = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, validated.symbols, "all");
       validated.symbols = [...new Set(targets.map(target => target.yahooSymbol))];
     }
-    if (dryRun) return planYahooFull(validated);
-    return runYahooFull(validated, options);
+    return executeYahooCommand(validated, { ...options, dryRun });
   })
+);
+
+server.tool(
+  "probe_yahoo",
+  "Run bounded read-only Yahoo market diagnostics without writing business snapshots or changing budgets.",
+  { market: z.string().trim().min(1).describe("Yahoo market region, e.g. US, HK or JP") },
+  async ({ market }) => guard(() => probeYahooCommand(market))
 );
 
 server.tool(
@@ -544,16 +560,24 @@ server.tool(
 
 server.tool(
   "get_yahoo_series",
-  "Read stored Yahoo series observations, fields, templates or capabilities. Pass nextOffset as offset for the next page.",
+  "Read stored Yahoo series observations, fields, templates or capabilities. Repeat the same view and filters with nextCursor as cursor to stay on the original snapshot.",
   {
     runId: z.string().trim().min(1).optional().describe("Defaults to the latest run"),
     symbol: z.string().trim().min(1).optional().describe("Yahoo symbol for observations or capabilities"),
     key: z.string().trim().min(1).optional().describe("Series key, e.g. EQT07_12M (except templates)"),
     view: z.enum(["fields", "observations", "templates", "capabilities"]).default("observations"),
-    offset: z.number().int().min(0).default(0),
+    cursor: z.string().min(1).optional().describe("Opaque nextCursor from the previous page"),
+    offset: z.number().int().min(0).optional().describe("Legacy replay only. Cannot be combined with cursor."),
     limit: z.number().int().min(1).max(500).default(100),
   },
-  async (filters) => guard(() => queryYahooSeries(filters))
+  async (filters) => guard(async () => {
+    const page = await queryYahooSeries(filters);
+    // Preserve the original empty-response shape for callers probing coverage.
+    if (!page.rows.length && !filters.cursor) {
+      return { runId: page.runId, view: page.view, rows: [], nextOffset: null };
+    }
+    return page;
+  })
 );
 
 server.tool(
@@ -570,6 +594,7 @@ server.tool(
     valueContains: z.string().optional(),
     valueType: z.enum(["null", "boolean", "number", "string", "array", "object"]).optional(),
     cursor: z.string().optional(),
+    scanBytes: z.number().int().min(1).max(16777216).optional().describe("Soft scan limit in uncompressed bytes. One whole object can exceed it. Continue even after an empty page when nextCursor is set."),
     limit: z.number().int().min(1).max(500).optional().default(100),
   },
   async (args) => guard(() => queryYahooLeaves(args))
@@ -589,6 +614,27 @@ server.tool(
     const payload = await readYahooPayload({ runId, captureId, pointer, offset, maxBytes });
     if (!payload) throw new Error(`Yahoo capture not found: ${captureId}`);
     return payload;
+  })
+);
+
+server.tool(
+  "get_yahoo_analytics",
+  "Inspect, build or query the optional versioned Yahoo analytics warehouse.",
+  {
+    operation: z.enum(["check", "build", "query"]),
+    inputId: z.string().trim().min(1).optional(),
+    jobId: z.string().trim().min(1).optional(),
+    generationId: z.string().trim().min(1).optional(),
+    request: z.record(z.unknown()).optional(),
+  },
+  async ({ operation, inputId, jobId, generationId, request }) => guard(async () => {
+    if (operation === "check") return { available: await checkWarehouse(AbortSignal.timeout(20_000)) };
+    if (operation === "build") {
+      if (!inputId) throw new Error("inputId is required for build");
+      return buildSlice(inputId, jobId, AbortSignal.timeout(20_000));
+    }
+    if (!generationId) throw new Error("generationId is required for query");
+    return queryWarehouse(generationId, request ?? {});
   })
 );
 

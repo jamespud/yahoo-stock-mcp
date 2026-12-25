@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 
 export type HttpMethod = "GET" | "POST";
+
+// Yahoo keeps the class separator in the underlying ticker (BRK-B), while
+// the OCC contract root omits it (BRKB). Never normalize the underlying itself.
+export function matchesOptionRoot(symbol: string, root: string): boolean {
+  const ticker = symbol.toUpperCase();
+  const candidate = root.toUpperCase();
+  return candidate === ticker ||
+    (/^[A-Z]{1,4}-[A-Z]$/.test(ticker) && candidate === ticker.replace("-", ""));
+}
 export type TaskStatus = "pending" | "running" | "complete" | "restricted" | "limited" | "failed" | "paused" | "unprobed";
 
 export interface Manifest {
@@ -8,6 +17,13 @@ export interface Manifest {
   symbols?: string[];
   regions?: string[];
   universe?: string[];
+  probeMarkets?: string[];
+  depth?: 0 | 1 | 2 | 3 | 4;
+  priority?: number;
+  datasets?: string[];
+  outputs?: ("archive" | "standard" | "analytics")[];
+  from?: string;
+  to?: string;
   queries?: string[];
   screens?: string[];
   sectors?: string[];
@@ -112,6 +128,13 @@ export interface RunReport {
   tasks: Record<string, number>;
   datasets: string[];
   issues: string[];
+  reusedCaptures?: number;
+  screens?: Array<{
+    scopeKey: string; versionId: string; rawUnique: number; total: number | null;
+    matched: number; memberComplete: boolean; rankComplete: boolean; gaps: string[];
+  }>;
+  depthQueue?: Array<{layer:number; queued:number; expanded:number}>;
+  layers?: Array<{layer:number; total:number; complete:number; pending:number}>;
   resumeId: string;
   retryAt?: string;
   series?: {

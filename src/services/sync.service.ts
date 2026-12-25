@@ -1,34 +1,12 @@
 import { config } from "../config.js";
 // Reads and writes both go through the unified backend: the SQLite path performs no MySQL I/O.
-import { query } from "../storage/sqlite.js";
-import { execute, executeBatch, replaceBatch, upsertUpdates, type Statement } from "../storage/write.js";
+import { query, sqliteDatabase } from "../storage/sqlite.js";
+import { execute, executeBatch, upsertUpdates } from "../storage/write.js";
 import { priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
 import { fetchInvestingSnapshot, type InvestingSnapshot } from "../providers/investing.js";
-import { needsInvestingIdentity, type Provider } from "../providers/priority.js";
+import { type Provider } from "../providers/priority.js";
 import { canonicalizeRatioValue } from "../providers/ratios.js";
-import {
-  extractCalendarEvents,
-  extractDividendsFromSummary,
-  extractEarningsTrend,
-  extractFundHolders,
-  extractHolderBreakdown,
-  extractInstitutionalHolders,
-  extractInsiderTransactions,
-  extractRatiosFromSummary,
-  extractRecommendationTrend,
-  extractShortInterest,
-  extractTopHoldings,
-  extractUpgradeDowngrades,
-  type SectorHolding,
-  yahooNum,
-  fetchYahooBars,
-  fetchYahooFundamentals,
-  fetchYahooIntradayBars,
-  fetchYahooNews,
-  fetchYahooOptions,
-  fetchYahooSummary,
-} from "../providers/yahoo.js";
-import type { AnalystForecast, Bar, CompanyEvent, Dividend, FinancialField, NewsItem, OptionLeg, RatioValue } from "../providers/types.js";
+import type { AnalystForecast, CompanyEvent, Dividend, FinancialField, RatioValue } from "../providers/types.js";
 
 interface InstrumentRow {
   id: number;
@@ -88,28 +66,6 @@ export interface SyncComponentResult {
 }
 export type SyncStatus = "success" | "partial" | "failed";
 
-export function missingEquityRevenueSeries(
-  quoteType: unknown,
-  fields: FinancialField[]
-): string[] {
-  if (quoteType !== "EQUITY") return [];
-  const periods = new Set(fields.map((field) => field.periodType));
-  if (periods.size === 0) return ["annualTotalRevenue", "quarterlyTotalRevenue"];
-
-  const missing: string[] = [];
-  const hasRevenue = (periodType: FinancialField["periodType"]) => fields.some(
-    (field) =>
-      field.statementType === "INCOME" &&
-      field.periodType === periodType &&
-      field.fieldName === "Total Revenue" &&
-      field.value != null &&
-      Number.isFinite(field.value)
-  );
-  if (periods.has("ANNUAL") && !hasRevenue("ANNUAL")) missing.push("annualTotalRevenue");
-  if (periods.has("QUARTERLY") && !hasRevenue("QUARTERLY")) missing.push("quarterlyTotalRevenue");
-  return missing;
-}
-
 export function summarizeSyncStatus(components: Record<string, SyncComponentResult>): SyncStatus {
   const attempted = Object.values(components).filter((c) => c.status !== "skipped");
   const failed = attempted.filter((c) => c.status === "failed").length;
@@ -122,324 +78,63 @@ export function summarizeBatchSyncStatus(statuses: SyncStatus[]): SyncStatus {
   return statuses.every((status) => status === "failed") ? "failed" : "partial";
 }
 
-export interface ChecklistTask {
-  name: string;
-  run: () => Promise<void>;
-}
-
-export interface ChecklistRunResult {
-  attempted: number;
-  completed: number;
-  warnings: string[];
-}
-
-export async function runChecklistTasks(tasks: ChecklistTask[]): Promise<ChecklistRunResult> {
-  const warnings: string[] = [];
-  let completed = 0;
-
-  for (const task of tasks) {
-    try {
-      await task.run();
-      completed++;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const warning = `yahooChecklist.${task.name}: ${message}`;
-      warnings.push(warning);
-      console.warn(`[checklist:${task.name}] failed: ${message}`);
-    }
-  }
-
-  return { attempted: tasks.length, completed, warnings };
-}
-
-export async function persistSyncState(
+// Only projection can advance quote and bar cursors. Provider completion
+// records the aggregate outcome without rewriting either cursor.
+export function recordStockOutcome(
+  db: Awaited<ReturnType<typeof sqliteDatabase>>,
   instrumentId: number,
   full: boolean,
-  status: SyncStatus,
-  lastBarDate: unknown,
-  warnings: string[],
-  quoteSucceeded: boolean
-): Promise<void> {
-  const errorCount = warnings.length;
-  const lastError = warnings.length ? warnings[warnings.length - 1] : null;
-  const stateColumns =
-    "instrument_id, full_synced, last_full_sync_at, last_incremental_at, last_bar_date, last_quote_at, error_count, last_error";
-  if (full) {
-    if (status === "success") {
-      const stateColumns =
-        "instrument_id, full_synced, last_full_sync_at, last_incremental_at, last_bar_date, last_quote_at, error_count, last_error";
-      await execute(
-        {
-          sql:
-            `INSERT INTO sync_state (${stateColumns})` +
-            ` VALUES (?, 1, CURRENT_TIMESTAMP, NULL, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END, ?, ?)` +
-            ` ON CONFLICT (instrument_id) DO UPDATE SET` +
-            ` full_synced = 1, last_full_sync_at = CURRENT_TIMESTAMP, last_bar_date = excluded.last_bar_date,` +
-            ` last_quote_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE sync_state.last_quote_at END,` +
-            ` error_count = excluded.error_count, last_error = excluded.last_error`,
-          params: [instrumentId, lastBarDate ?? null, quoteSucceeded ? 1 : 0, errorCount, lastError, quoteSucceeded ? 1 : 0],
-        },
-        "sync_state full success"
-      );
-      return;
-    }
-
-    await execute(
-      {
-        sql:
-          `INSERT INTO sync_state (${stateColumns})` +
-          ` VALUES (?, 0, NULL, NULL, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END, ?, ?)` +
-          ` ON CONFLICT (instrument_id) DO UPDATE SET last_bar_date = excluded.last_bar_date,` +
-          ` last_quote_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE sync_state.last_quote_at END,` +
-          ` error_count = excluded.error_count, last_error = excluded.last_error`,
-        params: [instrumentId, lastBarDate ?? null, quoteSucceeded ? 1 : 0, errorCount, lastError, quoteSucceeded ? 1 : 0],
-      },
-      "sync_state full failure"
-    );
-    return;
-  }
-  await execute(
-    {
-      sql:
-        `INSERT INTO sync_state (${stateColumns})` +
-        ` VALUES (?, 0, NULL, CURRENT_TIMESTAMP, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END, ?, ?)` +
-        ` ON CONFLICT (instrument_id) DO UPDATE SET last_incremental_at = CURRENT_TIMESTAMP,` +
-        ` last_bar_date = excluded.last_bar_date,` +
-        ` last_quote_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE sync_state.last_quote_at END,` +
-        ` error_count = excluded.error_count, last_error = excluded.last_error`,
-      params: [instrumentId, lastBarDate ?? null, quoteSucceeded ? 1 : 0, errorCount, lastError, quoteSucceeded ? 1 : 0],
-    },
-    "sync_state incremental"
-  );
+  success: boolean,
+  warnings: readonly string[]
+): void {
+  const fullSuccess = Number(full && success);
+  db.prepare(`INSERT INTO sync_state
+    (instrument_id,full_synced,last_full_sync_at,last_incremental_at,error_count,last_error)
+    VALUES (?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?)
+    ON CONFLICT(instrument_id) DO UPDATE SET
+      full_synced=MAX(sync_state.full_synced,excluded.full_synced),
+      last_full_sync_at=COALESCE(excluded.last_full_sync_at,sync_state.last_full_sync_at),
+      last_incremental_at=COALESCE(excluded.last_incremental_at,sync_state.last_incremental_at),
+      error_count=excluded.error_count, last_error=excluded.last_error`)
+    .run(instrumentId, fullSuccess, fullSuccess, Number(!full), warnings.length, warnings.at(-1) ?? null);
 }
 
-export interface CanonicalInstrumentProfile {
-  name: string | null;
-  exchange: string | null;
-  currency: string | null;
-  yahooSymbol: string | null;
-  investingId: number | null;
-  sector: string | null;
-  industry: string | null;
-  businessSummary: string | null;
-  employees: number | null;
-  website: string | null;
-  streetAddress: string | null;
-  city: string | null;
-  country: string | null;
-  phone: string | null;
-}
-
-export function mergeInstrumentProfile(
-  primary: Provider,
-  yahooModules: Record<string, any> | null | undefined,
-  investing: InvestingSnapshot | null | undefined,
-  existing: Partial<CanonicalInstrumentProfile> = {}
-): CanonicalInstrumentProfile {
-  const assetProfile = yahooModules?.assetProfile ?? {};
-  const price = yahooModules?.price ?? {};
-  const quoteType = yahooModules?.quoteType ?? {};
-  const inv = investing?.profile ?? ({} as InvestingSnapshot["profile"]);
-  const pick = <T>(
-    current: T | null | undefined,
-    yahooValue: T | null | undefined,
-    investingValue: T | null | undefined
-  ): T | null => {
-    const [primaryValue, fallbackValue] =
-      primary === "yahoo" ? [yahooValue, investingValue] : [investingValue, yahooValue];
-    return primaryValue ?? current ?? fallbackValue ?? null;
-  };
-  return {
-    name: pick(existing.name, price.longName ?? quoteType.longName, investing?.identity.name),
-    exchange: pick(existing.exchange, price.exchangeName, investing?.identity.exchange),
-    currency: price.currency ?? existing.currency ?? null,
-    yahooSymbol: price.symbol ?? existing.yahooSymbol ?? null,
-    investingId: investing?.identity.investingId ?? existing.investingId ?? null,
-    sector: pick(existing.sector, assetProfile.sector, inv.sector),
-    industry: pick(existing.industry, assetProfile.industry, inv.industry),
-    businessSummary: pick(existing.businessSummary, assetProfile.longBusinessSummary, inv.businessSummary),
-    employees: pick(existing.employees, assetProfile.fullTimeEmployees?.raw ?? assetProfile.fullTimeEmployees, inv.employees),
-    website: pick(existing.website, assetProfile.website, inv.web),
-    streetAddress: pick(existing.streetAddress, assetProfile.address1, inv.streetAddress),
-    city: pick(existing.city, assetProfile.city, inv.city),
-    country: pick(existing.country, assetProfile.country, inv.country),
-    phone: pick(existing.phone, assetProfile.phone, inv.phone),
-  };
-}
-
-export async function applyInstrumentProfile(
+async function applyInvestingProfile(
   instrumentId: number,
-  yahooModules: Record<string, any> | null | undefined,
-  investing: InvestingSnapshot | null | undefined,
-  primary: Provider = config.primaryProvider
+  { identity, profile }: InvestingSnapshot,
+  primary: Provider
 ): Promise<void> {
-  const rows = await query<any[]>(
-    `SELECT name, exchange, currency, yahoo_symbol, investing_id, sector, industry, business_summary,
-            employees, website, street_address, city, country, phone
-     FROM instruments WHERE id = ?`,
-    [instrumentId]
-  );
-  const row = rows[0] ?? {};
-  const existing: Partial<CanonicalInstrumentProfile> = {
-    name: row.name ?? null,
-    exchange: row.exchange ?? null,
-    currency: row.currency ?? null,
-    yahooSymbol: row.yahoo_symbol ?? null,
-    investingId: row.investing_id ?? null,
-    sector: row.sector ?? null,
-    industry: row.industry ?? null,
-    businessSummary: row.business_summary ?? null,
-    employees: row.employees ?? null,
-    website: row.website ?? null,
-    streetAddress: row.street_address ?? null,
-    city: row.city ?? null,
-    country: row.country ?? null,
-    phone: row.phone ?? null,
+  // Resolve provider priority against the current row in the write itself.
+  const fields = {
+    name: identity.name, exchange: identity.exchange, sector: profile.sector,
+    industry: profile.industry, business_summary: profile.businessSummary,
+    employees: profile.employees, website: profile.web, street_address: profile.streetAddress,
+    city: profile.city, country: profile.country, phone: profile.phone,
   };
-  const p = mergeInstrumentProfile(primary, yahooModules, investing, existing);
-  await execute(
-    {
-      sql:
-        `UPDATE instruments SET
-           name = ?, exchange = ?, currency = ?, yahoo_symbol = ?, investing_id = ?,
-           sector = ?, industry = ?, business_summary = ?, employees = ?, website = ?,
-           street_address = ?, city = ?, country = ?, phone = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?`,
-      params: [
-        p.name, p.exchange, p.currency, p.yahooSymbol, p.investingId,
-        p.sector, p.industry, p.businessSummary, p.employees, p.website,
-        p.streetAddress, p.city, p.country, p.phone, instrumentId,
-      ],
-    },
-    "instruments profile update"
+  const updates = Object.keys(fields).map(column =>
+    primary === "investing" ? `${column}=COALESCE(?,${column})` : `${column}=COALESCE(${column},?)`
   );
+  await execute({
+    sql: `UPDATE instruments SET investing_id=COALESCE(?,investing_id), ${updates.join(", ")},
+            updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+    params: [identity.investingId, ...Object.values(fields).map(value => value ?? null), instrumentId],
+  }, "Investing profile update");
 }
 
-// ── instrument resolution ───────────────────────────────────────
-
-export interface InstrumentResolvers {
-  yahoo: typeof fetchYahooSummary;
-  investing: typeof fetchInvestingSnapshot;
+// Only Investing may write through these helpers. Yahoo data requires a V6 capture.
+function requireInvesting(rows: readonly {source: string}[]) {
+  if (rows.some(row => row.source !== "investing")) throw new Error("Yahoo writes require archived V6 evidence");
 }
 
-const DEFAULT_INSTRUMENT_RESOLVERS: InstrumentResolvers = {
-  yahoo: fetchYahooSummary,
-  investing: fetchInvestingSnapshot,
-};
-
-export async function ensureInstrument(
-  symbol: string,
-  resolvers: InstrumentResolvers = DEFAULT_INSTRUMENT_RESOLVERS
-): Promise<InstrumentRow> {
-  const existing = await query<InstrumentRow[]>(
-    "SELECT id, symbol, yahoo_symbol, investing_id FROM instruments WHERE symbol = ?",
-    [symbol]
-  );
-  if (existing.length > 0) return existing[0];
-
-  const yahoo = await resolvers.yahoo(symbol).catch(() => null);
-  const primary = config.primaryProvider;
-  // Skip investing once Yahoo gave the identity; asking again only slows instrument/sector creation down
-  const investing = needsInvestingIdentity(primary, yahoo?.modules)
-    ? await resolvers.investing(symbol).catch(() => null)
-    : null;
-
-  if (!yahoo && !investing) {
-    throw new Error(`unable to resolve instrument: ${symbol}`);
-  }
-
-  const canonical = mergeInstrumentProfile(primary, yahoo?.modules, investing);
-
-  const columns =
-    "symbol, name, exchange, currency, yahoo_symbol, investing_id, sector, industry, business_summary, employees, website, street_address, city, country, phone";
-  const updates =
-    "name = excluded.name, exchange = excluded.exchange, currency = excluded.currency, " +
-    "yahoo_symbol = excluded.yahoo_symbol, investing_id = excluded.investing_id, sector = excluded.sector, " +
-    "industry = excluded.industry, business_summary = excluded.business_summary, employees = excluded.employees, " +
-    "website = excluded.website, street_address = excluded.street_address, city = excluded.city, " +
-    "country = excluded.country, phone = excluded.phone";
-  await execute(
-    {
-      sql:
-        `INSERT INTO instruments (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` +
-        ` ON CONFLICT (symbol) DO UPDATE SET ${updates}`,
-      params: [
-        symbol, canonical.name ?? symbol, canonical.exchange, canonical.currency,
-        canonical.yahooSymbol ?? symbol,
-        canonical.investingId,
-        canonical.sector,
-        canonical.industry,
-        canonical.businessSummary,
-        canonical.employees,
-        canonical.website,
-        canonical.streetAddress,
-        canonical.city,
-        canonical.country,
-        canonical.phone,
-      ],
-    },
-    "instruments upsert"
-  );
-  // The id comes from the read-back (never from an insert id): the same flow works on both
-  // backends and returns the full row, not just the id.
-  const row = await query<InstrumentRow[]>(
-    "SELECT id, symbol, yahoo_symbol, investing_id FROM instruments WHERE symbol = ?",
-    [symbol]
-  );
-  return row[0];
-}
-
-// ── bars ────────────────────────────────────────────────────────
-
-async function syncBars(instrument: InstrumentRow, from: string, to: string): Promise<number> {
-  const bars = await fetchYahooBars(instrument.yahoo_symbol ?? instrument.symbol, "1d", from, to);
-  if (bars.length === 0) return 0;
-  const barColumns = "instrument_id, trade_date, open, high, low, close, adj_close, volume, source";
-  const barUpdates = upsertUpdates(["open", "high", "low", "close", "adj_close", "volume"]);
-  const stmts = bars.map((b) => ({
-    sql:
-      `INSERT INTO daily_bars (${barColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` +
-      ` ON CONFLICT (instrument_id, trade_date, source) DO UPDATE SET ${barUpdates}`,
-    params: [
-      instrument.id,
-      b.date,
-      b.open,
-      b.high,
-      b.low,
-      b.close,
-      b.adjClose,
-      b.volume,
-      b.source,
-    ],
-    // DECIMAL(18,4) columns, quantized once at the storage boundary.
-    decimals: [
-      { index: 2, column: "daily_bars.open" },
-      { index: 3, column: "daily_bars.high" },
-      { index: 4, column: "daily_bars.low" },
-      { index: 5, column: "daily_bars.close" },
-      { index: 6, column: "daily_bars.adj_close" },
-    ],
-  }));
-  for (let i = 0; i < stmts.length; i += 500) {
-    await executeBatch(stmts.slice(i, i + 500), "daily_bars");
-  }
-  return bars.length;
-}
-
-// ── financial statements / ratios ───────────────────────────────
-
-/**
- * Financial-field writes: the provider named by `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` overrides, the
- * other one only fills values the primary has not written.
- */
 export async function saveFinancials(
   instrumentId: number,
   fields: FinancialField[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  requireInvesting(fields);
   const observed = fields.filter((f) => f.value != null);
   if (observed.length === 0) return;
-  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis"]);
+  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis", "yahoo_version_id"]);
   const stmtColumns =
     "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source, value_basis";
   const stmts = observed.map((f) => ({
@@ -462,6 +157,7 @@ export async function saveRatios(
   ratios: RatioValue[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  requireInvesting(ratios);
   const observed = ratios
     .map(canonicalizeRatioValue)
     .filter((r) => r.value != null);
@@ -503,6 +199,7 @@ export async function saveAnalystForecast(
   instrumentId: number,
   forecast: AnalystForecast
 ): Promise<boolean> {
+  requireInvesting([forecast]);
   const [latest] = await query<any[]>(
     `SELECT consensus, n_buy, n_hold, n_sell, n_estimates, target_high, target_low, target_mean
      FROM analyst_forecasts
@@ -560,6 +257,7 @@ export async function saveDividends(
   dividends: Dividend[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  requireInvesting(dividends);
   if (dividends.length === 0) return;
   const mergeColumns = ["amount", "pay_date", "ttm_dividend", "yield_pct"];
   const keep = priorityMergeClause(primary, "dividends", mergeColumns);
@@ -583,6 +281,7 @@ export async function saveCompanyEvents(
   events: CompanyEvent[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  requireInvesting(events);
   if (events.length === 0) return;
   const mergeColumns = ["event_date", "details"];
   const keep = priorityMergeClause(primary, "company_events", mergeColumns);
@@ -596,254 +295,6 @@ export async function saveCompanyEvents(
   await executeBatch(stmts, "company_events");
 }
 
-export async function saveNews(instrumentId: number, news: NewsItem[]): Promise<void> {
-  if (news.length === 0) return;
-  const newsCols = "id, symbols, title, link, publisher, published_at, news_type";
-  const newsMerge = upsertUpdates(["symbols", "title", "link", "publisher", "published_at", "news_type"]);
-  const statements: Statement[] = [];
-  for (const item of news) {
-    statements.push({
-      sql:
-        `INSERT INTO news_articles (${newsCols}) VALUES (?, ?, ?, ?, ?, ?, ?)` +
-        ` ON CONFLICT (id) DO UPDATE SET ${newsMerge.replace(
-          /([a-z_]+) = excluded\.([a-z_]+)/g,
-          "$1 = COALESCE(excluded.$2, news_articles.$1)"
-        )}`,
-      params: [item.id, item.symbols, item.title, item.link, item.publisher, item.publishedAt, item.type],
-    });
-    statements.push({
-      sql:
-        "INSERT INTO instrument_news (instrument_id, news_id) VALUES (?, ?)" +
-        " ON CONFLICT (instrument_id, news_id) DO NOTHING",
-      params: [instrumentId, item.id],
-    });
-  }
-  await executeBatch(statements, "news");
-}
-
-export async function saveYahooOptionsSnapshot(
-  instrumentId: number,
-  legs: OptionLeg[]
-): Promise<void> {
-  const optionColumns =
-    "instrument_id, contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, source";
-  const optionInsert = `INSERT INTO options (${optionColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')`;
-  const statements = legs.map((leg) => ({
-    sql: optionInsert,
-    params: [
-      instrumentId,
-      leg.contractSymbol,
-      leg.expiration,
-      leg.optionType,
-      leg.strike,
-      leg.lastPrice,
-      leg.bid,
-      leg.ask,
-      leg.volume,
-      leg.openInterest,
-      leg.impliedVol,
-      leg.inTheMoney ? 1 : 0,
-      leg.currency,
-    ],
-    decimals: [
-      { index: 4, column: "options.strike" },
-      { index: 5, column: "options.last_price" },
-      { index: 6, column: "options.bid" },
-      { index: 7, column: "options.ask" },
-      { index: 10, column: "options.implied_vol" },
-    ],
-  }));
-  await replaceBatch(
-    {
-      sql: "DELETE FROM options WHERE instrument_id = ? AND source = 'yahoo'",
-      params: [instrumentId],
-    },
-    statements,
-    "options snapshot"
-  );
-}
-
-export async function saveYahooSectorMembersSnapshot(
-  sectorCode: string,
-  members: SectorHolding[]
-): Promise<void> {
-  const memberUpd = upsertUpdates(["name", "weight"]);
-  const memberCols = "sector_code, symbol, name, weight, source";
-  const statements = members.map((member) => ({
-    sql:
-      `INSERT INTO sector_members (${memberCols}) VALUES (?, ?, ?, ?, 'yahoo')` +
-      ` ON CONFLICT (sector_code, symbol) DO UPDATE SET ${memberUpd}`,
-    params: [sectorCode, member.symbol, member.name, member.weight],
-    decimals: [{ index: 3, column: "sector_members.weight" }],
-  }));
-  await replaceBatch(
-    {
-      sql: "DELETE FROM sector_members WHERE sector_code = ? AND source = 'yahoo'",
-      params: [sectorCode],
-    },
-    statements,
-    "sector members snapshot"
-  );
-}
-
-// ── data-checklist persistence (Yahoo modules / Investing calendar) ──
-
-/** Persist the new data-checklist rows from the already-fetched Yahoo quoteSummary modules. */
-async function syncYahooChecklist(
-  instrument: InstrumentRow,
-  modules: Record<string, any>
-): Promise<ChecklistRunResult> {
-  // Collect every dataset first, then run them sequentially with per-task isolation.
-  const tasks: ChecklistTask[] = [];
-  const safe = (name: string, run: () => Promise<void>) => {
-    tasks.push({ name, run });
-  };
-
-  safe("short_interest", async () => {
-    const si = extractShortInterest(modules);
-    if (!si) return;
-    const cols =
-      "instrument_id, as_of, shares_short, shares_short_prior_month, short_ratio, short_percent_of_float, shares_percent_shares_out, short_date, source";
-    const upd = upsertUpdates([
-      "shares_short", "shares_short_prior_month", "short_ratio",
-      "short_percent_of_float", "shares_percent_shares_out", "short_date",
-    ]);
-    await execute(
-      {
-        sql: `INSERT INTO short_interest (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, as_of, source) DO UPDATE SET ${upd}`,
-        params: [instrument.id, si.asOf, si.sharesShort, si.sharesShortPriorMonth, si.shortRatio, si.shortPercentOfFloat, si.sharesPercentSharesOut, si.shortDate],
-        decimals: [
-          { index: 2, column: "short_interest.shares_short" },
-          { index: 3, column: "short_interest.shares_short_prior_month" },
-          { index: 4, column: "short_interest.short_ratio" },
-          { index: 5, column: "short_interest.short_percent_of_float" },
-          { index: 6, column: "short_interest.shares_percent_shares_out" },
-        ],
-      },
-      "short_interest"
-    );
-  });
-
-  safe("holder_breakdown", async () => {
-    const hb = extractHolderBreakdown(modules);
-    if (!hb) return;
-    const cols =
-      "instrument_id, as_of, insiders_percent, institutions_percent, institutions_float_percent, institutions_count, source";
-    const upd = upsertUpdates([
-      "insiders_percent", "institutions_percent", "institutions_float_percent", "institutions_count",
-    ]);
-    await execute(
-      {
-        sql: `INSERT INTO holder_breakdown (${cols}) VALUES (?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, as_of, source) DO UPDATE SET ${upd}`,
-        params: [instrument.id, hb.asOf, hb.insidersPercent, hb.institutionsPercent, hb.institutionsFloatPercent, hb.institutionsCount],
-        decimals: [
-          { index: 2, column: "holder_breakdown.insiders_percent" },
-          { index: 3, column: "holder_breakdown.institutions_percent" },
-          { index: 4, column: "holder_breakdown.institutions_float_percent" },
-        ],
-      },
-      "holder_breakdown"
-    );
-  });
-
-  safe("insider_transactions", async () => {
-    const insiders = extractInsiderTransactions(modules);
-    if (!insiders.length) return;
-    const upd = upsertUpdates(["shares", "value"]);
-    const cols =
-      "instrument_id, transaction_date, insider_name, title, transaction_text, shares, value, ownership, source";
-    const stmts = insiders.map((t) => ({
-      sql: `INSERT INTO insider_transactions (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, transaction_date, insider_name, transaction_text_key) DO UPDATE SET ${upd}`,
-      params: [instrument.id, t.transactionDate, t.insiderName, t.title, t.transactionText, t.shares, t.value, t.ownership],
-      decimals: [
-        { index: 5, column: "insider_transactions.shares" },
-        { index: 6, column: "insider_transactions.value" },
-      ],
-    }));
-    await executeBatch(stmts, "insider_transactions");
-  });
-
-  safe("analyst_actions", async () => {
-    const actions = extractUpgradeDowngrades(modules);
-    if (!actions.length) return;
-    const upd = upsertUpdates([
-      "action_type", "price_target_action", "current_price_target", "prior_price_target",
-    ]);
-    const cols =
-      "instrument_id, action_date, firm, from_grade, to_grade, action_type, price_target_action, current_price_target, prior_price_target, source";
-    const stmts = actions.map((a) => ({
-      sql: `INSERT INTO analyst_actions (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, action_date, firm_key, to_grade_key, from_grade_key, action_type_key, price_target_action_key) DO UPDATE SET ${upd}`,
-      params: [instrument.id, a.actionDate, a.firm, a.fromGrade, a.toGrade, a.actionType, a.priceTargetAction, a.currentPriceTarget, a.priorPriceTarget],
-      decimals: [
-        { index: 7, column: "analyst_actions.current_price_target" },
-        { index: 8, column: "analyst_actions.prior_price_target" },
-      ],
-    }));
-    await executeBatch(stmts, "analyst_actions");
-  });
-
-  safe("company_events", async () => {
-    await saveCompanyEvents(instrument.id, extractCalendarEvents(modules));
-  });
-
-  safe("earnings_trend", async () => {
-    const etrend = extractEarningsTrend(modules);
-    if (!etrend.length) return;
-    const upd = upsertUpdates([
-      "eps_estimate", "eps_low", "eps_high", "eps_growth", "revenue_estimate", "revenue_growth",
-      "n_analysts", "eps_current", "eps_7d_ago", "eps_30d_ago", "eps_60d_ago", "eps_90d_ago",
-      "up_7d", "up_30d", "down_7d", "down_30d",
-    ]);
-    const cols =
-      "instrument_id, period_end, period_label, eps_estimate, eps_low, eps_high, eps_growth, revenue_estimate, revenue_growth, n_analysts, eps_current, eps_7d_ago, eps_30d_ago, eps_60d_ago, eps_90d_ago, up_7d, up_30d, down_7d, down_30d, source";
-    const placeholders = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yahoo'";
-    const epsDecimals = [3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14].map((i) => ({
-      index: i,
-      column: `earnings_trend.${["", "", "", "eps_estimate", "eps_low", "eps_high", "eps_growth", "revenue_estimate", "revenue_growth", "", "eps_current", "eps_7d_ago", "eps_30d_ago", "eps_60d_ago", "eps_90d_ago"][i]}`,
-    }));
-    const stmts = etrend.map((t) => ({
-      sql: `INSERT INTO earnings_trend (${cols}) VALUES (${placeholders}) ON CONFLICT (instrument_id, period_end, source) DO UPDATE SET ${upd}`,
-      params: [instrument.id, t.periodEnd, t.periodLabel, t.epsEstimate, t.epsLow, t.epsHigh, t.epsGrowth,
-        t.revenueEstimate, t.revenueGrowth, t.nAnalysts, t.epsCurrent, t.eps7dAgo, t.eps30dAgo, t.eps60dAgo, t.eps90dAgo,
-        t.up7d, t.up30d, t.down7d, t.down30d],
-      decimals: epsDecimals,
-    }));
-    await executeBatch(stmts, "earnings_trend");
-  });
-
-  safe("recommendation_trend", async () => {
-    const rectrend = extractRecommendationTrend(modules);
-    if (!rectrend.length) return;
-    const upd = upsertUpdates(["strong_buy", "buy", "hold", "sell", "strong_sell"]);
-    const cols = "instrument_id, period_label, strong_buy, buy, hold, sell, strong_sell, source";
-    const stmts = rectrend.map((t) => ({
-      sql: `INSERT INTO recommendation_trend (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, period_label, source) DO UPDATE SET ${upd}`,
-      params: [instrument.id, t.periodLabel, t.strongBuy, t.buy, t.hold, t.sell, t.strongSell],
-    }));
-    await executeBatch(stmts, "recommendation_trend");
-  });
-
-  safe("fund_holders", async () => {
-    const funds = extractFundHolders(modules);
-    if (!funds.length) return;
-    const upd = upsertUpdates(["pct_held", "position", "value", "pct_change"]);
-    const cols = "instrument_id, holding_date, owner_name, pct_held, position, value, pct_change, source";
-    const stmts = funds.map((f) => ({
-      sql: `INSERT INTO fund_holders (${cols}) VALUES (?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${upd}`,
-      params: [instrument.id, f.holdingDate, f.ownerName, f.pctHeld, f.position, f.value, f.pctChange],
-      decimals: [
-        { index: 3, column: "fund_holders.pct_held" },
-        { index: 4, column: "fund_holders.position" },
-        { index: 5, column: "fund_holders.value" },
-        { index: 6, column: "fund_holders.pct_change" },
-      ],
-    }));
-    await executeBatch(stmts, "fund_holders");
-  });
-
-  return runChecklistTasks(tasks);
-}
-
 async function syncInvestingCalendar(instrument: InstrumentRow, nextEarningsDate: string | null): Promise<void> {
   if (!nextEarningsDate) return;
   await saveCompanyEvents(instrument.id, [{
@@ -854,64 +305,36 @@ async function syncInvestingCalendar(instrument: InstrumentRow, nextEarningsDate
   }]);
 }
 
-/** Sync intraday bars into intraday_bars (Yahoo chart API). */
-async function syncIntradayBars(instrument: InstrumentRow, interval: IntradayInterval, days = 7): Promise<number> {
-  const from = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-  // An explicit end date includes its entire UTC day. Stop at now for a live sync.
-  const bars = await fetchYahooIntradayBars(instrument.yahoo_symbol ?? instrument.symbol, interval, from);
-  if (!bars.length) return 0;
-  const intradayCols = "instrument_id, ts, bar_interval, open, high, low, close, volume, source";
-  const intradayUpd = upsertUpdates(["open", "high", "low", "close", "volume"]);
-  const stmts = bars.map((b) => ({
-    sql:
-      `INSERT INTO intraday_bars (${intradayCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')` +
-      ` ON CONFLICT (instrument_id, bar_interval, ts) DO UPDATE SET ${intradayUpd}`,
-    params: [instrument.id, b.ts.replace("T", " ").replace("Z", ""), interval, b.open, b.high, b.low, b.close, b.volume],
-    decimals: [
-      { index: 3, column: "intraday_bars.open" },
-      { index: 4, column: "intraday_bars.high" },
-      { index: 5, column: "intraday_bars.low" },
-      { index: 6, column: "intraday_bars.close" },
-    ],
-  }));
-  for (let i = 0; i < stmts.length; i += 500) {
-    await executeBatch(stmts.slice(i, i + 500), "intraday_bars");
+// Race only the read. A late HTTP response cannot enter the persistence path,
+// and the caller can release its run lease before returning a paused result.
+async function investingSnapshot(symbol: string, signal?: AbortSignal) {
+  if (!signal) return fetchInvestingSnapshot(symbol);
+  signal.throwIfAborted();
+  let interrupt!: () => void;
+  const stop = new Promise<null>(resolve => {
+    interrupt = () => resolve(null);
+    signal.addEventListener("abort", interrupt, { once: true });
+  });
+  try {
+    return await Promise.race([fetchInvestingSnapshot(symbol), stop]);
+  } finally {
+    signal.removeEventListener("abort", interrupt);
   }
-  return bars.length;
 }
 
-// ── full sync ───────────────────────────────────────────────────
-
-export async function syncOne(
-  symbol: string,
-  opts: { full: boolean; intraday?: IntradayInterval | null }
-): Promise<{
-  symbol: string;
-  status: SyncStatus;
-  bars: number;
-  barSource: "yahoo" | null;
-  news: number;
-  options: number;
-  intraday: number;
-  components: Record<string, SyncComponentResult>;
-  warnings: string[];
-}> {
-  const instrument = await ensureInstrument(symbol);
+export async function syncInvesting(
+  symbol: string, opts: { signal?: AbortSignal } = {}
+) {
+  const [instrument] = await query<InstrumentRow[]>(
+    "SELECT id,symbol,yahoo_symbol,investing_id FROM instruments WHERE symbol=?", [symbol]
+  );
+  if (!instrument) throw new Error("missing projected instrument: " + symbol);
   const today = new Date().toISOString().slice(0, 10);
   const warnings: string[] = [];
   const components: Record<string, SyncComponentResult> = {
-    bars: { status: "skipped" },
-    yahooSummary: { status: "skipped" },
-    yahooChecklist: { status: "skipped" },
-    investingSnapshot: { status: "skipped" },
-    profile: { status: "skipped" },
-    yahooFundamentals: { status: "skipped" },
-    news: { status: "skipped" },
-    options: { status: "skipped" },
-    intraday: { status: "skipped" },
+    investingSnapshot: {status: "skipped"},
+    profile: {status: "skipped"},
   };
-  const result: { symbol: string; bars: number; barSource: "yahoo" | null; news: number; options: number; intraday: number } =
-    { symbol, bars: 0, barSource: null, news: 0, options: 0, intraday: 0 };
   const failed = (component: string, err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
     components[component] = { status: "failed", error: message };
@@ -919,177 +342,87 @@ export async function syncOne(
     console.warn(`[${symbol}] ${component} failed: ${message}`);
   };
 
-  // 1. bars
-  try {
-    const from = opts.full ? config.barsStartDate : await incrementalBarsStart(instrument.id);
-    result.bars = await syncBars(instrument, from, today);
-    result.barSource = "yahoo";
-    components.bars = { status: "ok", count: result.bars };
-  } catch (e) {
-    failed("bars", e);
-  }
-
-  // 2. yahoo summary (quote, ratios, dividends, forecast, holders)
-  const summary = await fetchYahooSummary(instrument.yahoo_symbol ?? symbol)
-    .catch((e) => {
-      failed("yahooSummary", e);
-      return null;
-    });
-  if (summary) {
-    try {
-      const modules = summary.modules;
-    await saveRatios(instrument.id, extractRatiosFromSummary(modules, symbol, today));
-
-    // dividends from yahoo
-    await saveDividends(instrument.id, extractDividendsFromSummary(modules));
-
-    // forecast from yahoo financialData
-    const fd = modules.financialData ?? {};
-    if (yahooNum(fd.targetMeanPrice) != null) {
-      await saveAnalystForecast(instrument.id, {
-        asOf: new Date().toISOString().slice(0, 19).replace("T", " "),
-        consensus: fd.recommendationKey ?? null,
-        nBuy: null,
-        nHold: null,
-        nSell: null,
-        nEstimates: yahooNum(fd.numberOfAnalystOpinions),
-        targetHigh: yahooNum(fd.targetHighPrice),
-        targetLow: yahooNum(fd.targetLowPrice),
-        targetMean: yahooNum(fd.targetMeanPrice),
-        source: "yahoo",
-      });
-    }
-
-    // holders from yahoo institutionOwnership
-    const holderUpd = upsertUpdates(["shares_held", "percent_of_shares", "total_value"]);
-    const holderCols = "instrument_id, holding_date, owner_name, shares_held, percent_of_shares, percent_of_portfolio, shares_changed, total_value, source";
-    const holderStmts = extractInstitutionalHolders(modules)
-      .slice(0, 30)
-      .map((h) => ({
-        sql: `INSERT INTO holders (${holderCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${holderUpd}`,
-        params: [
-          instrument.id,
-          h.holdingDate,
-          h.ownerName,
-          h.sharesHeld,
-          h.percentOfShares,
-          h.percentOfPortfolio,
-          h.sharesChanged,
-          h.totalValue,
-        ],
-      decimals: [
-        { index: 3, column: "holders.shares_held" },
-        { index: 4, column: "holders.percent_of_shares" },
-        { index: 5, column: "holders.percent_of_portfolio" },
-        { index: 6, column: "holders.shares_changed" },
-        { index: 7, column: "holders.total_value" },
-      ],
-      }));
-    if (holderStmts.length) await executeBatch(holderStmts, "holders");
-
-    // data checklist: short interest / holder breakdown / insiders / analyst actions /
-    // forward events / earnings trend / recommendation trend / fund holders
-      components.yahooSummary = { status: "ok" };
-      try {
-        const checklist = await syncYahooChecklist(instrument, modules);
-        if (checklist.warnings.length) {
-          components.yahooChecklist = {
-            status: "failed",
-            error: checklist.warnings.join("; "),
-          };
-          warnings.push(...checklist.warnings);
-        } else {
-          components.yahooChecklist = { status: "ok", count: checklist.completed };
-        }
-      } catch (e) {
-        failed("yahooChecklist", e);
-      }
-    } catch (e) {
-      failed("yahooSummary", e);
-    }
-  }
-
-  // 3. investing snapshot (financials, ratios, dividends, forecast, profile, holders, earnings)
-  const snapshot = await fetchInvestingSnapshot(instrument.yahoo_symbol ?? symbol)
+  const snapshot = await investingSnapshot(instrument.yahoo_symbol ?? symbol, opts.signal)
     .catch((e) => {
       failed("investingSnapshot", e);
       return null;
     });
+  opts.signal?.throwIfAborted();
   if (snapshot) {
     try {
-    await saveFinancials(instrument.id, snapshot.financials);
-    await saveRatios(instrument.id, snapshot.ratios);
-    await saveDividends(instrument.id, snapshot.dividends);
-    const summaryKeep = priorityReplaceClause(config.primaryProvider, "dividends_summary", [
-      "dividend_yield", "payout_ratio", "annualized_payout", "five_year_growth", "next_dividend_date",
-    ]);
-    await execute(
-      {
-        sql:
-          `INSERT INTO dividends_summary (instrument_id, dividend_yield, payout_ratio, annualized_payout, five_year_growth, next_dividend_date, source)` +
-          ` VALUES (?, ?, ?, ?, ?, ?, 'investing')` +
-          ` ON CONFLICT (instrument_id) DO UPDATE SET ${summaryKeep.sql}`,
+      await saveFinancials(instrument.id, snapshot.financials);
+      await saveRatios(instrument.id, snapshot.ratios);
+      await saveDividends(instrument.id, snapshot.dividends);
+      const summaryKeep = priorityReplaceClause(config.primaryProvider, "dividends_summary", [
+        "dividend_yield", "payout_ratio", "annualized_payout", "five_year_growth", "next_dividend_date",
+      ]);
+      await execute(
+        {
+          sql:
+            `INSERT INTO dividends_summary (instrument_id, dividend_yield, payout_ratio, annualized_payout, five_year_growth, next_dividend_date, source)` +
+            ` VALUES (?, ?, ?, ?, ?, ?, 'investing')` +
+            ` ON CONFLICT (instrument_id) DO UPDATE SET ${summaryKeep.sql}`,
+          decimals: [
+            { index: 1, column: "dividends_summary.dividend_yield" },
+            { index: 2, column: "dividends_summary.payout_ratio" },
+            { index: 3, column: "dividends_summary.annualized_payout" },
+            { index: 4, column: "dividends_summary.five_year_growth" },
+          ],
+          params: [
+          instrument.id,
+          snapshot.dividendSummary.yield,
+          snapshot.dividendSummary.payoutRatio,
+          snapshot.dividendSummary.annualizedPayout,
+          snapshot.dividendSummary.fiveYearGrowth,
+            snapshot.dividendSummary.nextDividendDate,
+            ...summaryKeep.params,
+          ],
+        },
+        "dividends_summary"
+      );
+
+      if (snapshot.forecast) {
+        await saveAnalystForecast(instrument.id, snapshot.forecast);
+      }
+
+      const holderUpd = upsertUpdates(["shares_held", "percent_of_shares", "total_value"]);
+      const holderCols = "instrument_id, holding_date, owner_name, shares_held, percent_of_shares, percent_of_portfolio, shares_changed, total_value, source";
+      const holderStmts2 = snapshot.holders.map((h) => ({
+        sql: `INSERT INTO holders (${holderCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${holderUpd}`,
+        params: [instrument.id, h.holdingDate, h.ownerName, h.sharesHeld, h.percentOfShares, h.percentOfPortfolio, h.sharesChanged, h.totalValue],
         decimals: [
-          { index: 1, column: "dividends_summary.dividend_yield" },
-          { index: 2, column: "dividends_summary.payout_ratio" },
-          { index: 3, column: "dividends_summary.annualized_payout" },
-          { index: 4, column: "dividends_summary.five_year_growth" },
+          { index: 3, column: "holders.shares_held" },
+          { index: 4, column: "holders.percent_of_shares" },
+          { index: 5, column: "holders.percent_of_portfolio" },
+          { index: 6, column: "holders.shares_changed" },
+          { index: 7, column: "holders.total_value" },
         ],
-        params: [
-        instrument.id,
-        snapshot.dividendSummary.yield,
-        snapshot.dividendSummary.payoutRatio,
-        snapshot.dividendSummary.annualizedPayout,
-        snapshot.dividendSummary.fiveYearGrowth,
-          snapshot.dividendSummary.nextDividendDate,
-          ...summaryKeep.params,
+      }));
+      if (holderStmts2.length) await executeBatch(holderStmts2, "holders");
+
+      if (snapshot.institutionalHoldings.percent != null) {
+        await saveRatios(instrument.id, [{
+          metric: "institutional_holdings_pct",
+          value: snapshot.institutionalHoldings.percent,
+          asOf: today,
+          source: "investing",
+        }]);
+      }
+
+      const earnUpd = upsertUpdates(["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]);
+      const earnCols =
+        "instrument_id, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source";
+      const earnStmts = snapshot.earnings.map((e) => ({
+        sql: `INSERT INTO earnings (${earnCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, report_year, report_month, source) DO UPDATE SET ${earnUpd}`,
+        params: [instrument.id, e.reportYear, e.reportMonth, e.reportDate, e.epsActual, e.epsForecast, e.revenueActual, e.revenueForecast],
+        decimals: [
+          { index: 4, column: "earnings.eps_actual" },
+          { index: 5, column: "earnings.eps_forecast" },
+          { index: 6, column: "earnings.revenue_actual" },
+          { index: 7, column: "earnings.revenue_forecast" },
         ],
-      },
-      "dividends_summary"
-    );
-
-    if (snapshot.forecast) {
-      await saveAnalystForecast(instrument.id, snapshot.forecast);
-    }
-
-    const holderUpd = upsertUpdates(["shares_held", "percent_of_shares", "total_value"]);
-    const holderCols = "instrument_id, holding_date, owner_name, shares_held, percent_of_shares, percent_of_portfolio, shares_changed, total_value, source";
-    const holderStmts2 = snapshot.holders.map((h) => ({
-      sql: `INSERT INTO holders (${holderCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${holderUpd}`,
-      params: [instrument.id, h.holdingDate, h.ownerName, h.sharesHeld, h.percentOfShares, h.percentOfPortfolio, h.sharesChanged, h.totalValue],
-      decimals: [
-        { index: 3, column: "holders.shares_held" },
-        { index: 4, column: "holders.percent_of_shares" },
-        { index: 5, column: "holders.percent_of_portfolio" },
-        { index: 6, column: "holders.shares_changed" },
-        { index: 7, column: "holders.total_value" },
-      ],
-    }));
-    if (holderStmts2.length) await executeBatch(holderStmts2, "holders");
-
-    if (snapshot.institutionalHoldings.percent != null) {
-      await saveRatios(instrument.id, [{
-        metric: "institutional_holdings_pct",
-        value: snapshot.institutionalHoldings.percent,
-        asOf: today,
-        source: "investing",
-      }]);
-    }
-
-    const earnUpd = upsertUpdates(["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]);
-    const earnCols =
-      "instrument_id, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source";
-    const earnStmts = snapshot.earnings.map((e) => ({
-      sql: `INSERT INTO earnings (${earnCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, report_year, report_month, source) DO UPDATE SET ${earnUpd}`,
-      params: [instrument.id, e.reportYear, e.reportMonth, e.reportDate, e.epsActual, e.epsForecast, e.revenueActual, e.revenueForecast],
-      decimals: [
-        { index: 4, column: "earnings.eps_actual" },
-        { index: 5, column: "earnings.eps_forecast" },
-        { index: 6, column: "earnings.revenue_actual" },
-        { index: 7, column: "earnings.revenue_forecast" },
-      ],
-    }));
-    if (earnStmts.length) await executeBatch(earnStmts, "earnings");
+      }));
+      if (earnStmts.length) await executeBatch(earnStmts, "earnings");
 
       // forward calendar: next earnings date from investing
       await syncInvestingCalendar(instrument, snapshot.nextEarningsDate);
@@ -1099,88 +432,18 @@ export async function syncOne(
     }
   }
 
-  // Apply one canonical profile refresh after both provider payloads are known.
-  if (summary || snapshot) {
+  if (snapshot) {
     try {
-      await applyInstrumentProfile(instrument.id, summary?.modules, snapshot, config.primaryProvider);
+      await applyInvestingProfile(instrument.id, snapshot, config.primaryProvider);
       components.profile = { status: "ok" };
     } catch (e) {
       failed("profile", e);
     }
   }
 
-  // 4. financial statements from yahoo fundamentals (unauthenticated, structured)
-  try {
-    const fetched = await fetchYahooFundamentals(instrument.yahoo_symbol ?? symbol);
-    const blocked = await query<{series_key:string}[]>(
-      "SELECT DISTINCT series_key FROM yahoo_field_mappings WHERE ambiguous=1 AND series_key IN ('EQT07_12M','EQT07_3M')", []);
-    const yahooFinancials = fetched.filter(f => f.fieldName!=="Total Revenue" || f.valueBasis!=="restated" ||
-      !blocked.some(b=>b.series_key===(f.periodType==="ANNUAL"?"EQT07_12M":"EQT07_3M")));
-    await saveFinancials(instrument.id, yahooFinancials);
-    const missingRevenue = missingEquityRevenueSeries(
-      summary?.modules.quoteType?.quoteType,
-      yahooFinancials
-    );
-    if (missingRevenue.length > 0) {
-      failed(
-        "yahooFundamentals",
-        new Error(`missing Total Revenue series: ${missingRevenue.join(", ")}`)
-      );
-      components.yahooFundamentals.count = yahooFinancials.length;
-    } else {
-      components.yahooFundamentals = { status: "ok", count: yahooFinancials.length };
-    }
-  } catch (e) {
-    failed("yahooFundamentals", e);
-  }
-
-  // 5. news
-  try {
-    const news = await fetchYahooNews(instrument.yahoo_symbol ?? symbol, config.newsCount);
-    await saveNews(instrument.id, news);
-    result.news = news.length;
-    components.news = { status: "ok", count: result.news };
-  } catch (e) {
-    failed("news", e);
-  }
-
-  // 6. options (snapshot of near-term chain)
-  try {
-    const legs = await fetchYahooOptions(instrument.yahoo_symbol ?? symbol);
-    await saveYahooOptionsSnapshot(instrument.id, legs);
-    result.options = legs.length;
-    components.options = { status: "ok", count: result.options };
-  } catch (e) {
-    failed("options", e);
-  }
-
-  // 6.5 intraday bars (optional)
-  if (opts.intraday) {
-    try {
-      result.intraday = await syncIntradayBars(instrument, opts.intraday);
-      components.intraday = { status: "ok", count: result.intraday };
-    } catch (e) {
-      failed("intraday", e);
-    }
-  }
-
-  // 7. sync state
-  const lastBarDate = await query<any[]>(
-    "SELECT MAX(trade_date) AS d FROM daily_bars WHERE instrument_id = ? AND source = 'yahoo'",
-    [instrument.id]
-  );
   const status = summarizeSyncStatus(components);
-  await persistSyncState(
-    instrument.id,
-    opts.full,
-    status,
-    lastBarDate[0]?.d ?? null,
-    warnings,
-    components.yahooSummary.status === "ok"
-  );
-
   return {
-    ...result,
+    symbol,
     status,
     components,
     warnings,
@@ -1191,38 +454,6 @@ export interface BatchSyncItemResult {
   symbol: string;
   status: SyncStatus;
   error?: string;
-}
-
-export interface BatchSyncResult {
-  status: SyncStatus;
-  results: BatchSyncItemResult[];
-}
-
-
-export async function syncAll(
-  opts: { full: boolean; intraday?: IntradayInterval | null }
-): Promise<BatchSyncResult> {
-  const rows = await query<Array<{ symbol: string }>>("SELECT symbol FROM instruments ORDER BY symbol");
-  const results: BatchSyncItemResult[] = [];
-
-  for (const r of rows) {
-    try {
-      const res = await syncOne(r.symbol, opts);
-      results.push({ symbol: r.symbol, status: res.status });
-      console.log(
-        `[${r.symbol}] status=${res.status} bars=${res.bars} source=${res.barSource ?? "none"} news=${res.news} options=${res.options} intraday=${res.intraday}`
-      );
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      results.push({ symbol: r.symbol, status: "failed", error: message });
-      console.error(`[${r.symbol}] status=failed sync failed: ${message}`);
-    }
-  }
-
-  return {
-    status: summarizeBatchSyncStatus(results.map((result) => result.status)),
-    results,
-  };
 }
 
 // ── sector data (GICS sector ETFs + top holdings) ──────────────
@@ -1240,6 +471,7 @@ export function shouldSyncSectorMembers(opts: { members?: boolean } = {}): boole
 }
 
 export interface SectorSyncResult {
+  runId?: string;
   sector_code: string;
   name: string;
   bars: number;
@@ -1260,87 +492,30 @@ async function syncSectorEtf(
   sector: SectorRow,
   opts: { members: boolean }
 ): Promise<Omit<SectorSyncResult, "sector_code" | "name">> {
-  const today = new Date().toISOString().slice(0, 10);
-  const etf = sector.etf_symbol;
-  const instrument = await ensureInstrument(etf);
-  // No dialect difference here, but the write still has to go through the unified backend so the
-  // SQLite path never touches MySQL.
-  await execute(
-    {
-      sql: "UPDATE sectors SET instrument_id = ? WHERE sector_code = ?",
-      params: [instrument.id, sector.sector_code],
-    },
-    "sectors instrument link"
-  );
-
-  const components: Record<string, SyncComponentResult> = {
-    bars: { status: "skipped" },
-    yahooSummary: { status: "skipped" },
-    members: { status: "skipped" },
-  };
-  const warnings: string[] = [];
-  const failed = (component: string, err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    components[component] = { status: "failed", error: message };
-    warnings.push(`${component}: ${message}`);
-    console.warn(`[sector:${sector.sector_code}] ${component} failed: ${message}`);
-  };
-
-  let barsN = 0;
-  try {
-    const from = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-    const bars = await fetchYahooBars(instrument.yahoo_symbol ?? etf, "1d", from, today);
-    if (bars.length) {
-      const etfCols = "instrument_id, trade_date, open, high, low, close, adj_close, volume, source";
-      const etfUpd = upsertUpdates(["open", "high", "low", "close", "adj_close", "volume"]);
-      const stmts = bars.map((b) => ({
-        sql:
-          `INSERT INTO daily_bars (${etfCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'yahoo')` +
-          ` ON CONFLICT (instrument_id, trade_date, source) DO UPDATE SET ${etfUpd}`,
-        params: [instrument.id, b.date, b.open, b.high, b.low, b.close, b.adjClose, b.volume],
-        decimals: [
-          { index: 2, column: "daily_bars.open" },
-          { index: 3, column: "daily_bars.high" },
-          { index: 4, column: "daily_bars.low" },
-          { index: 5, column: "daily_bars.close" },
-          { index: 6, column: "daily_bars.adj_close" },
-        ],
-      }));
-      for (let i = 0; i < stmts.length; i += 500) await executeBatch(stmts.slice(i, i + 500), "daily_bars");
-      barsN = bars.length;
-    }
-    components.bars = { status: "ok", count: barsN };
-  } catch (e) {
-    failed("bars", e);
+  const { execute } = await import("./yahoo-command.js");
+  const { resolveTargets } = await import("./yahoo-sync-mode.js");
+  const [target] = resolveTargets(process.env.YAHOO_STOCK_MCP_SQLITE_PATH, [sector.etf_symbol], "all");
+  const from = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  const result = await execute({
+    symbols: [target.yahooSymbol], datasets: ["chart", "summary"], depth: 1, includeDiscovery: false,
+    strategy: "incremental", outputs: ["standard"],
+  }, { stockChart: { from, sector: {code: sector.sector_code, members: opts.members} } });
+  const db = await sqliteDatabase();
+  const linked = db.prepare("SELECT instrument_id FROM sectors WHERE sector_code=?").get(sector.sector_code);
+  const bars = db.prepare("SELECT count(*) n FROM daily_bars WHERE instrument_id=? AND source='yahoo' AND trade_date>=?")
+    .get(linked?.instrument_id ?? null, from)?.n ?? 0;
+  const members = opts.members ? db.prepare("SELECT count(*) n FROM sector_members WHERE sector_code=? AND source='yahoo'")
+    .get(sector.sector_code)?.n ?? 0 : 0;
+  const components: Record<string, SyncComponentResult> = {};
+  for (const [component, dataset] of [["bars", "chart"], ["yahooSummary", "summary"]]) {
+    const status = db.prepare("SELECT status FROM yahoo_tasks WHERE run_id=? AND dataset=?").get(result.id, dataset);
+    components[component] = {status: status?.status === "complete" ? "ok" : "failed"};
   }
-
-  let summary: Awaited<ReturnType<typeof fetchYahooSummary>> | null = null;
-  try {
-    summary = await fetchYahooSummary(instrument.yahoo_symbol ?? etf);
-    await saveRatios(instrument.id, extractRatiosFromSummary(summary.modules, etf, today));
-    components.yahooSummary = { status: "ok" };
-  } catch (e) {
-    failed("yahooSummary", e);
-  }
-
-  let membersN = 0;
-  if (opts.members && summary) {
-    try {
-      const members = extractTopHoldings(summary.modules);
-      await saveYahooSectorMembersSnapshot(sector.sector_code, members);
-      membersN = members.length;
-      components.members = { status: "ok", count: membersN };
-    } catch (e) {
-      failed("members", e);
-    }
-  }
-
+  components.members = {status: !opts.members ? "skipped" : members && result.exitCode === 0 ? "ok" : "failed"};
   return {
-    bars: barsN,
-    members: membersN,
-    status: summarizeSyncStatus(components),
-    components,
-    warnings,
+    runId: result.id, bars: Number(bars), members: Number(members), components,
+    status: result.exitCode === 0 ? "success" : result.exitCode === 2 ? "partial" : "failed",
+    warnings: result.parts.flatMap(p => p.reasons ?? []),
   };
 }
 

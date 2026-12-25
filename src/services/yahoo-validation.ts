@@ -1,8 +1,9 @@
 import type { SeriesPage } from "./yahoo-backfill.js";
 import type { YahooObservation } from "../providers/yahoo-observations.js";
-import { makeTask, type YahooTask, type Capture } from "../providers/yahoo-contracts.js";
+import { makeTask, matchesOptionRoot, type YahooTask, type Capture } from "../providers/yahoo-contracts.js";
 import { YAHOO_EXTRA_PROBE_KEYS } from "../providers/yahoo-financial-catalog.js";
 import { sqliteDatabase } from "../storage/sqlite.js";
+import { readCaptureBody } from "../storage/yahoo-objects.js";
 
 const extra = new Set<string>(YAHOO_EXTRA_PROBE_KEYS);
 const revenueKeys = ["EQT07_12M", "annualTotalRevenue", "EQT07_3M", "quarterlyTotalRevenue"];
@@ -40,11 +41,12 @@ export async function revenueGap(runId: string, task: YahooTask, page: SeriesPag
   if (pending) return null;
   const quote = db
     .prepare(
-      "SELECT body_text FROM yahoo_captures WHERE run_id=? AND dataset='quote' AND scope_key=? AND http_status=200",
+      "SELECT id AS capture_id FROM yahoo_captures WHERE run_id=? AND dataset='quote' AND scope_key=? AND http_status=200",
     )
     .get(runId, task.scopeKey);
   const symbol = task.scopeKey.slice(7).toUpperCase();
-  const quoteType = quote && readJson(String(quote.body_text))?.quoteResponse?.result?.[0]?.quoteType;
+  const quoteText = quote ? (await readCaptureBody(db, runId, String(quote.capture_id))).toString("utf8") : "";
+  const quoteType = quote && readJson(quoteText)?.quoteResponse?.result?.[0]?.quoteType;
   if (quoteType && quoteType !== "EQUITY") return null;
   // Only validated, current observations can establish revenue. The last
   // batch is still in memory until its capture and status commit together.
@@ -94,10 +96,7 @@ export async function revenueGap(runId: string, task: YahooTask, page: SeriesPag
   return missing.length ? symbol + " missing revenue: " + missing.join(", ") : null;
 }
 
-function parse(capture: Capture) {
-  return readJson(capture.bodyText);
-}
-function readJson(text: string) {
+export function readJson(text: string) {
   try {
     return JSON.parse(text);
   } catch {
@@ -105,8 +104,11 @@ function readJson(text: string) {
   }
 }
 
-function validOptions(result: any, task: YahooTask, symbol: string): boolean {
+function validOptions(results: any, task: YahooTask, symbol: string): boolean {
+  if (!Array.isArray(results) || results.length !== 1) return false;
+  const [result] = results;
   if (String(result?.underlyingSymbol).toUpperCase() !== symbol || !Array.isArray(result?.options)) return false;
+  if (result.quote?.symbol !== undefined && String(result.quote.symbol).toUpperCase() !== symbol) return false;
   const dates = result.expirationDates;
   if (
     !Array.isArray(dates) ||
@@ -130,13 +132,56 @@ function validOptions(result: any, task: YahooTask, symbol: string): boolean {
         const id = leg?.contractSymbol;
         if (typeof id !== "string" || !id.trim() || ids.has(id) || leg.expiration !== chain.expirationDate)
           return false;
-        const parsed = /^.+(\d{6})([CP])\d{8}$/.exec(id);
-        if (!parsed || parsed[1] !== dateCode || parsed[2] !== side) return false;
+        const parsed = /^(.+)(\d{6})([CP])(\d{8})$/.exec(id);
+        if (!parsed || !matchesOptionRoot(symbol, parsed[1]) || parsed[2] !== dateCode || parsed[3] !== side) return false;
+        // OCC encodes the strike in thousandths. Decode before comparing to avoid rounding the reported strike.
+        if (!Number.isFinite(leg.strike) || leg.strike <= 0 || leg.strike !== Number(parsed[4]) / 1000) return false;
         ids.add(id);
       }
     }
   }
   return task.variant === "root" ? dates.length > 0 : actual.has(Number(task.request.query?.date));
+}
+
+export function isClosedDailyBar(meta: any, timestamp: number, fetchedAt: string): boolean {
+  const observed = Date.parse(fetchedAt) / 1000;
+  if (!Number.isFinite(observed) || timestamp > observed) return false;
+  const session = meta.currentTradingPeriod?.regular;
+  const offset = Number.isFinite(meta.gmtoffset) ? meta.gmtoffset : 0;
+  const localDay = (time: number) => Math.floor((time + offset) / 86400);
+  if (Number.isSafeInteger(session?.start) && Number.isSafeInteger(session.end) && session.end > session.start &&
+      (localDay(timestamp) === localDay(session.start) || (timestamp >= session.start && timestamp < session.end))) {
+    return observed >= session.end;
+  }
+  // Without a session close, do not promote the current trading day's bar.
+  return localDay(timestamp) < localDay(observed);
+}
+
+export function chartWindowStatus(result: any, query: Record<string, unknown>, fetchedAt: string) {
+  const times = result.timestamp;
+  if (!Array.isArray(times) || !times.length) return "empty";
+  const quote = result.indicators?.quote?.[0];
+  const prices = quote?.close;
+  if (!Array.isArray(prices) || prices.length !== times.length) return "malformed";
+  const columns = [quote.open, quote.low, quote.high, quote.volume, result.indicators.adjclose?.[0]?.adjclose];
+  if (columns.some(values => values != null && (!Array.isArray(values) || values.length !== times.length)))
+    return "malformed";
+  const start = Number(query.period1);
+  const end = Number(query.period2);
+  let valid = false;
+  for (const [i, time] of times.entries()) {
+    if (!Number.isSafeInteger(time) || !(time >= start && time < end)) continue;
+    const volume = quote.volume?.[i];
+    if ((prices[i] !== null && !Number.isFinite(prices[i])) ||
+        columns.some(values => values != null && values[i] !== null && !Number.isFinite(values[i])) ||
+        (volume != null && (!Number.isSafeInteger(volume) || volume < 0))) return "malformed";
+    const high = quote.high?.[i], low = quote.low?.[i];
+    if ((high != null && low != null && high < low) ||
+        [quote.open?.[i], prices[i]].some(v => v != null && ((high != null && v > high) || (low != null && v < low))))
+      return "malformed";
+    if (prices[i] !== null && (query.interval !== "1d" || isClosedDailyBar(result.meta, time, fetchedAt))) valid = true;
+  }
+  return valid ? "valid" : "empty";
 }
 
 function hasBusinessValue(value: unknown): boolean {
@@ -151,8 +196,7 @@ function hasBusinessValue(value: unknown): boolean {
   );
 }
 
-export function businessError(task: YahooTask, capture: Capture): string | null {
-  const data = parse(capture);
+export function businessError(task: YahooTask, capture: Capture, data = readJson(capture.bodyText)): string | null {
   const symbol = task.scopeKey.slice(7).toUpperCase();
   const matches = (row: any) => typeof row?.symbol === "string" && row.symbol.toUpperCase() === symbol;
   const invalid = `empty, malformed or mismatched ${task.dataset} response for ${task.scopeKey} ${task.variant}`;
@@ -176,25 +220,15 @@ export function businessError(task: YahooTask, capture: Capture): string | null 
         : invalid;
     }
     case "options":
-      return validOptions(data?.optionChain?.result?.[0], task, symbol) ? null : invalid;
+      return validOptions(data?.optionChain?.result, task, symbol) ? null : invalid;
     case "chart": {
       const result = data?.chart?.result?.[0];
       const interval = task.request.query?.interval;
       const granularity = result?.meta?.dataGranularity;
       if (!matches(result?.meta) || !(granularity === interval || (interval === "60m" && granularity === "1h")))
         return invalid;
-      const times = result.timestamp;
-      const query = task.request.query!;
-      const prices = result.indicators?.quote?.[0]?.close;
-      if (
-        !Array.isArray(times) ||
-        !times.some(
-          (t, i) => Number.isFinite(prices?.[i]) && t >= Number(query.period1) && t < Number(query.period2),
-        )
-      ) {
-        return "no in-window bars";
-      }
-      return null;
+      const window = chartWindowStatus(result, task.request.query!, capture.fetchedAt);
+      return window === "malformed" ? invalid : window === "empty" ? "no in-window bars" : null;
     }
     case "calendar":
       return Array.isArray(finance?.[0]?.documents?.[0]?.rows ?? finance?.[0]?.rows) ? null : invalid;

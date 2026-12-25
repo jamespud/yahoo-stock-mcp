@@ -43,6 +43,21 @@ test("Alpha capabilities are explicit and dependency-aware", () => {
   assert.equal(capabilities.provider_coverage.yahoo_options.status !== "AVAILABLE" || capabilities.provider_coverage.yahoo_options.coverage, true);
 });
 
+test("Alpha preparation accepts an explicit Yahoo v6 availability policy", () => {
+  const policy = capabilities.alpha_job_request_schema.$defs.PrepareStockDatasetJob.properties.availability_policy;
+  assert.ok(!("default" in policy), "The default depends on whether the input is pinned to Yahoo v6");
+  const input = {
+    source: "yahoo", symbols: ["AAPL"], price_basis: "price_basis_unverified",
+    period: {start: "2024-01-01T00:00:00Z", end: "2024-01-05T00:00:00Z"},
+    yahoo_v6: {version_id: "gen-1", as_of_ms: Date.parse("2024-01-03T21:02:00Z"), exploratory: true},
+  };
+  for (const availability_policy of ["observed", "modeled_bar_end_plus_delay"]) {
+    const parsed = prepareAlphaDatasetInput.parse({...input, availability_policy});
+    assert.equal(parsed.availability_policy, availability_policy);
+  }
+  assert.throws(() => prepareAlphaDatasetInput.parse({...input, availability_policy: "declared"}));
+});
+
 test("Zod contracts are strict and cover the public Alpha inputs", () => {
   assert.throws(() => prepareAlphaDatasetInput.parse({source: "yahoo", symbols: ["AAPL"], period: {start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z"}, price_basis: "raw_attested", extra: true}));
   assert.throws(() => captureOptionsSnapshotInput.parse({source: "thetadata", underlying: "AAPL", expirations: ["2026-12-18"]}));

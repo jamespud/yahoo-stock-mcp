@@ -602,3 +602,29 @@ calendar hash and operator version. OHLCV aggregation currently requires raw
 source prices; it does not infer corporate actions or convert adjusted provider
 history into executable raw prices. Calendar interval expansion is capped at
 100,000 cells and derived snapshots retain the 10,000-bar import bound.
+
+
+## Versioned Yahoo warehouse
+
+The optional `warehouse` extra adds DuckDB for read-only analytics over frozen Yahoo
+v6 inputs. The base npm package does not install Python or require this extra. Use
+`npm run test:v6-warehouse` for the Node and Python warehouse contract tests.
+
+Frozen input manifests are addressed by input ID and expose `open_input` /
+`iter_rows` from `stock_quant.warehouse.inputs`. They bind object digests, member
+versions and scoped watermarks into the input identity. `stock_quant.warehouse`
+verifies every frozen object digest, writes immutable Parquet partitions into a
+staging root, carries forward unaffected parent partitions during incremental
+builds, and `src/quant/warehouse.ts` verifies partition sizes, SHA-256 digests,
+schema metadata and the manifest digest before publishing one SQLite generation.
+Queries read only the published manifest with DuckDB and reject missing, modified
+or cross-library files. Generation publication is owned by Node (`src/quant/warehouse.ts`
+and `src/storage/yahoo-generations.ts`); Python reads published generation IDs and
+never mutates production pointers. Warehouse query requests accept `members`,
+`daily`, `intraday`, `financials`, `options` and `news`, with filter-bound opaque
+pagination cursors, latest-generation `not_ready` checks and strict as-of filters.
+Options queries deduplicate repeated contract observations to the latest available
+snapshot and retain quote coverage. CLI and MCP use the same
+`analytics check|build|query` / `get_yahoo_analytics` operation allowlist; a
+committed `jobId` resumes without invoking Python. Optional exploratory reruns
+mark modeled availability delays but never promote them to verified evidence.

@@ -68,7 +68,7 @@ yahoo-stock-mcp server
 
 ## Exhaustive Yahoo capture
 
-The `all` mode is a persistent, resumable capture engine. It stores redacted raw responses plus a lossless JSON Pointer leaf index, so unknown nested fields remain readable without changing a hand-written parser first.
+The `all` mode is a persistent, resumable capture engine. It stores redacted raw responses in content-addressed gzip objects, reconstructs lossless JSON Pointer leaves on read, and keeps manifests, budgets and standard projections in SQLite. Unknown nested fields remain readable without changing a hand-written parser first.
 
 ```bash
 # Plan only: no network and no database writes
@@ -85,17 +85,88 @@ yahoo-stock-mcp sync --yahoo all --resume <runId> --max-requests 5000
 # Explicit market-universe traversal (persisted as a resumable Yahoo queue)
 yahoo-stock-mcp sync --yahoo all --universe US,HK
 
-# Legacy lightweight sync remains available
+# Select the smaller V6 capture scope
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI `--full` selects `all` by default. Incremental runs remember the mode per symbol until you select `--yahoo compact`. Use the quick-start compact command to register a new symbol for conventional queries. After an unbudgeted CLI capture finishes, registered instruments also run the existing sync to update Investing data, conventional tables and sync state. Paused and budgeted runs skip this step. MCP `sync_yahoo` writes the archive only. Use `sync_stock` for conventional tables.
+CLI `--full` selects `all` by default. Incremental runs remember the scope per symbol. For one or all symbols, `--yahoo compact` selects a smaller V6 plan with quotes, profiles, daily bars, optional intraday bars, core statements, the initial options response and the first news page. It skips additional expirations and news pages. The same archive, validation and standard projection pipeline populates conventional tables and can register new symbols.
 
-A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
+Both scopes support previews, budgets and resume. Batch runs share a budget. Paused and budgeted runs skip the separate Investing refresh. MCP `sync_yahoo` defaults to the archive. Its manifest can explicitly request standard projection or analytics. Use `sync_stock` for conventional tables.
 
-Request and byte budgets are cumulative per run. Authentication and retries consume requests. If a response exceeds remaining space, raise the budget and resume to fetch it again. After HTTP 429, resume the same ID at or after `retryAt`. MCP pauses outstanding work after a 20-second slice. One symbol can trigger market-wide screening and several GB of indexed data. Only `--universe` expands the resulting symbols individually. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
+A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new runs and cannot be combined with `--resume`.
 
-Exit code `0` means every task completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
+Request and byte budgets are cumulative per run. The budget ledger also records UTC day and market dimensions; optional `global`, `global:day:<UTC-date>`, `market:<REGION>`, and `market:<REGION>:day:<UTC-date>` limits are enforced as the minimum remaining allowance. Authentication, retries, redirects and stream handshakes consume requests. A response that would exceed the archive ceiling pauses without committing a partial body. HTTP 429 is isolated by host so another Yahoo host can continue; the same host resumes after `retryAt`. MCP pauses outstanding work after a 20-second slice. A symbol scope never injects a market-wide screener. Permanent leaf tables are retired, duplicate bodies share one compressed object, and `--universe` is the only mode that expands discovered members into per-symbol work. Set a budget before using it. A changing screener snapshot gets one fresh attempt. A second mismatch fails the run.
+
+Exit code `0` means all required work completed, `2` means an upstream limitation, empty result or resumable pause remains, and `1` means a real failure/pending blocker. `sync_yahoo`, `probe_yahoo`, `get_yahoo_coverage`, `get_yahoo_history`, `get_yahoo_payload`, `get_yahoo_series`, `get_yahoo_analytics`, and `get_yahoo_catalog` expose the same state and lossless rows over MCP. New historical rows are `pointInTimeSafe=false` and are not auto-injected into Alpha.
+
+### v6 archive, scopes and optional analytics
+
+Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice. Shared fetch work is bound to the frozen snapshot, scope, language, region, dataset, rule version, canonical request and fixed window; it is reused only inside the 5-minute freshness window and never for real-time streams. Frozen inputs also bind member versions and scoped watermarks, and incremental warehouse generations carry forward unaffected parent partitions.
+
+Run `db:init` for a fresh database or `db:migrate` for an existing v6 database. Scopes in a group share request and archive byte ceilings. Resume with the group ID and use a higher cumulative ceiling to extend a budget. Foreground scheduling persists the run ID and next due time. It stops at the budget and respects per-host cooldowns. If a request fails before a response arrives and can be retried, the scheduler keeps the run ID and spent budget. Run the same manifest again at or after `retryAt` to fetch only unfinished tasks. Use `--cycles 1` for one pass. A completed stream window ends the schedule even when cycles remain. Start another window explicitly.
+
+Use `schedule --dry-run` with the same manifest and ceiling to inspect the initial scopes without network or database writes. The estimate counts logical tasks. Authentication and redirects can spend additional requests. Pagination (including the earnings calendar), history, option expiries and member expansion can leave the upper bound unknown. Scheduled quote collection includes a budgeted market-time check. The directory runs daily, while close refreshes require a matching session with explicit UTC offsets. Earnings and template changes trigger financial work, with a weekly recheck. Short-window data refreshes every five minutes in an observed session and every six hours outside it.
+
+Default download, speculative 6M/9M and additional trailing keys, and unverified dynamic paths are diagnostics. A known access restriction stays visible in coverage. Selecting the corresponding dataset explicitly makes it required. A transport failure or integrity error still blocks success.
+
+`sync_stock` projects saved Yahoo responses for the selected instrument, then runs the independent Investing refresh. A full refresh advances its success timestamp only when Yahoo collection, standard projection and Investing all succeed. Pass the returned `resumeId` to `sync_yahoo.resume` after a pause. For an analytics build started via `get_yahoo_analytics`, reuse the same `inputId` and returned job `id` as `jobId`. A worker can continue between calls. A committed job can be read again after the optional runtime is removed.
+
+Run `db:migrate` on existing v6 databases to apply migrations through 0033. The CLI can retry failed local projections without another request when the archive is unchanged. Quote, bar and option writes use observation times to prevent older replays from replacing newer data. Existing bars and options have no inferred observation time. Migration 0032 converts Yahoo intraday timestamps to UTC seconds for bounded queries and preserves the existing canonical row on collision.
+
+Migration 0033 lets new quote-only runs share an identical frozen field catalog and skip financial probe planning. Historical field queries still use each run’s own `runId`. Sync state and completion records commit together. After a local commit failure, resuming reuses the saved Investing result when available.
+
+In `get_quote`, once a trade has a market timestamp, an older or undated trade cannot replace it. `quote.runId`, `captureId`, `observedAt` and `marketTime` describe the trade when a price is available. Bid and ask updates carry separate `bidEvidence` and `askEvidence`. If a currency correction invalidates the last quote, its archived response remains available and the current price is empty until a matching trade arrives.
+
+A manifest must be able to satisfy each requested dataset within its selected scopes, depth and time range. For example, options require depth 3 or higher when depth is specified. Streaming requires `streamSeconds`. The same checks apply to previews. A class share such as `BRK-B` retains its underlying ticker even when Yahoo uses `BRKB` in the contract ID.
+
+Financial replay rechecks conflicts and selects the latest trusted observation across currencies and bases for each standard field. Reported values win ties. When evidence for a published Yahoo value becomes invalid, replay restores the previous trusted projection or withdraws the value if none remains.
+
+Offline v5 import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.
+
+Yahoo v6 Alpha datasets use `availability_policy=observed` by default. Explicitly select `modeled_bar_end_plus_delay` in exploratory mode to model a five-minute delay. Legacy observations without verifiable revision evidence remain excluded from strict reads.
+
+`get_yahoo_history` limits scans by uncompressed bytes. Objects up to 4 KiB can exceed the soft `scanBytes` limit. Larger objects can span several scans before any rows are returned. Even on an empty page, pass any `nextCursor` as `cursor` with the same filters to continue.
+
+```bash
+# Explicit market and scope combinations
+yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
+yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
+
+# Explicit bounded foreground scheduling; server startup never starts a scheduler
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --dry-run
+yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
+
+# Read-only market diagnostics; no business snapshot or budget change
+yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
+
+# Offline v5 import and verified backup/restore
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
+yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
+yahoo-stock-mcp db:restore-yahoo --backup ./backup --target ./restored
+
+# Optional warehouse (Python >=3.12, pyarrow and duckdb)
+yahoo-stock-mcp analytics check
+yahoo-stock-mcp analytics build --input-id <inputId> --job-id <optional-resume-id>
+yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
+```
+
+With `requireLatest` enabled, a query returns `state: "not_ready"` and no rows if the requested generation is behind or publication is pending. The `pendingCommits` count includes relevant committed captures missing from the published generations, even before an input is frozen. The count also includes published financial evidence invalidated by a conflict in another market while the current generation still trusts it. Disable this option to read a pinned older generation. Member queries with `asOfMs` check expiry after selecting the newest version visible at that time.
+
+Reusing a committed `--job-id` returns the original result without starting Python. A new job can resume after an interrupted build.
+
+The base npm install still requires no Python. A request with `outputs:["analytics"]` fails before network access when the optional runtime is unavailable. Published Parquet generations are immutable; queries reject missing, tampered or cross-library manifests. Research reads use the same evidence rule in SQLite and Parquet and exclude missing or conflicting availability evidence.
+
+### Verifying a local archive from the source checkout
+
+Use an independent v5 snapshot, a new import directory and a fresh output filename outside the archive. The verifier refuses to overwrite an existing report.
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-import --packed --output ./audit.json
+```
+
+Import verification uses the source database size for the 25% storage target. With `--db`, pass the original size as `--baseline-bytes` to evaluate this target. Without a baseline the space result is unverified. The verifier checks capture bindings and compares receipted daily and intraday closes at matching observation times. `--packed` adds local npm package replay over stdio. The separate `--live` controls sample three markets and do not certify full directory coverage.
 
 ### Template catalog and backfill
 
@@ -117,7 +188,7 @@ yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
 
 Manifest `fullHistory` overrides the history default. Each non-TTM financial series moves its cutoff to one second before the oldest observation saved on the page. Keys with matching cutoffs share requests. An empty history page ends backfill for that key. Invalid observations flag a limitation and cannot establish a history boundary. Shares use timestamps directly. TTM is kept separately. History consumes the same request budget. The offline dry run shows the bundled plan. Actual requests depend on prior probes, discovery, retries and backfill. Setting `"includeDiscovery":false` retains the catalog snapshot.
 
-Call MCP `sync_yahoo` with `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`. Pass its runId to `get_yahoo_series`, e.g. `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`. Views include `fields` (catalog and mapping), `templates` (source and drift), `capabilities` (per-symbol key status) and `observations` (values and provenance). Supply nextOffset as offset to page through up to 500 rows at a time. Page after completion for stable results.
+Call MCP `sync_yahoo` with `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`. Pass its runId to `get_yahoo_series`, e.g. `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`. Views include `fields` (catalog and mapping), `templates` (source and drift), `capabilities` (per-symbol key status) and `observations` (values and provenance). Pass `nextCursor` as `cursor` with the same view and filters to read up to 500 rows per page from a fixed snapshot, even during writes.
 
 `EQT07` represents total revenue. `EQ2CG` represents supplemental disclosure. Observations retain reported/restated basis and currency. Conflicting observations remain separate and are marked conflict. Conflicting template names or units leave canonical unset. Neither period end nor capture time establishes when information became public. Extended data stays in the MCP archive without automatic Alpha ingestion.
 
@@ -133,6 +204,9 @@ Commands:
   db:init                Create the database if missing, then bootstrap schema + migrations
   db:migrate             Apply pending migrations to an existing database
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  schedule               Run explicit bounded foreground Yahoo scheduling slices
+  probe                  Run read-only Yahoo market diagnostics
+  analytics             Check, build or query the optional versioned warehouse
   version                Print the version number
   help [command]         Show general help, or help for a specific command
 
@@ -222,6 +296,10 @@ The proxy is a connectivity option, not a challenge solver. If the upstream prov
 | `YAHOO_STOCK_MCP_BARS_START_DATE` | 2000-01-01 | Full-sync start date |
 | `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` | yahoo | Which source has priority when both return a value (yahoo/investing); the other fills only what the primary lacks |
 | `YAHOO_STOCK_MCP_NEWS_COUNT` | 20 | News count per fetch |
+| `YAHOO_STOCK_MCP_OBJECT_ROOT` | `<sqlite>-objects` | Content-addressed redacted gzip object root |
+| `YAHOO_STOCK_MCP_WAREHOUSE_ROOT` | `<sqlite>-warehouse` | Optional immutable Parquet warehouse root |
+| `YAHOO_STOCK_MCP_PYTHON` | local `.venv` or `python3` | Python interpreter used by the optional warehouse worker |
+| `QUANT_ENABLED` | unset | Set to `1` to register Quant MCP tools |
 
 
 ## Upgrading from v0.4.0
