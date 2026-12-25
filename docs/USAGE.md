@@ -89,7 +89,7 @@ yahoo-stock-mcp sync --yahoo all --universe US,HK
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI `--full` selects `all` by default. Incremental runs remember the mode per symbol until you select `--yahoo compact`. Use the quick-start compact command to register a new symbol for conventional queries. After an unbudgeted CLI capture finishes, registered instruments also run the existing sync to update Investing data, conventional tables and sync state. Paused and budgeted runs skip this step. MCP `sync_yahoo` writes the archive only. Use `sync_stock` for conventional tables.
+CLI `--full` selects `all` by default. Incremental runs remember the mode per symbol until you select `--yahoo compact`. Use the quick-start compact command to register a new symbol for conventional queries. After an unbudgeted CLI capture finishes, registered instruments also run the existing sync to update Investing data, conventional tables and sync state. Paused and budgeted runs skip this step. MCP `sync_yahoo` defaults to the archive. Its manifest can explicitly request standard projection or analytics. Use `sync_stock` for conventional tables.
 
 A manifest can target searches, industries and saved screens independently. For example, use `--manifest file.json` with `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`. Explicit options override manifest values. Dry runs only plan new all runs and cannot be combined with `--resume`.
 
@@ -101,6 +101,10 @@ Exit code `0` means every task completed, `2` means an upstream limitation, empt
 
 Each explicit symbol, market, universe, screen, query, sector, industry or probe becomes an independent required scope run. `--market US,HK` captures market scope without symbol fanout. A manifest may request `outputs: ["archive"]`, `["standard"]`, or `["analytics"]`; standard projection replays archived objects without a second Yahoo request, and analytics is preflighted before the first HTTP call. MCP pauses at a 20-second slice. Shared fetch work is bound to the frozen snapshot, scope, language, region, dataset, rule version, canonical request and fixed window; it is reused only inside the 5-minute freshness window and never for real-time streams. Frozen inputs also bind member versions and scoped watermarks, and incremental warehouse generations carry forward unaffected parent partitions.
 
+Run `db:init` for a fresh database or `db:migrate` for an existing v6 database. Scopes in a group share request and archive byte ceilings. Resume with the group ID and use a higher cumulative ceiling to extend a budget. Foreground scheduling persists the run ID and next due time. It stops at the budget and respects per-host cooldowns. Completed rounds are 24 hours apart. Use `--cycles 1` for one pass. A completed stream window ends the schedule even when cycles remain. Start another window explicitly.
+
+`get_yahoo_history` limits scans by uncompressed bytes. A single object can exceed the soft `scanBytes` limit. Even on an empty page, pass any `nextCursor` as `cursor` with the same filters to continue.
+
 ```bash
 # Explicit market and scope combinations
 yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
@@ -110,7 +114,7 @@ yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
 yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 
 # Read-only market diagnostics; no business snapshot or budget change
-yahoo-stock-mcp probe --market US
+yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
 
 # Offline v5 import and verified backup/restore
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
@@ -149,7 +153,7 @@ yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
 
 Manifest `fullHistory` overrides the history default. Each non-TTM financial series moves its cutoff to one second before the oldest observation saved on the page. Keys with matching cutoffs share requests. An empty history page ends backfill for that key. Invalid observations flag a limitation and cannot establish a history boundary. Shares use timestamps directly. TTM is kept separately. History consumes the same request budget. The offline dry run shows the bundled plan. Actual requests depend on prior probes, discovery, retries and backfill. Setting `"includeDiscovery":false` retains the catalog snapshot.
 
-Call MCP `sync_yahoo` with `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`. Pass its runId to `get_yahoo_series`, e.g. `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`. Views include `fields` (catalog and mapping), `templates` (source and drift), `capabilities` (per-symbol key status) and `observations` (values and provenance). Supply nextOffset as offset to page through up to 500 rows at a time. Page after completion for stable results.
+Call MCP `sync_yahoo` with `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`. Pass its runId to `get_yahoo_series`, e.g. `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`. Views include `fields` (catalog and mapping), `templates` (source and drift), `capabilities` (per-symbol key status) and `observations` (values and provenance). Pass `nextCursor` as `cursor` with the same view and filters to read up to 500 rows per page from a fixed snapshot, even during writes.
 
 `EQT07` represents total revenue. `EQ2CG` represents supplemental disclosure. Observations retain reported/restated basis and currency. Conflicting observations remain separate and are marked conflict. Conflicting template names or units leave canonical unset. Neither period end nor capture time establishes when information became public. Extended data stays in the MCP archive without automatic Alpha ingestion.
 

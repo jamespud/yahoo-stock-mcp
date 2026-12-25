@@ -1,5 +1,7 @@
 # Yahoo v6 acceptance report
 
+See the [December 25 repair and revalidation report](2026-12-25-yahoo-v6-repair.md) for the later implementation and results.
+
 Date: 2026-12-24
 Branch: `codex/yahoo-v6-design`
 Commit: `c1bfd29` (implementation includes `2678eaa`, `2d081f5`, `0f4cad3`, `c1bfd29`)

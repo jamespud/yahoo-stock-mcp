@@ -89,7 +89,7 @@ yahoo-stock-mcp sync --yahoo all --universe US,HK
 yahoo-stock-mcp sync --symbol AAPL --full --yahoo compact
 ```
 
-CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模式，直到显式切回 `--yahoo compact`。首次登记新标的并写入常规查询表，请使用上面的 compact 命令。已登记标的在无预算的 CLI 全量归档结束后还会调用原同步流程，更新 Investing、常规表和同步状态。指定预算或处于暂停状态时跳过该步骤。MCP 的 `sync_yahoo` 只写归档，常规同步仍用 `sync_stock`。
+CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模式，直到显式切回 `--yahoo compact`。首次登记新标的并写入常规查询表，请使用上面的 compact 命令。已登记标的在无预算的 CLI 全量归档结束后还会调用原同步流程，更新 Investing、常规表和同步状态。指定预算或处于暂停状态时跳过该步骤。MCP 的 `sync_yahoo` 默认写归档，清单可显式请求标准投影或分析仓库。常规同步仍用 `sync_stock`。
 
 `--manifest file.json` 支持独立的查询、行业和预设筛选器。例如 `{"queries":["Apple"],"industries":["semiconductors"],"screens":["day_gainers"],"includeDiscovery":false}`。预演只适用于新建的 all 任务，不能和 `--resume` 同用。显式参数优先于清单值。
 
@@ -101,6 +101,10 @@ CLI 的 `--full` 默认选择 `all`。后续增量同步按标的继承所选模
 
 显式列出的每个标的、市场、标的池、榜单、查询、行业、板块或探测都成为独立必需范围运行。`--market US,HK` 只采集市场范围，不展开成员。清单可以请求 `outputs: ["archive"]`、`["standard"]` 或 `["analytics"]`；标准投影从已归档对象重建，不发起第二次 Yahoo 请求；分析请求在第一次 HTTP 前预检依赖。MCP 每片 20 秒后持久化暂停。共享取数工作绑定冻结快照、范围、语言、地区、数据集、规则版本、规范请求和固定时间窗，只在 5 分钟新鲜度内复用，实时推送不复用。冻结输入同时绑定成员版本和按范围水位，增量仓库代次会继承未受影响的父代分区。
 
+新库先运行 `db:init`，已有 v6 库运行 `db:migrate`。组合运行的各个范围共享请求和归档字节上限。使用组合 ID 恢复整组任务，增加上限时传入新的累计值。前台调度会保存运行 ID 和下次执行时间。达到预算后停止，遇到限流按主机等待。完成一轮后，下一轮间隔 24 小时，使用 `--cycles 1` 可只运行一次。订阅窗口结束后，即使还剩调度轮次，也需要显式发起下一次订阅。
+
+`get_yahoo_history` 按解压后字节数限制每次扫描，`scanBytes` 是软上限，单个对象可能超过它。即使返回空页，只要有 `nextCursor` 就应保持查询条件并传入 `cursor` 继续。
+
 ```bash
 # 显式市场与范围组合
 yahoo-stock-mcp sync --yahoo all --market US,HK --max-requests 300
@@ -110,7 +114,7 @@ yahoo-stock-mcp sync --yahoo all --universe US --max-requests 500
 yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 
 # 只读市场诊断，不写业务快照、不改变预算
-yahoo-stock-mcp probe --market US
+yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
 
 # v5 离线导入与校验后备份恢复
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
@@ -149,7 +153,7 @@ yahoo-stock-mcp sync --yahoo all --symbol JPM --strategy exhaustive --dry-run
 
 清单的 `fullHistory` 可覆盖上述回填默认值。各非 TTM 财报序列以当页最早新增记录日期的前一秒为下次截止时间，截止时间相同的键合批请求。没有更早记录的键停止回填。无效观测会标记为受限，不能据此确认历史边界。股本直接按时间戳配对，TTM 单独保留。请求预算包含历史任务。离线 dry-run 展示内置计划，实际请求数还取决于以往探测、发现、重试及回填。禁用发现可用 `"includeDiscovery":false`，仍可使用目录快照。
 
-MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`。用返回的 runId 调用 `get_yahoo_series`，例如 `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`。支持 `fields`（目录及口径）、`templates`（来源、摘要与变动）、`capabilities`（标的逐键状态）、`observations`（数值与采集出处）。使用 `nextOffset` 作为下页 `offset`，每页最多 500 行。稳定分页请在任务完成后读取。
+MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"full","maxRequests":300}}`。用返回的 runId 调用 `get_yahoo_series`，例如 `{"runId":"<runId>","symbol":"JPM","key":"EQT07_12M","view":"observations"}`。支持 `fields`（目录及口径）、`templates`（来源、摘要与变动）、`capabilities`（标的逐键状态）、`observations`（数值与采集出处）。每页最多 500 行。将 `nextCursor` 作为下一页的 `cursor`，保持视图和过滤条件不变，即使运行仍在写入也能读取同一快照。
 
 `EQT07` 对应总营收，`EQ2CG` 是补充披露。保留 reported 与 restated 及币种，存在冲突时返回多条并标记 conflict。模板名称或单位冲突时 canonical 留空。期间末日期与抓取时间均不能证明当时已披露。标准化扩展数据保存在独立归档，供 MCP 查询，不自动写入 Alpha。
 
