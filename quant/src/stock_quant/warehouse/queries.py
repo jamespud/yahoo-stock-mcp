@@ -116,7 +116,7 @@ def _parse_request(request: Any) -> tuple[str, int, int | str, dict[str, Any]]:
         raise ValueError("cursor must be a non-negative integer or opaque cursor")
     if isinstance(cursor, int) and cursor < 0:
         raise ValueError("cursor must be a non-negative integer")
-    for key in ("fromMs", "toMs", "asOfMs"):
+    for key in ("fromMs", "toMs", "asOfMs", "expectedCount"):
         value = request.get(key)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError(f"{key} must be a non-negative integer")
@@ -195,6 +195,59 @@ def _partition_files(manifest: dict[str, Any], root: Path, dataset: str) -> list
     if calculated != manifest.get("digest"):
         raise ValueError("warehouse partition set digest mismatch")
     return paths
+
+
+def _option_summary(request: dict, groups: int, total: int, absent: int) -> tuple[int | None, int, list[str]]:
+    # A request-wide count cannot be allocated among multiple expiries.
+    # Previously visible contracts establish omissions, not a denominator.
+    expected = request.get("expectedCount")
+    denominator = expected if groups == 1 and expected and expected >= total + absent else None
+    missing = max(absent, (expected or 0) - total)
+    gaps = ["missing-option-contracts"] if missing else []
+    if groups and denominator is None:
+        gaps.append("unknown-option-denominator")
+    return denominator, missing, gaps
+
+
+def _option_page(con, relation, columns, expiry, where, params, base_sql, base_params, request, limit, cursor):
+    group = ", ".join(name for name in ("market", "symbol", expiry) if name in columns)
+    # Legacy rows have only the observation clock. New partitions also
+    # distinguish different captures (even across runs with tied clocks).
+    rank = ", ".join(f'"{name}" DESC NULLS LAST' for name in
+                     ("observedAt", "availableAt", "runId", "captureId") if name in columns) or "symbol"
+    order = '"rowKey"' if "rowKey" in columns else "contract"
+    volume = "COALESCE(volume, 0)" if "volume" in columns else "0"
+    quoted = ("bid IS NOT NULL AND ask IS NOT NULL" if {"bid", "ask"} <= columns else
+              "quoteCoverage IS TRUE" if "quoteCoverage" in columns else "FALSE")
+    # Filter visibility before identifying a round. Keep the full set of
+    # visible identities only for gap accounting, never for filling quotes.
+    con.execute(f"""
+        CREATE TEMP TABLE option_page_source AS
+        WITH visible AS (
+            SELECT *, DENSE_RANK() OVER (PARTITION BY {group} ORDER BY {rank}) AS __round,
+                   COUNT(DISTINCT contract) OVER (PARTITION BY {group}) AS __seen
+            FROM {relation} WHERE {where}
+        )
+        SELECT * EXCLUDE (__round) FROM visible WHERE __round=1
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY {group}, contract ORDER BY {order})=1
+    """, params)
+    groups, total, seen = con.execute(f"""
+        SELECT COUNT(*), COALESCE(SUM(n),0), COALESCE(SUM(known),0) FROM (
+            SELECT COUNT(contract) n, MAX(__seen) known FROM option_page_source GROUP BY {group}
+        )
+    """).fetchone()
+    denominator, missing, gaps = _option_summary(request, groups, total, seen - total)
+    base = con.execute(
+        f"SELECT COUNT(DISTINCT ROW({group}, contract)) FROM {relation} WHERE {base_sql} AND contract IS NOT NULL",
+        base_params,
+    ).fetchone()[0]
+    rows = con.execute(f"""
+        SELECT * EXCLUDE (__seen),
+               SUM({volume}) OVER (PARTITION BY {group}) AS expiryVolume,
+               SUM(CASE WHEN {quoted} THEN 1 ELSE 0 END) OVER (PARTITION BY {group}) / ? AS expiryQuoteCoverage
+        FROM option_page_source WHERE contract IS NOT NULL ORDER BY {group}, contract LIMIT ? OFFSET ?
+    """, [denominator, limit, cursor]).fetchall()
+    return rows, total, total + base - seen, missing, gaps
 
 
 def _duckdb_query(
@@ -292,6 +345,8 @@ def _duckdb_query(
         base_sql = " AND ".join(base_where) if base_where else "TRUE"
         where_sql = " AND ".join(where) if where else "TRUE"
         expiry_column = "expiration" if "expiration" in columns else ("expiry" if "expiry" in columns else None)
+        gaps: list[str] = []
+        missing = 0
         if kind in {"daily", "financials"}:
             # Rank only after the as-of and quality filters. A later revision
             # must never displace the last known good value at an earlier time.
@@ -326,36 +381,9 @@ def _duckdb_query(
                 [*params, limit, cursor],
             ).fetchall()
         elif kind == "options" and expiry_column and {"symbol", "contract"}.issubset(columns):
-            order_columns = [name for name in ("observedAt", "availableAt", "rowKey") if name in columns]
-            order_sql = ", ".join(f"{name} DESC" for name in order_columns) or "symbol DESC"
-            projected = ", ".join(f'"{name}"' for name in sorted(columns))
-            def eligible_relation(filter_sql: str) -> str:
-                deduped = (
-                    f"(SELECT {projected} FROM (SELECT *, ROW_NUMBER() OVER "
-                    f"(PARTITION BY symbol, contract, {expiry_column} ORDER BY {order_sql}) AS __rn "
-                    f"FROM {relation} WHERE {filter_sql}) WHERE __rn = 1)"
-                )
-                aggregates: list[str] = []
-                if "volume" in columns:
-                    aggregates.append(
-                        f"SUM(COALESCE(volume,0)) OVER (PARTITION BY symbol, {expiry_column}) AS expiryVolume"
-                    )
-                if {"bid", "ask"}.issubset(columns):
-                    aggregates.append(
-                        "AVG(CASE WHEN bid IS NOT NULL AND ask IS NOT NULL THEN 1.0 ELSE 0.0 END) "
-                        f"OVER (PARTITION BY symbol, {expiry_column}) AS expiryQuoteCoverage"
-                    )
-                return f"(SELECT *, {', '.join(aggregates)} FROM {deduped})" if aggregates else deduped
-            eligible = eligible_relation(where_sql)
-            baseline = eligible_relation(base_sql)
-            total = int(con.execute(f"SELECT COUNT(*) FROM {eligible}", params).fetchone()[0])
-            base_total = int(con.execute(f"SELECT COUNT(*) FROM {baseline}", base_params).fetchone()[0])
-            # Each cursor page runs in a fresh worker. Order by the complete
-            # contract key so parallel window scans cannot reshuffle ties.
-            rows = con.execute(
-                f"SELECT * FROM {eligible} ORDER BY symbol, {expiry_column}, contract LIMIT ? OFFSET ?",
-                [*params, limit, cursor],
-            ).fetchall()
+            rows, total, base_total, missing, gaps = _option_page(
+                con, relation, columns, expiry_column, where_sql, params, base_sql, base_params, request, limit, cursor,
+            )
         else:
             total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {where_sql}", params).fetchone()[0])
             base_total = int(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {base_sql}", base_params).fetchone()[0])
@@ -367,13 +395,12 @@ def _duckdb_query(
         decoded = [dict(zip([desc[0] for desc in con.description], row)) for row in rows]
     finally:
         con.close()
-    gaps: list[str] = []
     if kind == "daily" and total == 0:
         gaps.append("open_session")
     excluded = max(0, base_total - total)
     if excluded:
         gaps.append("strict-as-of-excluded")
-    missing = max(0, int(request.get("expectedCount", total)) - total) if request.get("expectedCount") is not None else 0
+    missing = max(missing, (request.get("expectedCount") or 0) - total)
     next_cursor = _encode_cursor(generation_id, cursor + len(decoded), _cursor_binding(kind, request)) if cursor + len(decoded) < total else None
     return {
         "generationId": generation_id,
@@ -419,42 +446,38 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
             if key not in versions or rank > versions[key][0]:
                 versions[key] = (rank, row)
         decoded = [versions[key][1] for key in sorted(versions)]
+    gaps: list[str] = []
+    missing = 0
     if kind == "options":
-        latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+        groups: dict[tuple, list[dict]] = {}
+        for row, market in matches:
+            group = (row.get("market", market), row["symbol"], row.get("expiration", row.get("expiry")))
+            groups.setdefault(group, []).append(row)
+
+        def round_key(row):
+            return (row.get("observedAt") or 0, row.get("availableAt") or 0,
+                    row.get("runId") or "", row.get("captureId") or "")
+
+        decoded = []
+        absent = 0
+        for key in sorted(groups):
+            history = groups[key]
+            latest = max(map(round_key, history))
+            contracts = {r["contract"]: r for r in history if r["contract"] and round_key(r) == latest}
+            absent += len({r["contract"] for r in history if r["contract"]}) - len(contracts)
+            volume = sum(r.get("volume") or 0 for r in contracts.values())
+            covered = sum(r.get("quoteCoverage") is True or (r.get("bid") is not None and r.get("ask") is not None)
+                          for r in contracts.values())
+            for contract in sorted(contracts):
+                decoded.append({**contracts[contract], "expiryVolume": volume, "expiryQuoteCoverage": covered})
+        denominator, missing, gaps = _option_summary(request, len(groups), len(decoded), absent)
         for row in decoded:
-            key = (
-                str(row.get("symbol", "")),
-                str(row.get("contract", "")),
-                str(row.get("expiration", row.get("expiry", ""))),
-            )
-            prior = latest.get(key)
-            rank = (int(row.get("observedAt") or 0), int(row.get("availableAt") or 0), str(row.get("rowKey", "")))
-            prior_rank = (int(prior.get("observedAt") or 0), int(prior.get("availableAt") or 0), str(prior.get("rowKey", ""))) if prior else (-1, -1, "")
-            if prior is None or rank > prior_rank:
-                latest[key] = row
-        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for row in latest.values():
-            expiry = str(row.get("expiration", row.get("expiry", "")))
-            grouped.setdefault((str(row.get("symbol", "")), expiry), []).append(row)
-        for rows in grouped.values():
-            total_volume = sum(int(row.get("volume") or 0) for row in rows)
-            covered = sum(
-                1 for row in rows
-                if row.get("quoteCoverage") is True or (row.get("bid") is not None and row.get("ask") is not None)
-            )
-            coverage = covered / len(rows) if rows else None
-            for row in rows:
-                row["expiryVolume"] = total_volume
-                row["expiryQuoteCoverage"] = coverage
-        decoded = sorted(latest.values(), key=lambda row: str(row.get("rowKey", "")))
+            row["expiryQuoteCoverage"] = row["expiryQuoteCoverage"] / denominator if denominator else None
     page = decoded[cursor: cursor + limit]
     next_cursor = _encode_cursor(generation_id, cursor + len(page), _cursor_binding(kind, request)) if cursor + len(page) < len(decoded) else None
-    gaps: list[str] = []
     if kind == "daily" and not page:
         gaps.append("open_session")
-    missing = 0
-    if request.get("expectedCount") is not None:
-        missing = max(0, int(request["expectedCount"]) - len(decoded))
+    missing = max(missing, (request.get("expectedCount") or 0) - len(decoded))
     return {
         "generationId": generation_id,
         "through": through,
@@ -470,7 +493,7 @@ def _sqlite_fallback(conn: sqlite3.Connection, generation_id: str, kind: str, re
 def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any]) -> dict[str, Any]:
     kind, limit, raw_cursor, normalized = _parse_request(request)
     if generation_id == "latest":
-        latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").fetchone()
         if latest_row is None:
             raise ValueError("generation not found: latest")
         generation_id = str(latest_row[0])
@@ -505,23 +528,45 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any])
         if library is not None:
             result["libraryId"] = library_id
             result["inputThrough"] = int(library[1])
-        pending = conn.execute("SELECT COUNT(*) FROM yahoo_generation_jobs WHERE state IN ('staged','staging','running')").fetchone()
-        pending_jobs = int(pending[0]) if pending else 0
-        result["pendingJobs"] = pending_jobs
-        latest = conn.execute("SELECT id,through FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()
+        # A capture index is local to its run. Only the input IDs actually
+        # incorporated by this generation and its parents prove publication.
+        # Read the head, coverage and active leases in one SQLite snapshot.
+        migrated = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name='yahoo_active_generation_jobs'"
+        ).fetchone()
+        jobs = ("yahoo_active_generation_jobs" if migrated else
+                "(SELECT input_id FROM yahoo_generation_jobs WHERE state IN ('staged','staging','running'))")
+        latest = conn.execute(f"""
+            WITH RECURSIVE head AS (
+                SELECT id,through,input_id,parent_id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1
+            ), lineage(id,input_id,parent_id) AS (
+                SELECT id,input_id,parent_id FROM head
+                UNION
+                SELECT g.id,g.input_id,g.parent_id FROM yahoo_generations g JOIN lineage ON g.id=lineage.parent_id
+            )
+            SELECT head.id,head.through,
+                (SELECT COUNT(*) FROM {jobs} j JOIN yahoo_inputs i ON i.id=j.input_id WHERE i.library_id=?),
+                (SELECT COUNT(*) FROM yahoo_inputs WHERE library_id=? AND id NOT IN (SELECT input_id FROM lineage))
+            FROM head
+        """, (library_id, library_id)).fetchone()
         if latest is not None:
-            latest_id, latest_through = str(latest[0]), int(latest[1])
-            max_input = conn.execute("SELECT COALESCE(MAX(through),0) FROM yahoo_inputs WHERE library_id = ?", (library_id,)).fetchone() if library_id else None
-            latest_ready = pending_jobs == 0 and (max_input is None or latest_through >= int(max_input[0]))
+            latest_id, latest_through, pending_jobs, pending_inputs = latest
+            latest_ready = library_id is not None and not pending_jobs and not pending_inputs
+            result["pendingJobs"] = pending_jobs
+            result["pendingInputs"] = pending_inputs
             result["latestGenerationId"] = latest_id
             result["latestThrough"] = latest_through
             result["latestState"] = "ready" if latest_ready else "not_ready"
             result["requestedIsLatest"] = latest_id == generation_id
-            if normalized.get("requireLatest") and (latest_id != generation_id or not latest_ready):
-                result["rows"] = []
-                result["nextCursor"] = None
-                result["state"] = "not_ready"
-                result["gaps"] = list(dict.fromkeys([*result.get("gaps", []), "not_ready"]))
-    except sqlite3.Error:
-        result.setdefault("pendingJobs", 0)
+    except sqlite3.OperationalError as exc:
+        # Minimal legacy SQLite projections have no publication metadata.
+        if not str(exc).startswith(("no such table:", "no such column:")):
+            raise
+        result["pendingJobs"] = 0
+        result["latestState"] = "not_ready"
+    if normalized.get("requireLatest") and (not result.get("requestedIsLatest") or result.get("latestState") != "ready"):
+        result["rows"] = []
+        result["nextCursor"] = None
+        result["state"] = "not_ready"
+        result["gaps"] = list(dict.fromkeys([*result.get("gaps", []), "not_ready"]))
     return result

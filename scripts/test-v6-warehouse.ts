@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations, loadSqliteMigrations } from "../src/storage/migrations.js";
-import { checkWarehouse, buildWarehouse, queryWarehouse, runWorker } from "../src/quant/warehouse.js";
+import { checkWarehouse, buildWarehouse, queryWarehouse, runWorker, warehouseJobActive } from "../src/quant/warehouse.js";
 import { freezeInput, inputIdFor } from "../src/storage/yahoo-input.js";
 import { recordVersion } from "../src/services/yahoo-quality.js";
 import { stageObject } from "../src/storage/yahoo-objects.js";
@@ -131,7 +131,7 @@ warehouseTest(
     const options = await queryWarehouse(built.id, { ...common, query: "options" });
     assert.equal((options.rows as any[]).length, 2);
     const laterOptions = await queryWarehouse(built.id, {
-      ...common, asOfMs: Date.parse("2026-12-23T00:20:00Z"), query: "options",
+      ...common, asOfMs: Date.parse("2026-12-23T00:20:00Z"), query: "options", expectedCount: 2,
     });
     assert.equal((laterOptions.rows as any[]).length, 2);
     assert.deepEqual((laterOptions.rows as any[]).map((row) => row.volume).sort((a, b) => a - b), [9, 11]);
@@ -205,7 +205,7 @@ function warehouseTest(name: string, run: (dbPath: string, root: string) => Prom
     try {
       process.env.YAHOO_STOCK_MCP_SQLITE_PATH = dbPath;
       process.env.YAHOO_STOCK_MCP_WAREHOUSE_ROOT = root;
-      delete process.env.YAHOO_STOCK_MCP_PYTHON;
+      // Honor the explicitly selected isolated runtime, including Python-free installations.
       const conn = openDatabase(dbPath);
       try {
         applySqliteMigrations(conn, loadSqliteMigrations());
@@ -420,4 +420,160 @@ warehouseTest("strict queries exclude incomplete bars and financials without fro
   assert.deepEqual((daily.rows as any[]).map(row => [row.close, row.adjustedClose, row.adjustment]),
     [[100, 80, "price_return_unadjusted"]]);
   assert.deepEqual((await queryWarehouse(built.id, { query: "financials" })).rows, []);
+});
+
+warehouseTest("requireLatest checks frozen inputs across runs even when counters decrease", async (dbPath) => {
+  const t1 = "2024-01-02T21:01:00Z", t2 = "2024-01-03T21:01:00Z";
+  const first = await freezeRun(dbPath, "first", [bar("AAPL", 11, t1), bar("MSFT", 20, t1)]);
+  assert.equal((await buildWarehouse(first, "first")).status, "complete");
+  const request = { query: "daily", requireLatest: true };
+  const second = await freezeRun(dbPath, "second", [bar("AAPL", 12, t2)]);
+  const pending = await queryWarehouse("latest", request);
+  assert.equal(pending.state, "not_ready");
+  assert.deepEqual(pending.rows, []);
+  assert.equal((await buildWarehouse(second, "second")).status, "complete");
+  const latest = await queryWarehouse("latest", request);
+  assert.equal(latest.latestState, "ready");
+  assert.deepEqual((latest.rows as any[]).map(row => row.close), [12, 20]);
+  assert.equal((await queryWarehouse("first", request)).state, "not_ready");
+  const historical = await queryWarehouse("first", { query: "daily" });
+  assert.deepEqual((historical.rows as any[]).map(row => row.close), [11, 20]);
+});
+
+warehouseTest("options never fill a partial capture with contracts from earlier rounds", async (dbPath) => {
+  function chain(id: string, fetchedAt: string, volumes: number[]) {
+    return { ...makeCapture(id, "options", "symbol:AAPL", "root", {
+      optionChain: { result: [{ underlyingSymbol: "AAPL", options: [{ expirationDate: 1800057600,
+        calls: volumes.map((volume, index) => ({ contractSymbol: "C" + index, strike: index + 1, volume, bid: 1, ask: 2 })),
+      }] }] },
+    }), fetchedAt };
+  }
+  const input = await freezeRun(dbPath, "partial", [
+    chain("old", "2026-12-23T00:00:00Z", [10, 8]), chain("new", "2026-12-23T01:00:00Z", [11]),
+  ]);
+  const built = await buildWarehouse(input, "partial");
+  assert.equal(built.status, "complete", built.reasons.join(" "));
+  const earlier = await queryWarehouse("latest", { query: "options", asOfMs: Date.parse("2026-12-23T00:05:00Z") });
+  assert.equal((earlier.rows as any[])[0].expiryVolume, 18);
+  assert.equal(earlier.missingCount, 0);
+  const latest = await queryWarehouse("latest", { query: "options", limit: 1 });
+  assert.equal((latest.rows as any[])[0].expiryVolume, 11);
+  assert.equal((latest.rows as any[])[0].captureId, "new");
+  assert.equal((latest.rows as any[])[0].expiryQuoteCoverage, null);
+  assert.equal(latest.nextCursor, null);
+  assert.equal(latest.missingCount, 1);
+  assert.ok((latest.gaps as string[]).includes("missing-option-contracts"));
+  const known = await queryWarehouse("latest", { query: "options", expectedCount: 2 });
+  assert.equal((known.rows as any[])[0].expiryQuoteCoverage, 0.5);
+});
+
+warehouseTest("expired jobs can retry on the original database before and after rename", async (dbPath, root) => {
+  const input = await freezeRun(dbPath, "one", [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+  for (const id of ["stopped", "moved"]) {
+    const conn = openDatabase(dbPath);
+    try {
+      conn.db.prepare("INSERT INTO yahoo_generation_jobs VALUES (?,?,'staging','2000-01-01')").run(id, input);
+    } finally {
+      conn.close();
+    }
+    const worker = await runWorker("build", id, input);
+    if (id === "moved") {
+      mkdirSync(join(root, "generations"), { recursive: true });
+      renameSync(String(worker.data!.stagingRoot), join(root, "generations", id));
+    }
+  }
+  assert.equal((await buildWarehouse(input, "replacement")).status, "complete");
+  const page = await queryWarehouse("latest", { query: "daily", requireLatest: true });
+  assert.equal(page.pendingJobs, 0);
+  assert.equal(page.latestState, "ready");
+  for (const id of ["stopped", "moved"]) {
+    const retry = await buildWarehouse(input, id);
+    assert.equal(retry.status, "complete", retry.reasons.join(" "));
+    assert.equal((await queryWarehouse(id, { query: "daily" })).generationId, id);
+  }
+});
+
+warehouseTest("aborted preflight stops the worker and skips already cancelled checks", async (dbPath) => {
+  if (process.platform === "win32") return;
+  const slow = dbPath + ".py";
+  writeFileSync(slow, `#!/usr/bin/env python3
+import os, subprocess, sys
+worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
+open(sys.argv[4] + ".pid", "w").write(str(os.getpid()))
+worker.wait()
+print('{"state":"complete"}')
+`, { mode: 0o700 });
+  process.env.YAHOO_STOCK_MCP_PYTHON = slow;
+  const controller = new AbortController();
+  const pending = checkWarehouse(controller.signal);
+  for (let i = 0; i < 100 && !existsSync(dbPath + ".pid"); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const pid = Number(readFileSync(dbPath + ".pid", "utf8"));
+  const start = Date.now();
+  controller.abort();
+  assert.equal(await pending, false);
+  assert.ok(Date.now() - start < 1000);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.equal(await checkWarehouse(controller.signal), false);
+  assert.equal(Number(readFileSync(dbPath + ".pid", "utf8")), pid);
+});
+
+warehouseTest("active ownership prevents takeover and a stale worker cannot overwrite its successor", async (dbPath) => {
+  const input = await freezeRun(dbPath, "one", [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+  const id = "leased";
+  const first = buildWarehouse(input, id);
+  try {
+    assert.equal(warehouseJobActive(id), true);
+    assert.equal((await buildWarehouse(input, id)).status, "failed");
+    assert.equal(warehouseJobActive(id), true);
+    const conn = openDatabase(dbPath);
+    try {
+      conn.db.prepare("UPDATE yahoo_generation_leases SET expires_at_ms=0 WHERE job_id=?").run(id);
+    } finally {
+      conn.close();
+    }
+    assert.equal(warehouseJobActive(id), false);
+    const retry = buildWarehouse(input, id);
+    assert.equal((await first).status, "failed");
+    const result = await retry;
+    assert.equal(result.status, "complete", result.reasons.join(" "));
+    assert.equal(warehouseJobActive(id), false);
+    assert.equal((await queryWarehouse(id, { query: "daily" })).generationId, id);
+  } finally {
+    await first;
+  }
+});
+
+warehouseTest("a visible empty expiry reports missing contracts without reviving the previous chain", async (dbPath) => {
+  const chain = (id: string, fetchedAt: string, calls: object[]) => ({
+    ...makeCapture(id, "options", "symbol:AAPL", "root", {
+      optionChain: { result: [{ underlyingSymbol: "AAPL", options: [{ expirationDate: 1800057600, calls, puts: [] }] }] },
+    }), fetchedAt,
+  });
+  const input = await freezeRun(dbPath, "empty", [
+    chain("one", "2026-12-23T00:00:00Z", [{ contractSymbol: "A", strike: 10, volume: 8 }]),
+    chain("empty", "2026-12-23T01:00:00Z", []),
+  ]);
+  const built = await buildWarehouse(input, "empty");
+  assert.equal(built.status, "complete", built.reasons.join(" "));
+  const latest = await queryWarehouse("latest", { query: "options" });
+  assert.deepEqual(latest.rows, []);
+  assert.equal(latest.missingCount, 1);
+  assert.ok((latest.gaps as string[]).includes("missing-option-contracts"));
+});
+
+warehouseTest("a foreign manifest at an expired job's path blocks recovery without being moved", async (dbPath, root) => {
+  const input = await freezeRun(dbPath, "one", [bar("AAPL", 11, "2024-01-03T21:01:00Z")]);
+  const conn = openDatabase(dbPath);
+  try {
+    conn.db.prepare("INSERT INTO yahoo_generation_jobs VALUES ('stopped',?,'staging','2000-01-01')").run(input);
+    conn.db.exec("INSERT INTO yahoo_generation_leases VALUES ('stopped','owner',0)");
+  } finally {
+    conn.close();
+  }
+  const final = join(root, "generations", "stopped");
+  mkdirSync(final, { recursive: true });
+  const foreign = JSON.stringify({ id: "stopped", inputId: input, libraryId: "foreign", owner: "owner" });
+  writeFileSync(join(final, "manifest.json"), foreign);
+  assert.equal((await buildWarehouse(input, "stopped")).status, "failed");
+  assert.equal(readFileSync(join(final, "manifest.json"), "utf8"), foreign);
 });

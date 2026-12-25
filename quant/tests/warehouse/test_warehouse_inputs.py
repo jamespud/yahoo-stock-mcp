@@ -231,3 +231,20 @@ def test_old_node_manifest_with_mixed_series_still_checks_all_quality_and_object
     with pytest.raises(ValueError, match="digest mismatch"):
         open_input(conn, "lib-1", legacy_id)
     conn.close()
+
+
+@pytest.mark.parametrize("through,run_ids", [(0, ["run"]), (1, ["other"])])
+def test_rejects_even_self_consistent_hash_outside_frozen_boundary(tmp_path, through, run_ids):
+    conn = _db(tmp_path)
+    digest, root = _object(tmp_path, b"{}")
+    objects = [{"captureId": "c", "runId": "run", "digest": digest, "seq": 1, "dataset": "series"}]
+    frozen = input_id_for("lib", through, 1, objects)
+    conn.execute("INSERT INTO yahoo_objects VALUES (?,2,'body',?,'t')", (digest, root))
+    conn.execute("""INSERT INTO yahoo_inputs (id,library_id,through,run_ids_json,calendar_version,
+                    parser_version,mapping_version,created_at) VALUES (?,'lib',?,?,'1','1','1','t')""",
+                 (frozen, through, json.dumps(run_ids)))
+    conn.execute("INSERT INTO yahoo_input_objects VALUES (?,'run','c',?,1,'series','t')", (frozen, digest))
+    with pytest.raises(ValueError, match="boundary"):
+        open_input(conn, "lib", frozen)
+    with pytest.raises(ValueError, match="boundary"):
+        list(iter_rows(conn, frozen, 0))

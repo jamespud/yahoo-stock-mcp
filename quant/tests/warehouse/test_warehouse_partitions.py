@@ -233,11 +233,11 @@ def _financial_input(conn, tmp_path, run, observations, versions=None, *, item=N
             observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
             versions.append({
                 "id": run + obj["captureId"], "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
-                "revision": obj["digest"], "observedAt": observed, "availableAt": observed,
+                "revision": "source-" + run, "observedAt": observed, "availableAt": observed,
                 "valueText": str(value), "flags": [],
             })
-    elif versions:
-        versions[0]["revision"] = objects[0]["digest"]
+    for obj, version in zip(objects, versions):
+        version.update({k: obj[k] for k in ("runId", "captureId", "digest", "seq")})
     input_id = input_id_for("lib-1", len(objects), 1, objects, versions=versions)
     _freeze(conn, input_id, run, [(r["captureId"], r["digest"], "series", r["seq"]) for r in objects], versions)
     return input_id
@@ -329,7 +329,7 @@ def test_sqlite_fallback_filters_intervals_and_selects_only_visible_revision():
     assert [r["value"] for r in query(conn, "g", {"query": "financials", "asOfMs": 6})["rows"]] == ["11"]
 
 
-def test_financial_frozen_history_and_future_version_are_not_replaced_by_latest_body(tmp_path, monkeypatch):
+def test_financial_versions_without_matching_bodies_never_borrow_a_capture(tmp_path, monkeypatch):
     monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
     conn = _db(tmp_path)
     stamp = "2024-01-03T21:00:00Z"
@@ -341,9 +341,10 @@ def test_financial_frozen_history_and_future_version_are_not_replaced_by_latest_
     ]
     frozen = _financial_input(conn, tmp_path, "r", [(stamp, 110)], versions)
     _register(conn, build("g1", frozen, conn))
-    for cutoff, expected in [(observed, "100"), (observed + 100, "110"), (observed + 1100, "120")]:
+    assert not query(conn, "g1", {"query": "financials", "asOfMs": observed})["rows"]
+    for cutoff in (observed + 100, observed + 1100):
         rows = query(conn, "g1", {"query": "financials", "asOfMs": cutoff})["rows"]
-        assert [row["value"] for row in rows] == [expected]
+        assert [(row["value"], row["runId"], row["captureId"]) for row in rows] == [("110", "r", "c1")]
 
 
 def test_ninety_minute_bars_stay_intraday():
@@ -512,3 +513,126 @@ def test_increment_rechecks_pre_fix_financial_evidence_from_frozen_input(tmp_pat
     assert not query(conn, "increment", {"query": "financials"})["rows"]
     assert query(conn, "increment", {"query": "financials"})["excludedCount"] == 1
     assert pq.read_table(path).to_pylist()[0]["verified"] is True
+
+
+@pytest.mark.parametrize("change", [
+    {"runId": "another"}, {"captureId": "other"}, {"seq": 2}, {"digest": "other"},
+    {"valueText": "9007199254740992"}, {"flags": ["unconfirmed"]},
+])
+def test_evidence_must_match_the_precise_original_value_and_capture(tmp_path, change):
+    from stock_quant.warehouse.inputs import open_input
+
+    conn = _db(tmp_path)
+    frozen = _financial_input(conn, tmp_path, "r", [("2024-01-02T21:00:00Z", 9007199254740993)])
+    manifest = open_input(conn, "lib-1", frozen)
+    original = extract_records(conn, frozen, manifest)[0]["row"]
+    assert (original["value"], original["verified"]) == ("9007199254740993", True)
+    assert original["numericValue"] is None  # never expose an adjacent, rounded value
+    manifest["versions"][0].update(change)
+    rows = [record["row"] for record in extract_records(conn, frozen, manifest)]
+    assert [(r["value"], r["verified"]) for r in rows] == [("9007199254740993", False)]
+
+
+def test_digest_only_change_cannot_become_a_revision_on_increment(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path))
+    conn = _db(tmp_path)
+    for run, day, value, parent in [("A", 2, 100, None), ("B", 3, 110, "A"), ("C", 4, 110, "B")]:
+        stamp = f"2024-01-0{day}T21:00:00Z"
+        observed = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+        version = {"id": run, "entityKey": "AAPL|/fixture|EQT07_12M|2023-12-31|12M|USD|restated",
+                   "revision": None, "observedAt": observed, "availableAt": observed,
+                   "valueText": str(value), "flags": []}
+        frozen = _financial_input(conn, tmp_path, run, [(stamp, value)], [version])
+        _register(conn, build(run, frozen, conn, parent))
+    rows = query(conn, "C", {"query": "financials"})["rows"]
+    assert [(r["value"], r["runId"]) for r in rows] == [("100", "A")]
+
+
+def test_chart_admission_uses_hashed_snapshot_even_after_capture_metadata_drift(tmp_path):
+    conn = _db(tmp_path)
+    digest, _ = _capture(conn, tmp_path, "r", "c", "AAPL", 99)
+    metadata = {"scopeKey": "symbol:AAPL", "variant": "history:1d", "httpStatus": 200,
+                "fetchedAt": "2024-01-10T00:00:00Z", "queryJson": '{"interval":"1d"}',
+                "path": "/chart", "taskStatus": None, "error": None}
+    obj = {"captureId": "c", "runId": "r", "digest": digest, "seq": 1, "dataset": "chart", "metadata": metadata}
+    frozen = input_id_for("lib-1", 1, 1, [obj])
+    _freeze(conn, frozen, "r", [("c", digest, "chart", 1)])
+    conn.execute("ALTER TABLE yahoo_input_objects ADD COLUMN metadata_json TEXT")
+    conn.execute("UPDATE yahoo_input_objects SET metadata_json=?", (json.dumps(metadata),))
+    conn.execute("UPDATE yahoo_captures SET fetched_at='2024-01-04T00:00:00Z'")
+    bar = extract_records(conn, frozen)[0]["row"]
+    assert bar["availableAt"] == 1704844800000
+    conn.execute("UPDATE yahoo_input_objects SET metadata_json=?", (json.dumps({**metadata, "taskStatus": "failed"}),))
+    with pytest.raises(ValueError, match="id mismatch"):
+        extract_records(conn, frozen)
+
+
+def _option_snapshot(conn, root, seq=1, *, status="complete", scope="symbol:AAPL", variant="root",
+                     request=None, underlying="AAPL", quote="AAPL", listed=None, leg=None, error=None):
+    expiry = 1737072000
+    call = {"contractSymbol": "AAPL250117C00100000", "strike": 100, "volume": 10, "expiration": expiry}
+    body = {"optionChain": {"error": error, "result": [{
+        "underlyingSymbol": underlying, "quote": {"symbol": quote},
+        "expirationDates": [expiry] if listed is None else listed,
+        "options": [{"expirationDate": expiry, "calls": [{**call, **(leg or {})}], "puts": []}],
+    }]}}
+    digest = _object(conn, root, json.dumps(body).encode())
+    metadata = {"scopeKey": scope, "variant": variant, "httpStatus": 200,
+                "fetchedAt": f"2025-01-0{seq}T00:00:00Z", "queryJson": json.dumps(request or {}),
+                "path": "/v7/finance/options/AAPL", "taskStatus": status, "error": None}
+    return {"captureId": f"c{seq}", "runId": "r", "digest": digest, "seq": seq, "dataset": "options",
+            "metadata": metadata}
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "failed", "underlying": "MSFT", "quote": "MSFT", "leg": {"contractSymbol": "MSFT250117C00100000"}},
+    {"status": "failed"}, {"status": "limited"}, {"scope": "market:US"}, {"scope": "symbol:MSFT"},
+    {"underlying": "MSFT"}, {"underlying": None}, {"quote": "MSFT"}, {"error": {"code": "bad"}},
+    {"variant": "expiry:1737676800", "request": {"date": "1737676800"}},
+    {"variant": "expiry:1737676800", "request": {"date": 1737072000}},
+    {"request": {"date": 1737676800}}, {"listed": [1737676800]},
+    {"leg": {"expiration": 1737676800}}, {"leg": {"contractSymbol": "MSFT250117C00100000"}},
+    {"leg": {"contractSymbol": "AAPL250124C00100000"}}, {"leg": {"contractSymbol": "AAPL250117P00100000"}},
+])
+def test_option_capture_rejects_failed_or_mismatched_evidence(tmp_path, change):
+    conn = _db(tmp_path)
+    obj = _option_snapshot(conn, tmp_path, **change)
+    records = extract_records(conn, "unused", {"objects": [obj], "runIds": ["r"], "members": []})
+    assert not [r for r in records if r["row"]["contract"] is not None]
+    assert all(r["row"]["symbol"] == "AAPL" for r in records)
+
+
+@pytest.mark.parametrize("bad", [
+    {"leg": {"expiration": 1737676800, "volume": 99}},
+    {"status": "failed", "underlying": "MSFT", "quote": "MSFT"},
+    {"underlying": "MSFT", "quote": "MSFT"},
+    {"listed": [1737676800]},
+])
+def test_option_rejection_preserves_requested_gap_and_earlier_asof(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path / "warehouse"))
+    conn = _db(tmp_path)
+    objects = [
+        _option_snapshot(conn, tmp_path, status=None),
+        _option_snapshot(conn, tmp_path, 2, variant="expiry:1737072000", request={"date": "1737072000"}, **bad),
+    ]
+    frozen = input_id_for("lib-1", 2, 1, objects)
+    _freeze(conn, frozen, "r", [(o["captureId"], o["digest"], "options", o["seq"]) for o in objects])
+    conn.execute("ALTER TABLE yahoo_input_objects ADD COLUMN metadata_json TEXT")
+    conn.executemany("UPDATE yahoo_input_objects SET metadata_json=? WHERE seq=?",
+                     [(json.dumps(o["metadata"]), o["seq"]) for o in objects])
+    _register(conn, build("options", frozen, conn))
+    earlier = query(conn, "options", {"query": "options", "asOfMs": 1735689600000})
+    assert [(r["symbol"], r["expiryVolume"]) for r in earlier["rows"]] == [("AAPL", 10)]
+    latest = query(conn, "options", {"query": "options"})
+    assert latest["rows"] == []
+    assert latest["missingCount"] == 1
+    assert "missing-option-contracts" in latest["gaps"]
+
+
+def test_option_matching_complete_expiry_is_admitted(tmp_path):
+    conn = _db(tmp_path)
+    obj = _option_snapshot(conn, tmp_path, variant="expiry:1737072000", request={"date": 1737072000})
+    rows = extract_records(conn, "unused", {"objects": [obj], "runIds": ["r"], "members": []})
+    assert [(r["row"]["symbol"], r["row"]["contract"], r["row"]["expiration"]) for r in rows] == [
+        ("AAPL", "AAPL250117C00100000", "2025-01-17")
+    ]

@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 from datetime import date, datetime, time, timezone
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -86,9 +87,13 @@ def _timestamp(value: Any) -> int | None:
     return int(number * 1000) if number < 10_000_000_000 else int(number)
 
 
-def _json_object(text: str) -> dict[str, Any] | None:
+class _NumberToken(str):
+    """Original JSON number, distinct from a quoted numeric string."""
+
+
+def _json_object(text: str, *, keep_numbers: bool = False) -> dict[str, Any] | None:
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_int=_NumberToken, parse_float=_NumberToken) if keep_numbers else json.loads(text)
     except (TypeError, ValueError):
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -262,35 +267,90 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
     return records
 
 
+def _option_expiry(value: Any) -> int | None:
+    # Yahoo sends epoch seconds. Archived query parameters may be strings.
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,12}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 253402300800 else None
+
+
 def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
-    result = body.get("optionChain", {}).get("result", [{}])[0]
-    if not isinstance(result, dict):
+    scope = capture["scope_key"]
+    if not re.fullmatch(r"symbol:[^:\s]+", scope):
         return []
-    symbol = str(result.get("underlyingSymbol") or "").upper()
-    if not symbol and capture["scope_key"].startswith("symbol:"):
-        symbol = capture["scope_key"][7:].upper()
-    if not symbol:
+    symbol = scope[7:].upper()
+    observed_at = _iso_ms(capture.get("fetched_at"))
+    if observed_at is None:
         return []
-    observed_at = _iso_ms(capture.get("fetched_at")) or 0
-    currency = str((result.get("quote", {}) or {}).get("currency") or "USD").upper()
-    market = _market({"currency": currency}, symbol, str(capture["scope_key"]), capture["query"])
-    records: list[dict[str, Any]] = []
-    for chain in result.get("options") or []:
-        expiration_ms = _timestamp(chain.get("expirationDate"))
-        if expiration_ms is None:
+    query = capture["query"]
+    variant = capture.get("variant", "root")
+    requested = _option_expiry(query.get("date"))
+    if "date" in query and requested is None:
+        return []
+    if variant != "root" and (requested is None or variant != f"expiry:{requested}"):
+        return []
+
+    envelope = body.get("optionChain")
+    results = envelope.get("result") if isinstance(envelope, dict) else None
+    result = results[0] if isinstance(results, list) and len(results) == 1 else None
+    if (capture.get("task_status") not in (None, "complete") or body.get("error")
+            or not isinstance(result, dict) or envelope.get("error")
+            or str(result.get("underlyingSymbol") or "").upper() != symbol):
+        # Ignore every field from a rejected response. Only an explicit
+        # request supplies enough information to record an expiry gap.
+        result = {}
+    quote = result.get("quote") or {}
+    if not isinstance(quote, dict) or ("symbol" in quote and str(quote["symbol"]).upper() != symbol):
+        result, quote = {}, {}
+    currency = str(quote.get("currency") or "USD").upper()
+    market = _market({"currency": currency}, symbol, scope, query)
+    declared = result.get("expirationDates")
+    chains = result.get("options")
+    by_expiry = {}
+    for chain in chains if isinstance(chains, list) else []:
+        expiry = _option_expiry(chain.get("expirationDate")) if isinstance(chain, dict) else None
+        if expiry is None or (requested is not None and expiry != requested):
             continue
-        expiration = datetime.fromtimestamp(expiration_ms / 1000, tz=timezone.utc).date().isoformat()
+        if declared is not None and (not isinstance(declared, list) or expiry not in declared):
+            continue
+        by_expiry[expiry] = chain
+    # A mismatched response must not publish the returned expiry or fill
+    # the requested expiry with the last successful capture.
+    if requested is not None:
+        by_expiry.setdefault(requested, {})
+    records: list[dict[str, Any]] = []
+    for expiry, chain in by_expiry.items():
+        expiration_ms = expiry * 1000
+        expiration = datetime.fromtimestamp(expiry, tz=timezone.utc).date().isoformat()
+        date_code = expiration[2:].replace("-", "")
+        observation = {
+            "symbol": symbol, "market": market, "expiration": expiration, "expirationMs": expiration_ms,
+            "runId": capture.get("run_id"), "captureId": capture.get("capture_id"),
+            "timestampMs": expiration_ms, "observedAt": observed_at, "availableAt": observed_at,
+            "evidence": "observed", "source": "yahoo",
+        }
+        start = len(records)
         for option_type, key in (("CALL", "calls"), ("PUT", "puts")):
-            for leg in chain.get(key) or []:
+            legs = chain.get(key)
+            for leg in legs if isinstance(legs, list) else []:
+                if not isinstance(leg, dict):
+                    continue
                 strike = _finite(leg.get("strike"))
-                contract = str(leg.get("contractSymbol") or "")
-                if not contract or strike is None:
+                contract = leg.get("contractSymbol")
+                if not isinstance(contract, str) or not contract.strip() or strike is None:
+                    continue
+                if "expiration" in leg and _option_expiry(leg["expiration"]) != expiry:
+                    continue
+                occ = re.fullmatch(r"(.+)([0-9]{6})([CP])[0-9]{8}", contract)
+                # Legacy root captures may contain opaque contract identifiers
+                # and no independent expiry evidence.
+                dated = (capture.get("task_status") is not None or requested is not None
+                         or declared is not None or "expiration" in leg)
+                if occ and (occ[1].upper() != symbol or occ[3] != option_type[0]
+                            or (dated and occ[2] != date_code)):
                     continue
                 row = {
-                    "symbol": symbol,
-                    "market": market,
-                    "expiration": expiration,
-                    "expirationMs": expiration_ms,
+                    **observation,
                     "optionType": option_type,
                     "contract": contract,
                     "strike": strike,
@@ -303,13 +363,13 @@ def _extract_options(capture: dict[str, Any], body: dict[str, Any]) -> list[dict
                     "impliedVolatility": _finite(leg.get("impliedVolatility")),
                     "inTheMoney": bool(leg.get("inTheMoney")) if leg.get("inTheMoney") is not None else None,
                     "currency": str(leg.get("currency") or currency).upper(),
-                    "timestampMs": expiration_ms,
-                    "observedAt": observed_at,
-                    "availableAt": observed_at,
-                    "evidence": "observed",
-                    "source": "yahoo",
                 }
                 records.append(_record("options", market, expiration[:7], f"{symbol}:{contract}:{expiration}", row))
+        if len(records) == start:
+            # An observed expiry with no usable legs still supersedes its
+            # previous capture. Never expose this marker as a contract.
+            records.append(_record("options", market, expiration[:7], f"{symbol}::{expiration}",
+                                   {**observation, "contract": None}))
     return records
 
 
@@ -333,55 +393,52 @@ def _mark_conflicts(rows: list[dict]) -> None:
                     row["conflicted"] = True
 
 
+def _check_financial_evidence(rows: list[dict]) -> None:
+    _mark_conflicts(rows)
+    # Check again after merging a parent. A second fetch of a changed
+    # value is still an observation, even in a separate generation.
+    baseline: dict[str, str] = {}
+    for row in sorted(rows, key=lambda r: r.get("observedAt") or 0):
+        if row.get("conflicted"):
+            row.update(verified=False, availableAt=None, evidence="none")
+        if not row.get("verified"):
+            continue
+        key = row["identity"]
+        if key in baseline and row["value"] != baseline[key] and not row.get("revision"):
+            row.update(verified=False, availableAt=None, evidence="none")
+            continue
+        baseline[key] = row["value"]
+
+
 def _financial_history(records: list[dict], versions: list[dict]) -> list[dict]:
-    """Use only the ledger entries frozen for the series present in this input."""
-    by_entity: dict[str, list[dict]] = {}
+    """Decorate captured values only. A ledger entry can never create a row."""
+    keys = ("runId", "captureId", "digest", "seq", "entityKey", "observedAt")
+    evidence: dict[tuple, list[dict]] = {}
     for version in versions:
-        if _finite(version.get("valueText")) is not None:
-            by_entity.setdefault(version["entityKey"], []).append(version)
-    result = []
-    groups: dict[str, list[dict]] = {}
+        if type(version.get("seq")) is not int or type(version.get("observedAt")) is not int:
+            continue
+        key = tuple(version.get(k) for k in keys) + (version.get("valueText"),)
+        evidence.setdefault(key, []).append(version)
     for record in records:
         row = record["row"]
-        if not row["validObservation"]:
-            result.append(record)
+        key = tuple(row[k] for k in keys) + (row["value"],)
+        matches = evidence.get(key, [])
+        if not row["validObservation"] or len(matches) != 1:
             continue
-        groups.setdefault(row["identity"], []).append(record)
-    for group in groups.values():
-        template = group[0]
-        history = by_entity.get(template["row"]["entityKey"], [])
-        captures = {(r["row"]["observedAt"], r["row"]["revision"]): r for r in group}
-        # An unrelated ledger entry must not upgrade an unversioned body.
-        keys = {(v.get("observedAt"), v.get("revision"), _finite(v.get("valueText"))) for v in history}
-        unmatched = [r for r in group if (r["row"]["observedAt"], r["row"]["revision"],
-                                         r["row"]["numericValue"]) not in keys]
-        if len(unmatched) == len(group):
-            result.extend(group)
+        version = matches[0]
+        flags = version.get("flags")
+        if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
             continue
-        result.extend(unmatched)
-        for version in history:
-            value = _finite(version.get("valueText"))
-            if value is None:
-                continue
-            observed = version.get("observedAt")
-            available = version.get("availableAt")
-            flags = version.get("flags") or []
-            capture = captures.get((observed, version.get("revision")))
-            row = (capture or template)["row"]
-            conflict = "conflict" in flags or (capture is not None and value != row["numericValue"])
-            verified = (not conflict and bool(version.get("id")) and bool(version.get("revision"))
-                        and all(type(t) is int and t >= 0 for t in (observed, available))
-                        and not {"unverified", "unconfirmed"}.intersection(flags))
-            revision = {
-                **row, "observedAt": observed, "availableAt": available if verified else None,
-                "verified": verified, "evidence": "observed" if verified else "none",
-                "revision": version.get("revision"), "versionId": version.get("id"),
-                "value": version["valueText"], "numericValue": value, "conflicted": conflict,
-                "runId": row["runId"] if capture else None, "captureId": row["captureId"] if capture else None,
-            }
-            result.append({**template, "row": revision})
-    _mark_conflicts([record["row"] for record in result])
-    return result
+        available = version.get("availableAt")
+        revision = version.get("revision")
+        if not isinstance(revision, str) or not revision.strip() or revision == row["digest"]:
+            revision = None
+        row.update(versionId=version.get("id"), revision=revision, conflicted="conflict" in flags)
+        if (row["versionId"] and type(available) is int and available >= 0 and row["observedAt"] >= 0
+                and not {"conflict", "unverified", "unconfirmed"}.intersection(flags)):
+            row.update(availableAt=available, verified=True, evidence="observed")
+    _check_financial_evidence([record["row"] for record in records])
+    return records
 
 
 def _valid_series_item(field: str, item: dict, period: str) -> bool:
@@ -425,7 +482,7 @@ def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[d
                 period_ms = _iso_ms(period_end + "T00:00:00Z")
                 if period_ms is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_end):
                     continue
-                currency = str(item.get("currencyCode") or currency_meta or "").upper()
+                currency = str(item.get("currencyCode") or currency_meta or "").strip().upper()
                 unit = str(item.get("unit") or "")
                 default_period = next((period for prefix, period in (
                     ("annual", "12M"), ("quarterly", "3M"), ("trailing", "TTM")
@@ -434,12 +491,19 @@ def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[d
                 market = _market({"currency": currency}, symbol, capture["scope_key"], capture["query"])
                 for basis in ("restated", "reported"):
                     raw = item.get(basis + "Value")
-                    value = _finite(raw.get("raw")) if isinstance(raw, dict) else None
-                    if value is None:
+                    token = raw.get("raw") if isinstance(raw, dict) else None
+                    value = _finite(token)
+                    if value is None or not isinstance(token, (int, float, _NumberToken)):
                         continue
-                    value_text = str(int(value)) if value.is_integer() else str(value)
+                    value_text = str(token)
+                    # Exact text is authoritative. Never expose a rounded
+                    # approximation as a different financial observation.
+                    if Decimal(str(value)) != Decimal(value_text):
+                        value = None
                     entity = "|".join((symbol, path, field, period_end, period, currency, basis))
                     identity = entity + "|" + unit
+                    if unit:
+                        entity = identity
                     valid = (not series.get("error") and capture.get("task_status") in (None, "complete")
                              and observed_at is not None and bool(path) and bool(capture.get("digest"))
                              and meta.get("symbol") == [symbol] and symbol == scope_symbol
@@ -455,7 +519,7 @@ def _extract_financials(capture: dict[str, Any], body: dict[str, Any]) -> list[d
                         "observedAt": observed_at, "availableAt": None, "entityKey": entity,
                         "evidence": "none", "source": "yahoo",
                         "sourcePath": path, "runId": capture.get("run_id"), "captureId": capture.get("capture_id"),
-                        "revision": capture.get("digest"),
+                        "digest": capture["digest"], "seq": capture["seq"], "revision": None, "versionId": None,
                     }
                     records.append(_record("financials", market, period_end[:7], identity, row))
     return records
@@ -577,6 +641,25 @@ def _warehouse_root(db_path: str) -> Path:
     return path.with_name(path.name + "-warehouse")
 
 
+def _legacy_metadata(conn: sqlite3.Connection, obj: dict) -> dict:
+    """Only pre-snapshot inputs need the original capture tables."""
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(yahoo_captures)")}
+    path = "path" if "path" in columns else "''"
+    error = "error" if "error" in columns else "NULL"
+    task_status = "NULL"
+    if "task_key" in columns and conn.execute("PRAGMA table_info(yahoo_tasks)").fetchone():
+        task_status = """(SELECT t.status FROM yahoo_tasks t
+                          WHERE t.run_id = yahoo_captures.run_id AND t.task_key = yahoo_captures.task_key)"""
+    row = conn.execute(
+        f"""SELECT scope_key,variant,http_status,fetched_at,query_json,{path},{task_status},{error}
+            FROM yahoo_captures WHERE run_id=? AND id=? AND dataset=?""",
+        (obj["runId"], obj["captureId"], obj["dataset"]),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"capture metadata missing: {obj['runId']}/{obj['captureId']}")
+    return dict(zip(("scopeKey", "variant", "httpStatus", "fetchedAt", "queryJson", "path", "taskStatus", "error"), row))
+
+
 def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     if manifest is None:
         row = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
@@ -585,45 +668,25 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
         manifest = open_input(conn, str(row[0]), input_id)
     records: list[dict[str, Any]] = []
     financials = []
-    columns = {col[1] for col in conn.execute("PRAGMA table_info(yahoo_captures)")}
-    path_column = "path" if "path" in columns else "''"
-    # Legacy imports may have no task table or task row. A known failed
-    # task, however, must never be promoted just because HTTP returned 200.
-    task_status = "NULL"
-    if "task_key" in columns and conn.execute("PRAGMA table_info(yahoo_tasks)").fetchone():
-        task_status = """(SELECT t.status FROM yahoo_tasks t
-                          WHERE t.run_id = yahoo_captures.run_id AND t.task_key = yahoo_captures.task_key)"""
     for obj in manifest["objects"]:
-        capture_row = conn.execute(
-            f"""SELECT run_id,id,dataset,scope_key,variant,http_status,fetched_at,query_json,{path_column},{task_status}
-               FROM yahoo_captures WHERE run_id = ? AND id = ?""",
-            (obj["runId"], obj["captureId"]),
-        ).fetchone()
-        if capture_row is None:
-            raise ValueError(f"capture metadata missing: {obj['runId']}/{obj['captureId']}")
-        status = int(capture_row[5] or 0)
-        if status < 200 or status >= 300:
+        meta = obj["metadata"] if "metadata" in obj else _legacy_metadata(conn, obj)
+        dataset = obj["dataset"]
+        if not 200 <= meta["httpStatus"] < 300 or meta["error"]:
             continue
-        if capture_row[2] == "chart" and capture_row[9] not in (None, "complete"):
+        if dataset == "chart" and meta["taskStatus"] not in (None, "complete"):
             continue
         path = verify_object(conn, obj["digest"])
-        body = _json_object(gzip.decompress(path.read_bytes()).decode("utf-8"))
+        body = _json_object(gzip.decompress(path.read_bytes()).decode("utf-8"),
+                            keep_numbers=dataset in {"series", "statements"})
         if body is None:
             continue
         capture = {
-            "run_id": str(capture_row[0]),
-            "capture_id": str(capture_row[1]),
-            "dataset": str(capture_row[2]),
-            "scope_key": str(capture_row[3]),
-            "variant": str(capture_row[4]),
-            "http_status": status,
-            "fetched_at": str(capture_row[6]),
-            "query": _json_object(str(capture_row[7] or "{}")) or {},
-            "path": str(capture_row[8]),
-            "task_status": capture_row[9],
-            "digest": obj["digest"],
+            "run_id": obj["runId"], "capture_id": obj["captureId"], "dataset": dataset,
+            "scope_key": meta["scopeKey"], "variant": meta["variant"], "http_status": meta["httpStatus"],
+            "fetched_at": meta["fetchedAt"], "query": _json_object(meta["queryJson"] or "{}") or {},
+            "path": meta["path"], "task_status": meta["taskStatus"],
+            "digest": obj["digest"], "seq": obj["seq"],
         }
-        dataset = capture["dataset"]
         if dataset == "chart":
             records.extend(_extract_chart(capture, body))
         elif dataset == "options":
@@ -678,7 +741,7 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
     for part in parent.get("partitions", []):
         dataset = part["dataset"]
         fields = json.loads(part["schema"])
-        if dataset == "financials" and "validObservation" not in fields:
+        if dataset == "financials" and not {"validObservation", "digest", "seq"}.issubset(fields):
             rebuild.add(dataset)
         if dataset in {"daily", "intraday"} and "verified" not in fields and (
             dataset == "intraday" or "close_ms" in fields or "adjustment" in fields
@@ -749,7 +812,7 @@ def _write_partitions(root: Path, parent: dict, extracted: list[dict], rebuild: 
             if not rows:
                 continue
             if dataset == "financials":
-                _mark_conflicts(rows)
+                _check_financial_evidence(rows)
             unique = {_canonical(row): row for row in rows}
             ordered = sorted(unique)
             rows = [unique[k] for k in ordered]

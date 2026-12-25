@@ -76,7 +76,8 @@ export async function runWorker(
   op: "check" | "build" | "query",
   jobId: string,
   inputId: string,
-  payload: Record<string, unknown> = {}
+  payload: Record<string, unknown> = {},
+  signal?: AbortSignal
 ): Promise<WarehouseWorkerResult> {
   if (!["check", "build", "query"].includes(op)) throw new Error(`unsupported warehouse operation: ${op}`);
   if (op === "build" && !validJobId(jobId)) throw new Error("invalid warehouse job id");
@@ -95,13 +96,31 @@ export async function runWorker(
     PYTHONPATH: [resolve(QUANT_ROOT, "src"), process.env.PYTHONPATH].filter(Boolean).join(sep === "\\" ? ";" : ":"),
   };
   return await new Promise((resolvePromise, reject) => {
-    const child = spawn(python, args, { cwd: PACKAGE_ROOT, shell: false, env, stdio: ["ignore", "pipe", "pipe"] });
+    signal?.throwIfAborted();
+    // A Python launcher can spawn another process that inherits the pipes.
+    // Killing only the launcher would keep 'close' blocked until it exits.
+    const group = !!signal && process.platform !== "win32";
+    const child = spawn(python, args, {
+      cwd: PACKAGE_ROOT, shell: false, env, detached: group, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const abort = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      if (group && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); return; }
+        catch { /* The group may have already exited. */ }
+      }
+      child.kill("SIGKILL");
+    };
+    signal?.addEventListener("abort", abort, { once: true });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk.toString()));
     child.stderr.on("data", (chunk) => (stderr += chunk.toString()));
     child.on("error", reject);
     child.on("close", (code) => {
+      signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) return reject(signal.reason);
       if (code !== 0) return reject(new Error(stderr.trim() || `warehouse worker exited ${code}`));
       try {
         const parsed = JSON.parse(stdout.trim());
@@ -117,9 +136,9 @@ export async function runWorker(
   });
 }
 
-export async function checkWarehouse(): Promise<boolean> {
+export async function checkWarehouse(signal?: AbortSignal): Promise<boolean> {
   try {
-    const result = await runWorker("check", "check", "check");
+    const result = await runWorker("check", "check", "check", {}, signal);
     return result.state === "complete";
   } catch {
     return false;
@@ -161,6 +180,54 @@ function verifyStagedManifest(manifest: WarehouseManifest, stagingRoot: string):
   if (calculated !== manifest.digest) throw new Error("warehouse manifest digest mismatch");
 }
 
+const LEASE_MS = 60_000;
+
+export function warehouseJobActive(jobId: string, inputId?: string): boolean {
+  const path = process.env.YAHOO_STOCK_MCP_SQLITE_PATH;
+  if (!path || !validJobId(jobId) || !existsSync(path)) return false;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const active = db.prepare("SELECT input_id FROM yahoo_active_generation_jobs WHERE job_id=?").get(jobId);
+    return !!active && (inputId === undefined || active.input_id === inputId);
+  } finally {
+    db.close();
+  }
+}
+
+// A process can die between the filesystem rename and SQLite COMMIT.
+// Only move a matching, uncommitted generation out of the way. Never
+// recursively delete a directory inherited from another process.
+function recoverUnpublished(
+  root: string, jobId: string, inputId: string, libraryId: string, previousOwner: string | null
+): void {
+  const finalRoot = jobPath(root, "generations", jobId);
+  if (!existsSync(finalRoot)) return;
+  const path = join(finalRoot, "manifest.json");
+  if (!lstatSync(path).isFile() || realpathSync(path) !== path) throw new Error("unsafe warehouse manifest");
+  const manifest = JSON.parse(readFileSync(path, "utf8")) as WarehouseManifest;
+  if (manifest.id !== jobId || manifest.inputId !== inputId || manifest.libraryId !== libraryId ||
+      (previousOwner ? manifest.owner !== previousOwner :
+        manifest.stagingRoot !== join(root, ".staging", jobId) && manifest.rootPath !== finalRoot)) {
+    throw new Error("warehouse directory belongs to another job");
+  }
+  const quarantine = jobPath(root, ".staging", "interrupted-" + randomUUID());
+  mkdirSync(dirname(quarantine), { recursive: true });
+  renameSync(finalRoot, quarantine);
+}
+
+function renewLease(dbPath: string, jobId: string, owner: string): void {
+  const conn = openDatabase(dbPath);
+  try {
+    const renewed = conn.db.prepare(
+      `UPDATE yahoo_generation_leases SET expires_at_ms=?
+       WHERE job_id=? AND owner=? AND expires_at_ms>?`
+    ).run(Date.now() + LEASE_MS, jobId, owner, Date.now());
+    if (!renewed.changes) throw new Error("warehouse job lease expired");
+  } finally {
+    conn.close();
+  }
+}
+
 export async function buildWarehouse(inputId: string, requestedJobId?: string): Promise<{ id: string; status: "complete" | "failed"; required: boolean; reasons: string[] }> {
   const jobId = requestedJobId === undefined ? "gen-" + randomUUID() : requestedJobId;
   if (!validJobId(jobId)) {
@@ -183,63 +250,89 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
   } catch { /* schema or database may be absent before the first migration */ } finally {
     committed?.close();
   }
-  if (!(await checkWarehouse())) {
-    return { id: jobId, status: "failed", required: true, reasons: ["warehouse runtime unavailable: Python >=3.12, pyarrow >=21,<27 and duckdb >=1.3,<2 are required"] };
-  }
+  const owner = "attempt-" + randomUUID();
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   let root = "";
   let owned: { dev: number; ino: number } | undefined;
   let jobRecorded = false;
   let moved = false;
-  let expectedParent: string | null = null;
   try {
     const configured = warehouseRoot(dbPath);
     mkdirSync(configured, { recursive: true });
     root = realpathSync(configured);
-    const stagingRoot = jobPath(root, ".staging", jobId);
+    const stagingRoot = jobPath(root, ".staging", owner);
     const finalRoot = jobPath(root, "generations", jobId);
-    if (existsSync(stagingRoot) || existsSync(finalRoot)) throw new Error("warehouse job directory already exists");
-    const readDb = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const latest = readDb.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get() as any;
-      expectedParent = latest?.id == null ? null : String(latest.id);
-    } catch {
-      expectedParent = null;
-    } finally {
-      readDb.close();
-    }
     const jobConn = openDatabase(dbPath);
+    let expectedParent: string | null;
     try {
-      const now = new Date().toISOString();
-      const claim = jobConn.db.prepare(
-        `INSERT INTO yahoo_generation_jobs(job_id,input_id,state,created_at) VALUES (?,?,?,?)
-         ON CONFLICT(job_id) DO UPDATE SET state='staging', created_at=excluded.created_at
-         WHERE input_id=excluded.input_id AND state='failed'`
-      ).run(jobId, inputId, "staging", now);
-      if (!claim.changes) throw new Error("warehouse job is active or belongs to another input");
+      expectedParent = withTransaction(jobConn, () => {
+        const db = jobConn.db;
+        const previous = db.prepare(
+          `SELECT j.input_id,j.state,l.owner FROM yahoo_generation_jobs j
+           LEFT JOIN yahoo_generation_leases l USING(job_id) WHERE j.job_id=?`
+        ).get(jobId);
+        if (previous && (previous.input_id !== inputId || previous.state === "committed" ||
+            db.prepare("SELECT 1 FROM yahoo_active_generation_jobs WHERE job_id=?").get(jobId))) {
+          throw new Error("warehouse job is active or belongs to another input");
+        }
+        if (db.prepare("SELECT 1 FROM yahoo_generations WHERE id=?").get(jobId)) {
+          throw new Error("warehouse generation already committed");
+        }
+        if (!previous && (existsSync(jobPath(root, ".staging", jobId)) || existsSync(finalRoot))) {
+          throw new Error("warehouse job directory already exists");
+        }
+        if (previous && existsSync(finalRoot)) {
+          const input = db.prepare("SELECT library_id FROM yahoo_inputs WHERE id=?").get(inputId);
+          if (!input) throw new Error("warehouse input missing");
+          recoverUnpublished(root, jobId, inputId, String(input.library_id), previous.owner as string | null);
+        }
+        db.prepare(
+          `INSERT INTO yahoo_generation_jobs(job_id,input_id,state,created_at) VALUES (?,?,'staging',?)
+           ON CONFLICT(job_id) DO UPDATE SET state='staging',created_at=excluded.created_at`
+        ).run(jobId, inputId, new Date().toISOString());
+        db.prepare(
+          `INSERT INTO yahoo_generation_leases(job_id,owner,expires_at_ms) VALUES (?,?,?)
+           ON CONFLICT(job_id) DO UPDATE SET owner=excluded.owner,expires_at_ms=excluded.expires_at_ms`
+        ).run(jobId, owner, Date.now() + LEASE_MS);
+        const latest = db.prepare("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").get();
+        return latest ? String(latest.id) : null;
+      });
       jobRecorded = true;
     } finally {
       jobConn.close();
     }
-    const worker = await runWorker("build", jobId, inputId, { parentId: expectedParent ?? "" });
+    const controller = new AbortController();
+    let stagedAt: number | undefined;
+    heartbeat = setInterval(() => {
+      try {
+        // The manifest is the worker's last write. A stuck interpreter
+        // shutdown must not renew an unpublished generation indefinitely.
+        if (existsSync(join(stagingRoot, "manifest.json"))) {
+          stagedAt ??= Date.now();
+          if (Date.now() - stagedAt >= LEASE_MS) throw new Error("warehouse worker stalled after staging");
+        }
+        renewLease(dbPath, jobId, owner);
+      }
+      catch (error) { controller.abort(error); }
+    }, LEASE_MS / 4);
+    if (!(await checkWarehouse(AbortSignal.any([controller.signal, AbortSignal.timeout(LEASE_MS)])))) {
+      throw new Error("warehouse runtime unavailable: Python >=3.12, pyarrow >=21,<27 and duckdb >=1.3,<2 are required");
+    }
+    const worker = await runWorker("build", owner, inputId, { parentId: expectedParent ?? "" }, controller.signal);
     const manifest = worker.data as unknown as WarehouseManifest;
-    if (!manifest || manifest.id !== jobId || manifest.inputId !== inputId) throw new Error("warehouse worker returned the wrong manifest");
+    if (!manifest || manifest.id !== owner || manifest.inputId !== inputId) throw new Error("warehouse worker returned the wrong manifest");
     if (String(manifest.parentId ?? "") !== String(expectedParent ?? "")) throw new Error("warehouse worker returned the wrong parent generation");
     if (manifest.stagingRoot !== stagingRoot || realpathSync(stagingRoot) !== stagingRoot) {
       throw new Error("warehouse worker returned the wrong staging root");
     }
     owned = lstatSync(stagingRoot);
     verifyStagedManifest(manifest, stagingRoot);
-    jobPath(root, "generations", jobId);
-    if (existsSync(finalRoot)) throw new Error(`warehouse generation already exists: ${jobId}`);
-    mkdirSync(dirname(finalRoot), { recursive: true });
-    renameSync(stagingRoot, finalRoot);
-    moved = true;
-    const storedManifest: WarehouseManifest = { ...manifest, rootPath: finalRoot };
+    const storedManifest: WarehouseManifest = { ...manifest, id: jobId, owner, rootPath: finalRoot };
     delete storedManifest.stagingRoot;
     const manifestPath = join(finalRoot, "manifest.json");
-    const newManifest = join(finalRoot, ".manifest-" + randomUUID());
+    const newManifest = join(stagingRoot, ".manifest-" + randomUUID());
     writeFileSync(newManifest, JSON.stringify(storedManifest, null, 2) + "\n", { flag: "wx" });
-    renameSync(newManifest, manifestPath);
+    renameSync(newManifest, join(stagingRoot, "manifest.json"));
     const now = new Date().toISOString();
     const conn = openDatabase(dbPath);
     try {
@@ -248,12 +341,15 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
         if (!input) throw new Error(`input manifest not found: ${inputId}`);
         if (Number(input.through) !== Number(storedManifest.through)) throw new Error("warehouse manifest watermark does not match its frozen input");
         if (String(input.library_id) !== String(storedManifest.libraryId)) throw new Error("warehouse manifest library does not match its frozen input");
-        const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get() as any;
+        const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").get() as any;
         if (String(latest?.id ?? "") !== String(expectedParent ?? "")) throw new Error("STALE_PARENT");
-        conn.db.prepare(
-          `INSERT INTO yahoo_generation_jobs(job_id,input_id,state,created_at) VALUES (?,?,?,?)
-           ON CONFLICT(job_id) DO UPDATE SET input_id=excluded.input_id, state='staged'`
-        ).run(jobId, inputId, "staged", now);
+        if (!conn.db.prepare("SELECT 1 FROM yahoo_active_generation_jobs WHERE job_id=? AND owner=? AND input_id=?")
+          .get(jobId, owner, inputId)) throw new Error("warehouse job lease expired");
+        jobPath(root, "generations", jobId);
+        if (existsSync(finalRoot)) throw new Error(`warehouse generation already exists: ${jobId}`);
+        mkdirSync(dirname(finalRoot), { recursive: true });
+        renameSync(stagingRoot, finalRoot);
+        moved = true;
         conn.db.prepare(
           `INSERT INTO yahoo_generations(id,input_id,parent_id,through,build_version,created_at)
            VALUES (?,?,?,?,?,?)`
@@ -292,7 +388,10 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
       try {
         const failedDb = openDatabase(dbPath);
         try {
-          failedDb.db.prepare("UPDATE yahoo_generation_jobs SET state = 'failed' WHERE job_id = ? AND state = 'staging'").run(jobId);
+          failedDb.db.prepare(
+            `UPDATE yahoo_generation_jobs SET state='failed' WHERE job_id=? AND state='staging'
+             AND EXISTS (SELECT 1 FROM yahoo_generation_leases WHERE job_id=? AND owner=?)`
+          ).run(jobId, jobId, owner);
         } finally {
           failedDb.close();
         }
@@ -300,7 +399,7 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
     }
     if (owned) {
       try {
-        const path = jobPath(root, moved ? "generations" : ".staging", jobId);
+        const path = jobPath(root, moved ? "generations" : ".staging", moved ? jobId : owner);
         const stat = lstatSync(path);
         if (stat.dev === owned.dev && stat.ino === owned.ino && realpathSync(path) === path) {
           rmSync(path, { recursive: true, force: true });
@@ -313,6 +412,8 @@ export async function buildWarehouse(inputId: string, requestedJobId?: string): 
       required: true,
       reasons: [String(error instanceof Error ? error.message : error)],
     };
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -324,7 +425,7 @@ export async function queryWarehouse(generationId: string, request: unknown): Pr
     const conn = openDatabase(dbPath);
     try {
       if (generationId === "latest") {
-        const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY created_at DESC, id DESC LIMIT 1").get() as any;
+        const latest = conn.db.prepare("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").get() as any;
         if (latest?.id) resolved = String(latest.id);
       }
       const exists = conn.db.prepare("SELECT 1 FROM yahoo_generations WHERE id = ?").get(resolved);

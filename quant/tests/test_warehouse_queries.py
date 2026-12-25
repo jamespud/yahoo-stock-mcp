@@ -84,3 +84,82 @@ def test_four_queries_respect_evidence():
         query(db, "g1", {**common, "query": "members", "sql": "select 1"})
     with pytest.raises(ValueError):
         query(db, "g1", {**common, "query": "options", "cursor": _encode_cursor("g2", 1)})
+
+
+def test_options_use_one_visible_capture_per_expiry_before_paging():
+    db = _db()
+    for key, contract, volume, capture in [
+        ("a", "C1", 10, "old"), ("b", "C2", 8, "old"),
+        ("c", "C1", 11, "new"), ("d", "C1", 11, "new"),
+    ]:
+        stamp = 3 if capture == "old" else 4
+        row = {"symbol": "B", "contract": contract, "expiration": "2025-01-17",
+               "volume": volume, "bid": 2, "ask": 3, "observedAt": stamp, "availableAt": stamp,
+               "runId": "r", "captureId": capture}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','options','US','2025-01',?,?)",
+                   (key, json.dumps(row)))
+    request = {"query": "options", "symbols": ["B"], "limit": 1}
+    before = query(db, "g1", {**request, "asOfMs": 3, "expectedCount": 2})
+    assert before["rows"][0]["expiryVolume"] == 18
+    assert before["rows"][0]["expiryQuoteCoverage"] == 1
+    assert before["missingCount"] == 0
+    current = query(db, "g1", request)
+    assert current["rows"][0]["expiryVolume"] == 11
+    assert current["rows"][0]["expiryQuoteCoverage"] is None
+    assert current["nextCursor"] is None
+    assert current["missingCount"] == 1
+    assert "missing-option-contracts" in current["gaps"]
+    known = query(db, "g1", {**request, "expectedCount": 2})
+    assert known["rows"][0]["expiryQuoteCoverage"] == 0.5
+    assert known["missingCount"] == 1
+
+
+def test_options_unknown_denominator_and_equal_time_captures_remain_separate():
+    db = _db()
+    for contract, run in [("C1", "a"), ("C2", "b")]:
+        row = {"symbol": "B", "contract": contract, "expiry": "2025-01-17",
+               "volume": 10, "bid": 2, "ask": 3, "observedAt": 3, "availableAt": 3,
+               "runId": run, "captureId": "root"}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','options','US','2025-01',?,?)",
+                   (run, json.dumps(row)))
+    result = query(db, "g1", {"query": "options", "symbols": ["B"]})
+    assert len(result["rows"]) == 1
+    assert result["rows"][0]["expiryVolume"] == 10
+    assert result["rows"][0]["expiryQuoteCoverage"] is None
+
+
+def test_options_request_total_is_not_a_per_expiry_denominator():
+    db = _db()
+    for expiry in ["2025-01-17", "2025-01-24"]:
+        row = {"symbol": "B", "contract": expiry, "expiry": expiry, "volume": 1,
+               "bid": 2, "ask": 3, "observedAt": 1, "availableAt": 1}
+        db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','options','US','2025-01',?,?)",
+                   (expiry, json.dumps(row)))
+    result = query(db, "g1", {"query": "options", "symbols": ["B"], "expectedCount": 2, "limit": 1})
+    assert result["rows"][0]["expiryQuoteCoverage"] is None
+    assert result["missingCount"] == 0
+
+
+def test_latest_requires_coverage_of_skipped_inputs_in_the_same_library():
+    db = _db()
+    db.executescript("""
+        ALTER TABLE yahoo_generations ADD COLUMN parent_id TEXT;
+        ALTER TABLE yahoo_generations ADD COLUMN created_at TEXT DEFAULT '2025-01-01';
+        CREATE TABLE yahoo_generation_jobs(job_id, input_id, state);
+        INSERT INTO yahoo_inputs VALUES ('other', 'lib-2', 200), ('i2', 'lib-1', 1), ('i3', 'lib-1', 9);
+        INSERT INTO yahoo_generations VALUES ('g3', 'i3', 9, 'g1', '2025-01-03');
+    """)
+    request = {"query": "daily", "requireLatest": True}
+    assert query(db, "latest", request)["state"] == "not_ready"
+    db.execute("INSERT INTO yahoo_generations VALUES ('g2', 'i2', 1, 'g3', '2025-01-04')")
+    assert query(db, "latest", request)["latestState"] == "ready"
+
+
+def test_empty_expiry_marks_absent_contracts_without_exposing_a_placeholder():
+    db = _db()
+    row = {"symbol": "A", "expiry": "2025-01-17", "contract": None, "availableAt": 3, "observedAt": 3}
+    db.execute("INSERT INTO yahoo_partition_rows VALUES ('g1','options','US','2025-01','empty',?)", (json.dumps(row),))
+    current = query(db, "g1", {"query": "options"})
+    assert current["rows"] == []
+    assert current["missingCount"] == 2
+    assert "missing-option-contracts" in current["gaps"]

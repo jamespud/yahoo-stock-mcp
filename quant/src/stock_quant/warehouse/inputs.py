@@ -119,21 +119,8 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
     run_ids = json.loads(str(raw["run_ids_json"]))
     if not isinstance(run_ids, list) or not all(isinstance(item, str) and item for item in run_ids):
         raise ValueError("input run_ids_json is invalid")
-    objects = [
-        {
-            "captureId": str(item[0]),
-            "runId": str(item[1]),
-            "digest": str(item[2]),
-            "seq": int(item[3]),
-            "dataset": str(item[4]),
-        }
-        for item in conn.execute(
-            """SELECT capture_id,run_id,digest,seq,dataset
-               FROM yahoo_input_objects WHERE input_id = ?
-               ORDER BY seq, capture_id""",
-            (input_id,),
-        ).fetchall()
-    ]
+    objects = list(_object_refs(conn, input_id))
+
     def read_refs(column: str) -> list[dict[str, Any]]:
         try:
             ref_row = conn.execute(f"SELECT {column} FROM yahoo_inputs WHERE id = ?", (input_id,)).fetchone()
@@ -161,8 +148,8 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
                         legacy=True) != input_id:
             raise ValueError(f"input manifest id mismatch: {input_id}")
     for obj in objects:
-        if obj["seq"] <= 0:
-            raise ValueError("input object sequence must be positive")
+        if not 0 < obj["seq"] <= through or obj["runId"] not in run_ids:
+            raise ValueError("input object outside frozen run or sequence boundary")
         verify_object(conn, obj["digest"])
     watermarks = []
     try:
@@ -194,22 +181,37 @@ def open_input(conn: sqlite3.Connection, library_id: str, input_id: str) -> dict
     }
 
 
+def _object_refs(conn: sqlite3.Connection, input_id: str) -> Iterator[dict[str, Any]]:
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(yahoo_input_objects)")}
+    metadata = "metadata_json" if "metadata_json" in columns else "NULL"
+    rows = conn.execute(
+        f"""SELECT capture_id,run_id,digest,seq,dataset,{metadata}
+            FROM yahoo_input_objects WHERE input_id = ?
+            ORDER BY seq, capture_id, run_id""",
+        (input_id,),
+    )
+    for capture_id, run_id, digest, seq, dataset, snapshot in rows:
+        obj = {"captureId": str(capture_id), "runId": str(run_id), "digest": str(digest),
+               "seq": int(seq), "dataset": str(dataset)}
+        if snapshot is not None:
+            meta = json.loads(snapshot)
+            if (not isinstance(meta, dict) or type(meta.get("httpStatus")) is not int
+                    or not all(isinstance(meta.get(k), str) for k in
+                               ("scopeKey", "variant", "fetchedAt", "queryJson", "path"))
+                    or not all(k in meta and (meta[k] is None or isinstance(meta[k], str))
+                               for k in ("taskStatus", "error"))):
+                raise ValueError("invalid frozen capture metadata")
+            obj["metadata"] = meta
+        yield obj
+
+
 def iter_rows(conn: sqlite3.Connection, input_id: str, after: int) -> Iterator[dict[str, Any]]:
     if int(after) < 0:
         raise ValueError("after must be non-negative")
-    rows = conn.execute(
-        """SELECT capture_id,run_id,digest,seq,dataset
-           FROM yahoo_input_objects
-           WHERE input_id = ? AND seq > ?
-           ORDER BY seq, capture_id""",
-        (input_id, int(after)),
-    ).fetchall()
-    for capture_id, run_id, digest, seq, dataset in rows:
-        verify_object(conn, str(digest))
-        yield {
-            "captureId": str(capture_id),
-            "runId": str(run_id),
-            "digest": str(digest),
-            "seq": int(seq),
-            "dataset": str(dataset),
-        }
+    library = conn.execute("SELECT library_id FROM yahoo_inputs WHERE id=?", (input_id,)).fetchone()
+    if library is None:
+        raise ValueError(f"input manifest not found: {input_id}")
+    manifest = open_input(conn, str(library[0]), input_id)
+    for obj in manifest["objects"]:
+        if obj["seq"] > int(after):
+            yield obj
