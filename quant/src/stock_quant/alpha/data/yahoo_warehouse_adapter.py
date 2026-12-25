@@ -1,117 +1,96 @@
+"""Read-only daily research input from an explicitly published Yahoo generation."""
 from __future__ import annotations
 
-import sqlite3
-from datetime import datetime, timezone
+import json
 from pathlib import Path
 
 from ...warehouse.queries import query as warehouse_query
-from .yahoo_stock_adapter import eligible_at
+from ..contracts import StockDatasetRequest
+from ..errors import AlphaError, AlphaErrorCode
+from .stock_dataset import StockHistoryBatch
+from .yahoo_v6 import daily_batch, eligible_at, frozen_input, read_snapshot
 
 __all__ = ["eligible_at", "YahooWarehouseAdapter"]
 
 
-class YahooWarehouseAdapter:
-    """Read-only adapter over immutable v6 warehouse generation partitions."""
+def _generation_input(conn, request):
+    """Validate inherited member evidence without changing the pinned leaf's identity."""
+    generation = request.yahoo_v6.version_id
+    symbols = set(request.symbols)
+    seen = set()
+    members = []
+    leaf = None
+    while generation is not None:
+        if generation in seen:
+            raise ValueError("Cycle in Yahoo warehouse generation ancestry")
+        seen.add(generation)
+        row = conn.execute(
+            """SELECT g.input_id, g.parent_id, g.through, m.manifest_json
+               FROM yahoo_generations g JOIN yahoo_warehouse_manifests m
+               ON m.generation_id=g.id AND m.input_id=g.input_id
+               WHERE g.id=? AND m.schema=1""", (generation,),
+        ).fetchone()
+        if not row:
+            raise ValueError("Published Yahoo warehouse generation not found")
+        input_id, parent, through, raw = row
+        published = json.loads(raw)
+        frozen = frozen_input(conn, input_id)
+        if (not isinstance(published, dict) or published.get("id") != generation
+                or published.get("inputId") != input_id or published.get("parentId") != parent
+                or published.get("libraryId") != frozen["libraryId"]
+                or published.get("through") != through or through != frozen["through"]):
+            raise ValueError("Warehouse generation does not match frozen Yahoo input or parent")
+        if leaf is None:
+            leaf = frozen
+        elif any(frozen[k] != leaf[k] for k in ("calendarVersion", "parserVersion", "mappingVersion")):
+            raise ValueError("Incompatible frozen Yahoo generation versions")
+        members.extend(m for m in frozen["members"] if m["symbol"] in symbols)
+        generation = parent
+    return {**leaf, "members": members}
 
+
+def _query_rows(conn, request, manifest, kind, **filters):
+    generation = request.yahoo_v6.version_id
+
+    def fetch(cursor):
+        page = warehouse_query(conn, generation, {
+            "query": kind, "symbols": request.symbols, "limit": 500, "cursor": cursor, **filters,
+        })
+        if (page["generationId"] != generation or page["inputId"] != manifest["id"]
+                or page["through"] != manifest["through"] or page["libraryId"] != manifest["libraryId"]):
+            raise ValueError("Warehouse page does not match frozen Yahoo input")
+        return page
+
+    def rows(page):
+        while True:
+            yield from page["rows"]
+            if page.get("nextCursor") is None:
+                return
+            page = fetch(page["nextCursor"])
+
+    # The count describes the entire query and repeats on every page.
+    first = fetch(None)
+    return rows(first), first["excludedCount"]
+
+
+class YahooWarehouseAdapter:
     def __init__(self, database_path: str | Path | None = None):
         self.database_path = Path(database_path) if database_path else None
 
-    def eligible_at(self, row: dict, as_of_ms: int) -> int | None:
-        return eligible_at(row, as_of_ms)
+    eligible_at = staticmethod(eligible_at)
 
-    def read(self, request):
-        from ..errors import AlphaError, AlphaErrorCode
-        from .partitions import StockBarRow
-        from .stock_dataset import StockHistoryBatch
-
-        if getattr(request, "source", None) != "yahoo":
-            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooWarehouseAdapter only serves yahoo requests")
-        v6 = getattr(request, "yahoo_v6", None)
-        v6_data = v6.model_dump() if hasattr(v6, "model_dump") else v6
-        if not v6_data or not v6_data.get("version_id"):
-            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "yahoo_v6 version contract is required")
-        if v6_data.get("reader", "warehouse") != "warehouse":
-            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooWarehouseAdapter requires reader=warehouse")
+    def read(self, request: StockDatasetRequest) -> StockHistoryBatch:
+        v6 = request.yahoo_v6
+        if request.source != "yahoo" or not v6 or v6.reader != "warehouse":
+            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Expected a Yahoo v6 warehouse request")
         if not self.database_path or not self.database_path.is_file():
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Warehouse database is unavailable")
-        version_id = str(v6_data["version_id"])
-        as_of_ms = int(v6_data.get("as_of_ms") or request.end.timestamp() * 1000)
-        start_ms = int(request.start.timestamp() * 1000)
-        end_ms = int(request.end.timestamp() * 1000)
-        symbols = [str(symbol).upper() for symbol in request.symbols]
-        conn = sqlite3.connect(f"file:{self.database_path}?mode=ro", uri=True)
-        records: list[dict] = []
-        excluded = 0
-        try:
-            cursor: int | str | None = 0
-            while cursor is not None:
-                page = warehouse_query(
-                    conn,
-                    version_id,
-                    {
-                        "query": "daily",
-                        "symbols": symbols,
-                        "fromMs": start_ms,
-                        "toMs": end_ms,
-                        "asOfMs": as_of_ms,
-                        "cursor": cursor,
-                        "limit": 500,
-                    },
-                )
-                records.extend(page.get("rows", []))
-                excluded += int(page.get("excludedCount", 0))
-                next_cursor = page.get("nextCursor")
-                cursor = next_cursor if next_cursor is not None else None
-        except ValueError as exc:
-            raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, str(exc)) from exc
-        finally:
-            conn.close()
-
-        rows: list[StockBarRow] = []
-        for raw in records:
-            symbol = str(raw.get("symbol", "")).upper()
-            if symbol not in symbols:
-                continue
-            if eligible_at(raw, as_of_ms) is None:
-                excluded += 1
-                continue
-            close = raw.get("close")
-            if not isinstance(close, (int, float)) or close <= 0:
-                excluded += 1
-                continue
-            day = str(raw.get("date") or raw.get("trade_date") or "")
-            start_at = raw.get("startAt") or raw.get("start_at")
-            end_at = raw.get("endAt") or raw.get("end_at")
-            if not start_at or not end_at:
-                if not day:
-                    excluded += 1
-                    continue
-                start_at = day + "T00:00:00+00:00"
-                end_at = day + "T23:59:59+00:00"
-            available_at = datetime.fromtimestamp(int(raw["availableAt"]) / 1000, tz=timezone.utc).isoformat()
-            rows.append(
-                StockBarRow(
-                    instrument_id=symbol,
-                    start_at=start_at,
-                    end_at=end_at,
-                    available_at=available_at,
-                    open=float(raw.get("open", close)),
-                    high=float(raw.get("high", close)),
-                    low=float(raw.get("low", close)),
-                    close=float(close),
-                    volume=raw.get("volume"),
-                    adjustment=str(raw.get("adjustment", "unknown")),
-                    source=str(raw.get("source", "yahoo")),
-                    source_version=str(raw.get("sourceVersion", "yahoo-warehouse-v6")),
-                    currency=str(raw.get("currency", "USD")),
-                )
+        with read_snapshot(self.database_path) as conn:
+            manifest = _generation_input(conn, request)
+            # Expiry is relative to each historical session, not the request cutoff.
+            members, _ = _query_rows(conn, request, manifest, "members")
+            daily, excluded = _query_rows(
+                conn, request, manifest, "daily", asOfMs=v6.as_of_ms,
+                fromMs=int(request.start.timestamp() * 1000), toMs=int(request.end.timestamp() * 1000),
             )
-        quality = {"excluded": excluded, "reader": "warehouse-duckdb"}
-        if v6_data.get("exploratory"):
-            quality["modeled_delay_seconds"] = 300
-        return StockHistoryBatch(
-            rows=rows,
-            calendar_version=request.calendar_version,
-            source_version="yahoo-warehouse-v6",
-            quality=quality,
-        )
+            return daily_batch(request, manifest, members, daily, excluded=excluded)

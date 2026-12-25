@@ -107,8 +107,15 @@ class DatasetManifest(StrictModel):
 class YahooV6Request(StrictModel):
     reader: Literal["sqlite", "warehouse"] = "warehouse"
     version_id: Identifier
-    as_of_ms: int = Field(ge=0)
-    exploratory: bool = False
+    as_of_ms: int = Field(ge=0, strict=True)
+    exploratory: bool = Field(default=False, strict=True)
+
+    @field_validator("version_id")
+    @classmethod
+    def pinned_version(cls, value: str) -> str:
+        if not value.strip() or value != value.strip() or value.lower() == "latest":
+            raise ValueError("Yahoo v6 requires a pinned version_id")
+        return value
 
 
 class StockDatasetRequest(StrictModel):
@@ -144,6 +151,13 @@ class StockDatasetRequest(StrictModel):
     def period(self):
         if self.start >= self.end:
             raise ValueError("start must be before end")
+        if self.yahoo_v6 is not None:
+            if self.source != "yahoo":
+                raise ValueError("yahoo_v6 requires source=yahoo")
+            if self.availability_policy != "observed" and not (
+                self.yahoo_v6.exploratory and self.availability_policy == "modeled_bar_end_plus_delay"
+            ):
+                raise ValueError("Yahoo v6 requires observed availability outside explicit exploration")
         return self
 
 

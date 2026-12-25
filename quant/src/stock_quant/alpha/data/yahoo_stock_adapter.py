@@ -8,29 +8,18 @@ from datetime import timedelta, timezone
 from pathlib import Path
 
 from ...calendar import XNYS_DAILY_BOUNDS_VERSION, CalendarShardManifest, generate_long_calendar
+from ...warehouse.partitions import extract_records
 from ..contracts import StockDatasetRequest
 from ..errors import AlphaError, AlphaErrorCode
 from .exchange_mapping import build_exchange_mapping
 from .partitions import StockBarRow
 from .stock_dataset import StockHistoryBatch
+from .yahoo_v6 import daily_batch, eligible_at, frozen_input, read_snapshot
+
+__all__ = ["YahooStockAdapter", "eligible_at"]
 
 
 SOURCE_VERSION = "yahoo-local-sqlite-v2-null-volume"
-
-
-def eligible_at(row: dict, as_of_ms: int) -> int | None:
-    """Return the verified availability time, or None when evidence is insufficient."""
-    evidence = row.get("evidence")
-    if evidence in (None, "", "none", "unverified"):
-        return None
-    available = row.get("availableAt", row.get("available_at_ms"))
-    if available is None:
-        return None
-    if row.get("verified") is False:
-        return None
-    if bool(row.get("backfill")) and as_of_ms < int(available):
-        return None
-    return int(available) if int(available) <= int(as_of_ms) else None
 
 
 class YahooStockAdapter:
@@ -45,6 +34,32 @@ class YahooStockAdapter:
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "YahooStockAdapter only serves yahoo requests")
         if not self.database_path.is_file():
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Local Yahoo database is unavailable")
+        with read_snapshot(self.database_path) as connection:
+            if request.yahoo_v6 is not None:
+                if request.yahoo_v6.reader != "sqlite":
+                    raise ValueError("YahooStockAdapter requires reader=sqlite")
+                input_id = request.yahoo_v6.version_id
+                manifest = frozen_input(connection, input_id)
+                records = extract_records(connection, input_id, manifest)
+                return daily_batch(
+                    request, manifest,
+                    (item["row"] for item in records if item["dataset"] == "members"),
+                    (item["row"] for item in records if item["dataset"] == "daily"),
+                )
+            # db:init also creates empty archive tables for standard-only installs.
+            # A real archive must never silently fall back to estimated availability.
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yahoo_library'").fetchone():
+                has_archive = connection.execute("""
+                    SELECT EXISTS (SELECT 1 FROM yahoo_capture_refs)
+                        OR EXISTS (SELECT 1 FROM yahoo_inputs)
+                        OR EXISTS (SELECT 1 FROM yahoo_generations)
+                """).fetchone()[0]
+                if has_archive or request.availability_policy != "modeled_bar_end_plus_delay":
+                    raise ValueError("A pinned yahoo_v6 request is required for this database")
+            connection.row_factory = sqlite3.Row
+            return self._legacy_read(connection, request)
+
+    def _legacy_read(self, connection: sqlite3.Connection, request: StockDatasetRequest) -> StockHistoryBatch:
         xnys_daily_bounds = request.calendar_version == XNYS_DAILY_BOUNDS_VERSION
         if xnys_daily_bounds and (self.calendar_name != "XNYS" or self.exchange != "XNYS"):
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, f"{XNYS_DAILY_BOUNDS_VERSION} requires an exact XNYS mapping")
@@ -62,8 +77,6 @@ class YahooStockAdapter:
                               for value in (request.start, request.end)))
         sessions = {session.date: session for session in calendar.sessions}
         session_dates = [day.isoformat() for day in sessions]
-        connection = sqlite3.connect(f"file:{self.database_path}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
         try:
             instruments = {}
             for row in connection.execute(
@@ -154,8 +167,6 @@ class YahooStockAdapter:
                         ) from error
         except sqlite3.Error as error:
             raise AlphaError(AlphaErrorCode.DATA_UNAVAILABLE, "Cannot read local Yahoo database", {"reason": str(error)}) from error
-        finally:
-            connection.close()
         return StockHistoryBatch(
             rows=bars,
             calendar_version=calendar.version,

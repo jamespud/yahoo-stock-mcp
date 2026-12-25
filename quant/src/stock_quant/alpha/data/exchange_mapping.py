@@ -35,6 +35,8 @@ _SOURCE_CANONICAL = {
     "XASE": "XASE",
     "BATS": "BATS",
     "CBOEBZX": "BATS",
+    "HKG": "XHKG",
+    "TYO": "XTKS",
 }
 
 

@@ -1,101 +1,402 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from stock_quant.alpha.contracts import StockDatasetRequest, YahooV6Request
-from stock_quant.alpha.jobs.requests import PrepareStockDatasetJob
-from stock_quant.alpha.data.yahoo_stock_adapter import eligible_at
+from stock_quant.alpha.data.catalog import DatasetStore
+from stock_quant.alpha.data.session_coverage import mapped_stock_calendar
+from stock_quant.alpha.data.yahoo_stock_adapter import YahooStockAdapter, eligible_at
 from stock_quant.alpha.data.yahoo_warehouse_adapter import YahooWarehouseAdapter
+from stock_quant.alpha.errors import AlphaError
+from stock_quant.alpha.jobs.requests import PrepareStockDatasetJob
+from stock_quant.jobs import JobStore, execute_job
+from stock_quant.warehouse.inputs import input_id_for
+from stock_quant.warehouse.partitions import build
 
 
-def test_same_evidence_both_readers():
-    close_ms = 1_700_000_000_000
-    no_evidence = {"close_ms": close_ms, "availableAt": close_ms + 300_000, "evidence": "none"}
-    backfill = {"close_ms": close_ms, "availableAt": close_ms + 300_000, "evidence": "observed", "backfill": True}
-    observed = {"close_ms": close_ms, "availableAt": close_ms + 300_000, "evidence": "observed"}
-    assert eligible_at(no_evidence, close_ms + 300_000) is None
-    assert eligible_at(backfill, close_ms) is None
-    assert eligible_at(observed, close_ms + 300_000) == close_ms + 300_000
+def at(day, hour=0, minute=0):
+    return datetime(2024, 1, day, hour, minute, tzinfo=timezone.utc)
 
 
-def test_warehouse_adapter_reads_duckdb_parquet_as_of(tmp_path: Path):
+def ms(day, hour=0, minute=0):
+    return int(at(day, hour, minute).timestamp() * 1000)
+
+
+READERS = {"sqlite": YahooStockAdapter, "warehouse": YahooWarehouseAdapter}
+
+
+def _publish(db, generation, objects, members, parent=None):
+    library = db.execute("SELECT library_id FROM yahoo_library").fetchone()[0]
+    through = max(obj["seq"] for obj in objects)
+    input_id = input_id_for(library, through, 1, objects, members)
+    db.execute("""INSERT INTO yahoo_inputs
+        (id,library_id,through,run_ids_json,calendar_version,parser_version,mapping_version,created_at,members_json)
+        VALUES (?,?,?,'["r"]','2026-12-24.v1','1','1',CURRENT_TIMESTAMP,?)""",
+        (input_id, library, through, json.dumps(members)))
+    for obj in objects:
+        db.execute("""INSERT INTO yahoo_input_objects
+            (input_id,run_id,capture_id,digest,seq,dataset,created_at)
+            VALUES (?,'r',?,?,?,'chart',CURRENT_TIMESTAMP)""",
+            (input_id, obj["captureId"], obj["digest"], obj["seq"]))
+    manifest = build(generation, input_id, db, parent_id=parent)
+    manifest["rootPath"] = manifest.pop("stagingRoot")
+    root = Path(manifest["rootPath"])
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    db.execute("""INSERT INTO yahoo_generations(id,input_id,parent_id,through,build_version,created_at)
+                  VALUES (?,?,?,?,'1',CURRENT_TIMESTAMP)""", (generation, input_id, parent, through))
+    db.execute("""INSERT INTO yahoo_warehouse_manifests VALUES
+                  (?,?,?,?,?,?,1,CURRENT_TIMESTAMP)""",
+               (generation, input_id, str(root), str(root / "manifest.json"), json.dumps(manifest), manifest["digest"]))
+    return input_id
+
+
+def _archive(tmp_path, monkeypatch, *, bars=None, listing=("AAPL", "US", "NYQ", "USD", 14, 30), **member_changes):
+    symbol, market, exchange, currency, hour, minute = listing
+    path = tmp_path / "archive.sqlite"
+    monkeypatch.setenv("YAHOO_STOCK_MCP_WAREHOUSE_ROOT", str(tmp_path / "warehouse"))
+    monkeypatch.setenv("YAHOO_STOCK_MCP_SQLITE_PATH", str(path))
+    monkeypatch.setenv("STOCK_MCP_DB_PATH", str(path))
+    (tmp_path / "objects").mkdir()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=OFF")
+        migrations = Path(__file__).resolve().parents[3] / "db/sqlite/migrations"
+        for script in sorted(migrations.glob("*.sql")):
+            db.executescript(script.read_text())
+        db.executescript("""
+            INSERT INTO instruments(id,symbol,exchange,currency) VALUES (1,'AAPL','NYQ','USD');
+            INSERT INTO daily_bars(instrument_id,trade_date,open,high,low,close,volume)
+              VALUES (1,'2024-01-02',900,999,890,999,100);
+            INSERT INTO yahoo_runs(id,manifest_json,catalog_version,status,started_at,updated_at)
+              VALUES ('r','{}','1','success',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        """)
+        members = [{
+            "id": f"{market}:{symbol}", "symbol": symbol, "market": market, "asset": "EQUITY", "exchange": exchange,
+            "versionId": "mv-1", "firstSeen": ms(1), "observedAt": ms(1), "availableAt": ms(1),
+            "validUntil": ms(5), **member_changes,
+        }]
+        objects = []
+        # Same business date with a future correction, a late backfill, expired
+        # membership, a Saturday and a capture made before the session closed.
+        for seq, (day, interval, close, fetched) in enumerate(bars or [
+            (2, "1d", 11, at(3, 3)), (3, "1d", 12, at(4, 3)), (2, "1d", 99, at(10)),
+            (4, "1d", 14, at(11)), (5, "1d", 15, at(6)), (6, "1d", 16, at(7)),
+            (8, "1d", 18, at(8, 17)),
+        ], 1):
+            capture = f"c{seq}"
+            body = json.dumps({"chart": {"result": [{
+                "meta": {"symbol": symbol, "currency": currency, "exchangeName": exchange, "dataGranularity": interval},
+                "timestamp": [ms(day, hour, minute) // 1000],
+                "indicators": {"quote": [{"open": [close - 1], "high": [close + 1],
+                                          "low": [close - 2], "close": [close], "volume": [100]}]},
+            }]}}).encode()
+            digest = hashlib.sha256(body).hexdigest()
+            (tmp_path / "objects" / f"{digest}.gz").write_bytes(gzip.compress(body))
+            db.execute("INSERT OR IGNORE INTO yahoo_objects VALUES (?,?,'body',?,CURRENT_TIMESTAMP)",
+                       (digest, len(body), str(tmp_path)))
+            db.execute("""INSERT INTO yahoo_captures
+                (run_id,id,task_key,dataset,scope_key,variant,method,host,path,query_json,fetched_at,
+                 http_status,byte_length,digest,body_text,redacted_paths_json)
+                VALUES ('r',?,?,'chart',?,?,'GET','fixture','/chart',?,?,200,?,?,'','[]')""",
+                (capture, capture, f"symbol:{symbol}", f"history:{interval}", json.dumps({"interval": interval}),
+                 fetched.isoformat(), len(body), digest))
+            db.execute("INSERT INTO yahoo_capture_refs VALUES ('r',?,?,0,?,CURRENT_TIMESTAMP)",
+                       (capture, digest, seq))
+            objects.append({"captureId": capture, "runId": "r", "digest": digest, "seq": seq, "dataset": "chart"})
+        input_id = _publish(db, "gen-1", objects, members)
+        db.commit()
+    return path, {"sqlite": input_id, "warehouse": "gen-1"}
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    return _archive(tmp_path, monkeypatch)
+
+
+def _request(archive, reader, *, symbol="AAPL", **overrides):
+    options = {"reader": reader, "version_id": archive[1][reader], "as_of_ms": ms(9), **overrides}
+    return StockDatasetRequest(symbols=[symbol], start=at(1), end=at(9), yahoo_v6=options)
+
+
+def _read(archive, reader, **overrides):
+    return READERS[reader](archive[0]).read(_request(archive, reader, **overrides))
+
+
+def test_incremental_revision_uses_pinned_ancestor_members(archive):
+    from stock_quant.alpha.data.yahoo_v6 import frozen_input
+
+    with closing(sqlite3.connect(archive[0])) as db:
+        source = frozen_input(db, archive[1]["sqlite"])
+        first, second, correction = source["objects"][:3]
+        member = source["members"][0]
+        revised = {**member, "versionId": "mv-2", "observedAt": ms(3), "availableAt": ms(3)}
+        parent_id = _publish(db, "parent", [first], [member])
+        _publish(db, "child", [second], [revised], "parent")
+        leaf_id = _publish(db, "correction", [correction], [], "child")
+        db.commit()
+
+    before = _read(archive, "warehouse", version_id="correction")
+    assert [bar.close for bar in before.rows] == [11, 12]
+    assert before.quality["member_versions"] == ["mv-1", "mv-2"]
+    assert before.quality["input_id"] == leaf_id
+    assert before.quality["through"] == 3
+    after = _read(archive, "warehouse", version_id="correction", as_of_ms=ms(10))
+    assert [bar.close for bar in after.rows] == [99, 12]
+    assert after.quality["member_versions"] == ["mv-1", "mv-2"]
+    assert [bar.close for bar in _read(archive, "warehouse", version_id="parent", as_of_ms=ms(10)).rows] == [11]
+
+    # An unrelated generation has the same member. It cannot replace a broken ancestor.
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute("UPDATE yahoo_inputs SET members_json='[]' WHERE id=?", (parent_id,))
+        db.commit()
+    with pytest.raises(AlphaError):
+        _read(archive, "warehouse", version_id="correction")
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_same_observation_conflict_is_never_ranked_away(tmp_path, monkeypatch, reader):
+    archive = _archive(tmp_path, monkeypatch, bars=[
+        (2, "1d", 11, at(3)), (2, "1d", 11, at(3)),
+        (2, "1d", 12, at(4)), (2, "1d", 13, at(4)),
+    ])
+    assert [bar.close for bar in _read(archive, reader, as_of_ms=ms(4) - 1).rows] == [11]
+    with pytest.raises(AlphaError, match="Conflicting Yahoo revisions"):
+        _read(archive, reader, as_of_ms=ms(4))
+
+
+def test_same_observation_conflicts_even_with_different_availability(archive):
+    from stock_quant.alpha.data.yahoo_v6 import daily_batch, frozen_input
+    from stock_quant.warehouse.partitions import extract_records
+
+    request = _request(archive, "sqlite")
+    with closing(sqlite3.connect(archive[0])) as db:
+        manifest = frozen_input(db, request.yahoo_v6.version_id)
+        records = extract_records(db, manifest["id"], manifest)
+    members = [item["row"] for item in records if item["dataset"] == "members"]
+    first = next(item["row"] for item in records if item["row"].get("close") == 11)
+    conflict = {**first, "availableAt": ms(4), "volume": 101}
+    with pytest.raises(ValueError, match="Conflicting Yahoo revisions"):
+        daily_batch(request, manifest, members, [first, conflict])
+
+
+def test_warehouse_rejects_unpinned_parent(archive):
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute("UPDATE yahoo_generations SET parent_id='missing'")
+        db.commit()
+    with pytest.raises(AlphaError):
+        _read(archive, "warehouse")
+
+
+@pytest.mark.parametrize(("listing", "calendar", "zone", "close"), [
+    (("0700.HK", "HK", "HKG", "HKD", 1, 30), "XHKG", "Asia/Hong_Kong", at(4, 8)),
+    (("7203.T", "JP", "TYO", "JPY", 0, 0), "XTKS", "Asia/Tokyo", at(4, 6)),
+    (("7203.T", "JP", "JPX", "JPY", 0, 0), "XTKS", "Asia/Tokyo", at(4, 6)),
+])
+def test_yahoo_exchange_codes_match_real_sessions(tmp_path, monkeypatch, listing, calendar, zone, close):
+    archive = _archive(tmp_path, monkeypatch, listing=listing, bars=[(4, "1d", 11, at(5))])
+    symbol, _, exchange, currency, hour, minute = listing
+    for reader in READERS:
+        batch = _read(archive, reader, symbol=symbol)
+        assert batch.exchange_mappings[symbol]["source_exchange"] == exchange
+        assert batch.exchange_mappings[symbol]["calendar_name"] == calendar
+        assert batch.quality["timezone"] == zone
+        assert [(r.start_at, r.end_at, r.currency) for r in batch.rows] == [(at(4, hour, minute), close, currency)]
+
+
+def test_same_evidence_both_readers(archive):
+    sqlite = _read(archive, "sqlite")
+    parquet = _read(archive, "warehouse")
+    assert sqlite.rows == parquet.rows
+    assert [(r.start_at, r.end_at, r.available_at, r.close) for r in sqlite.rows] == [
+        (at(2, 14, 30), at(2, 21), at(3, 3), 11), (at(3, 14, 30), at(3, 21), at(4, 3), 12),
+    ]
+    assert sqlite.quality["excluded"] == parquet.quality["excluded"] == 5
+    assert sqlite.calendar_id == parquet.calendar_id
+    assert parquet.quality["reader"] == "warehouse-duckdb"
+    for batch in (sqlite, parquet):
+        assert batch.quality["member_versions"] == ["mv-1"]
+        assert batch.quality["timezone"] == "America/New_York"
+        assert batch.quality["input_id"] == archive[1]["sqlite"]
+        assert batch.quality["as_of_ms"] == ms(9)
+        assert "modeled_delay_seconds" not in batch.quality
+        assert batch.exchange_mappings["AAPL"]["calendar_mapping_status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_version_and_observation_cutoff_are_enforced(archive, reader):
+    for version_id in ("missing", archive[1]["warehouse" if reader == "sqlite" else "sqlite"]):
+        with pytest.raises(AlphaError):
+            _read(archive, reader, version_id=version_id)
+    for cutoff in (0, ms(3, 3) - 1):
+        with pytest.raises(AlphaError):
+            _read(archive, reader, as_of_ms=cutoff)
+    assert [r.close for r in _read(archive, reader, as_of_ms=ms(3, 3)).rows] == [11]
+    assert [r.close for r in _read(archive, reader, as_of_ms=ms(10)).rows] == [99, 12]
+
+
+def test_v6_database_cannot_fall_back_to_mutable_tables(archive):
+    adapter = YahooStockAdapter(archive[0])
+    with pytest.raises(AlphaError):
+        adapter.read(StockDatasetRequest(symbols=["AAPL"], start=at(1), end=at(9)))
+    with pytest.raises(AlphaError):
+        adapter.read(_request(archive, "warehouse"))
+
+
+@pytest.mark.parametrize("change", [
+    {"firstSeen": ms(3), "observedAt": ms(3), "availableAt": ms(3)},
+    {"observedAt": ms(3), "availableAt": ms(3)}, {"availableAt": ms(3)},
+])
+def test_later_membership_never_backdates_selection(tmp_path, monkeypatch, change):
+    archive = _archive(tmp_path, monkeypatch, **change)
+    for reader in READERS:
+        assert [r.close for r in _read(archive, reader).rows] == [12]
+
+
+@pytest.mark.parametrize("change", [
+    {"exchange": "UNKNOWN"}, {"market": "HK"}, {"asset": "ETF"}, {"versionId": ""},
+])
+def test_missing_calendar_or_invalid_identity_rejects_batch(tmp_path, monkeypatch, change):
+    archive = _archive(tmp_path, monkeypatch, **change)
+    for reader in READERS:
+        with pytest.raises(AlphaError):
+            _read(archive, reader)
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE yahoo_inputs SET calendar_version=''",
+    "UPDATE yahoo_inputs SET members_json='[]'",
+    "UPDATE yahoo_library SET library_id='other'",
+])
+def test_invalid_frozen_references_fail_closed(archive, sql):
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute(sql)
+        db.commit()
+    for reader in READERS:
+        with pytest.raises(AlphaError):
+            _read(archive, reader)
+
+
+def test_only_published_parquet_generation_is_accepted(archive):
+    with closing(sqlite3.connect(archive[0])) as db:
+        db.execute("UPDATE yahoo_warehouse_manifests SET input_id='other'")
+        db.commit()
+    with pytest.raises(AlphaError):
+        _read(archive, "warehouse")
+
+
+def test_warehouse_checks_mixed_daily_partition_independently(archive):
+    """Exercise the reader even if new warehouse builds already discard bad rows."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    generation_id = "gen-1"
-    input_id = "input-1"
-    library_id = "lib-1"
-    root = tmp_path / "gen-1"
-    partition = root / "partitions" / "daily" / "US" / "2024-01.parquet"
-    partition.parent.mkdir(parents=True)
-    observed_at = 1_704_400_000_000
-    rows = [
-        {
-            "rowKey": "AAPL:1704153600000", "symbol": "AAPL", "market": "US", "date": "2024-01-02",
-            "timestampMs": 1_704_153_600_000, "open": 10.0, "high": 12.0, "low": 9.0, "close": 11.0,
-            "volume": 100, "currency": "USD", "adjustment": "price_return_unadjusted", "closed": True,
-            "observedAt": observed_at, "availableAt": observed_at, "evidence": "observed",
-            "source": "yahoo", "sourceVersion": "yahoo-archive-v6",
-            "startAt": "2024-01-02T00:00:00Z", "endAt": "2024-01-03T00:00:00Z",
-        },
-        {
-            "rowKey": "AAPL:1704240000000", "symbol": "AAPL", "market": "US", "date": "2024-01-03",
-            "timestampMs": 1_704_240_000_000, "open": 11.0, "high": 13.0, "low": 10.0, "close": 12.0,
-            "volume": 200, "currency": "USD", "adjustment": "price_return_unadjusted", "closed": True,
-            "observedAt": observed_at, "availableAt": observed_at, "evidence": "observed",
-            "source": "yahoo", "sourceVersion": "yahoo-archive-v6",
-            "startAt": "2024-01-03T00:00:00Z", "endAt": "2024-01-04T00:00:00Z",
-        },
-    ]
-    table = pa.Table.from_pylist(rows)
-    pq.write_table(table, partition, compression="zstd")
-    data = partition.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    schema = json.dumps({field.name: str(field.type) for field in table.schema}, sort_keys=True)
-    manifest_digest = hashlib.sha256(f"daily/US/2024-01:{digest}".encode()).hexdigest()
-    manifest = {
-        "id": generation_id, "inputId": input_id, "libraryId": library_id, "through": 1, "schema": 1,
-        "digest": manifest_digest, "state": "staged", "partitions": [{
-            "dataset": "daily", "market": "US", "period": "2024-01", "rows": 2, "bytes": len(data),
-            "digest": digest, "format": "parquet", "relativePath": "partitions/daily/US/2024-01.parquet", "schema": schema,
-        }],
-    }
-    manifest_path = root / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    db_path = tmp_path / "warehouse.db"
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE yahoo_inputs (id TEXT PRIMARY KEY, library_id TEXT NOT NULL, through INTEGER NOT NULL);
-        CREATE TABLE yahoo_generations (id TEXT PRIMARY KEY, input_id TEXT NOT NULL, through INTEGER NOT NULL);
-        CREATE TABLE yahoo_warehouse_manifests (
-          generation_id TEXT PRIMARY KEY, input_id TEXT, root_path TEXT, manifest_path TEXT,
-          manifest_json TEXT, manifest_digest TEXT, schema INTEGER, created_at TEXT
-        );
-        """
-    )
-    conn.execute("INSERT INTO yahoo_inputs VALUES (?,?,?)", (input_id, library_id, 1))
-    conn.execute("INSERT INTO yahoo_generations VALUES (?,?,?)", (generation_id, input_id, 1))
-    conn.execute(
-        "INSERT INTO yahoo_warehouse_manifests VALUES (?,?,?,?,?,?,?,?)",
-        (generation_id, input_id, str(root), str(manifest_path), json.dumps(manifest), manifest_digest, 1, "2026-01-01T00:00:00Z"),
-    )
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(archive[0])) as db:
+        manifest = json.loads(db.execute("SELECT manifest_json FROM yahoo_warehouse_manifests").fetchone()[0])
+        root = Path(manifest["rootPath"])
+        part = next(p for p in manifest["partitions"] if p["dataset"] == "daily")
+        path = root / part["relativePath"]
+        rows = pq.read_table(path).to_pylist()
+        good = next(row for row in rows if row["close"] == 11)
+        other = next(row for row in rows if row["close"] == 12)
+        invalid = [
+            {"interval": "1wk"}, {"interval": None}, {"observedAt": ms(10)}, {"evidence": "none"},
+            {"endAt": at(10).isoformat()}, {"closed": False}, {"availableAt": ms(10)},
+            {"calendar": None}, {"calendar": "XHKG"}, {"timezone": "UTC"}, {"close_ms": ms(3, 20)},
+            {"startAt": at(3, 14).isoformat()},
+        ]
+        unverified = {**good, "close": 10, "verified": False}
+        table = pa.Table.from_pylist([good, unverified, *({**other, **patch} for patch in invalid)])
+        pq.write_table(table, path)
+        data = path.read_bytes()
+        part.update(rows=table.num_rows, bytes=len(data), digest=hashlib.sha256(data).hexdigest())
+        lines = sorted(f"{p['dataset']}/{p['market']}/{p['period']}:{p['digest']}" for p in manifest["partitions"])
+        manifest["digest"] = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        (root / "manifest.json").write_text(json.dumps(manifest))
+        db.execute("UPDATE yahoo_warehouse_manifests SET manifest_json=?, manifest_digest=?",
+                   (json.dumps(manifest), manifest["digest"]))
+        db.commit()
+    batch = _read(archive, "warehouse")
+    assert [row.close for row in batch.rows] == [11]
+    assert batch.quality["excluded"] == len(invalid) + 1
 
-    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
-    end = datetime(2024, 1, 5, tzinfo=timezone.utc)
-    request = StockDatasetRequest(
-        source="yahoo", symbols=["AAPL"], start=start, end=end,
-        yahoo_v6={"version_id": generation_id, "as_of_ms": observed_at},
-    )
-    batch = YahooWarehouseAdapter(db_path).read(request)
-    assert [row.close for row in batch.rows] == [11.0, 12.0]
-    assert batch.quality["reader"] == "warehouse-duckdb"
+
+@pytest.mark.parametrize("reader", READERS)
+def test_v6_preparation_preserves_evidence_and_admission_boundaries(archive, tmp_path, reader):
+    with JobStore(str(tmp_path / "registry.sqlite")) as jobs:
+        request = _request(archive, reader)
+        job = jobs.submit_alpha({
+            "kind": "prepare_dataset", "symbols": request.symbols,
+            "start": request.start.isoformat(), "end": request.end.isoformat(),
+            "yahoo_v6": request.yahoo_v6.model_dump(),
+        })
+        assert execute_job(jobs, jobs.claim())
+        dataset_id = jobs.get_result(job["job_id"], "dataset")["dataset_id"]
+    store = DatasetStore(tmp_path / "registry.alpha")
+    manifest = store.load_manifest(dataset_id)
+    assert [(r["close"], r["available_at"]) for r in store.read_rows(dataset_id)] == [
+        (11, at(3, 3)), (12, at(4, 3)),
+    ]
+    assert manifest.availability_policy == "observed"
+    assert mapped_stock_calendar(manifest).id == manifest.data_quality["calendar_id"]
+    assert manifest.data_quality["execution_validity_status"] == "BLOCKED"
+    assert manifest.data_quality["version_id"] == archive[1][reader]
+    assert manifest.data_quality["member_versions"] == ["mv-1"]
+    exploratory = _read(archive, reader, exploratory=True)
+    assert exploratory.quality["modeled_delay_seconds"] == 300
+    assert exploratory.quality["execution_validity_status"] == "BLOCKED"
+    assert [row.close for row in exploratory.rows] == [11, 12]
+
+
+@pytest.mark.parametrize("invalid", [
+    {"closed": False}, {"close_ms": None}, {"close_ms": ms(4)}, {"observedAt": ms(4)},
+    {"availableAt": ms(4)}, {"verified": False}, {"conflicted": True}, {"flags": ["conflict"]},
+    {"evidence": "none"}, {"evidence": "modeled"}, {"backfill": True, "observedAt": None},
+    {"revisionAt": ms(4)}, {"availableAt": ms(2, 20)}, {"availableAt": "invalid"},
+    {"calendarVerified": False}, {"revisionVerified": False}, {"validUntil": ms(3)},
+    {"validFrom": ms(4)}, {"flags": ["unverified"]},
+])
+def test_eligible_at_requires_closed_session_and_visible_evidence(invalid):
+    row = {"close_ms": ms(2, 21), "closed": True, "observedAt": ms(3), "availableAt": ms(3), "evidence": "observed"}
+    assert eligible_at(row, ms(3)) == ms(3)
+    assert eligible_at({**row, **invalid}, ms(3)) is None
+
+
+@pytest.mark.parametrize("field", ["calendar", "timezone", "startAt", "endAt", "close_ms"])
+def test_daily_requires_explicit_session_evidence(archive, field):
+    from stock_quant.alpha.data.yahoo_v6 import daily_batch, frozen_input
+    from stock_quant.warehouse.partitions import extract_records
+
+    request = _request(archive, "sqlite")
+    with closing(sqlite3.connect(archive[0])) as db:
+        manifest = frozen_input(db, request.yahoo_v6.version_id)
+        records = extract_records(db, manifest["id"], manifest)
+    members = [item["row"] for item in records if item["dataset"] == "members"]
+    daily = [item["row"] for item in records if item["dataset"] == "daily"]
+    for row in daily:
+        if row["close"] == 11:
+            del row[field]
+    assert [row.close for row in daily_batch(request, manifest, members, daily).rows] == [12]
+
+
+@pytest.mark.parametrize("invalid", [{"version_id": "latest"}, {"version_id": " "}, {"as_of_ms": True},
+                                    {"as_of_ms": "1"}, {"exploratory": "true"}])
+def test_v6_requires_pinned_id_and_typed_cutoff(invalid):
+    with pytest.raises(ValidationError):
+        YahooV6Request(**{"version_id": "gen-1", "as_of_ms": ms(9), **invalid})
+
+
+def test_strict_v6_cannot_claim_modeled_availability():
+    with pytest.raises(ValidationError):
+        StockDatasetRequest(symbols=["AAPL"], start=at(1), end=at(9),
+                            yahoo_v6={"version_id": "gen-1", "as_of_ms": ms(9)},
+                            availability_policy="modeled_bar_end_plus_delay")
 
 
 def test_v6_contract_defaults_to_observed_and_reaches_prepare_job():
