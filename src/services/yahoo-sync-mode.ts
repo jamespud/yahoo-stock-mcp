@@ -99,8 +99,40 @@ export async function syncCompatibility(report: RunReport, explicitBudget: boole
 
 type SyncResult = BatchSyncItemResult & { projection?: Awaited<ReturnType<typeof project>> };
 
-async function projectRegistered({ runId, captures, status: acquisition }: RunReport, results: SyncResult[], symbols: string[]) {
+type ProviderResult = Awaited<ReturnType<typeof syncInvesting>>;
+type Aggregate = { success: boolean; errors: number; lastError: string | null };
+
+// The provider receipt survives a rejected local commit. Publish the aggregate
+// and completion marker together, without holding a transaction over I/O.
+export function commitStockOutcome(
+  db: Awaited<ReturnType<typeof sqliteDatabase>>,
+  outcome: {
+    instrumentId: number;
+    full: boolean;
+    investing: ProviderResult;
+    report: RunReport;
+    projection?: { status: string; reasons?: string[] };
+    previous?: Aggregate;
+    commandOk?: boolean;
+  },
+  finish: (status: BatchSyncItemResult["status"], aggregate: Aggregate) => void,
+) {
+  const { instrumentId, full, investing, report, projection, previous, commandOk = true } = outcome;
+  const warnings = [...(investing.warnings ?? [])];
+  if (report.status !== "success") warnings.push(...(report.issues.length ? report.issues : [`Yahoo: ${report.status}`]));
+  if (projection?.status !== "complete") warnings.push(...(projection?.reasons?.length ? projection.reasons : ["incomplete Yahoo projection"]));
+  const success = commandOk && report.status === "success" && projection?.status === "complete" && investing.status === "success";
+  const aggregate = { success, errors: warnings.length, lastError: warnings.at(-1) ?? null };
+  if (previous?.success === success && previous.errors === aggregate.errors && previous.lastError === aggregate.lastError) return;
+  withSqliteTransaction(db, () => {
+    recordStockOutcome(db, instrumentId, full, success, warnings);
+    finish(!success && investing.status === "success" ? "partial" : investing.status, aggregate);
+  });
+}
+
+async function projectRegistered(report: RunReport, results: SyncResult[], symbols: string[]) {
   const db = await sqliteDatabase();
+  const { runId, captures } = report;
   const rows = db.prepare(`SELECT instrument_id, symbol, full_sync, intraday FROM yahoo_compat_sync
     WHERE run_id=? ORDER BY instrument_id`).all(runId);
   if (!rows.length) return { status: "skipped", reason: "no-registered-targets", results };
@@ -112,7 +144,8 @@ async function projectRegistered({ runId, captures, status: acquisition }: RunRe
     WHERE run_id=? AND instrument_id=? AND (status IN ('pending','running')
       OR (status='failed' AND json_extract(projection_json,'$.status')='failed'
           AND COALESCE(json_extract(projection_json,'$.inputCaptures'),0) <= ?))
-    RETURNING json_extract(projection_json,'$.inputCaptures') AS input_captures`);
+    RETURNING projection_json`);
+  const checkpoint = db.prepare("UPDATE yahoo_compat_sync SET projection_json=? WHERE run_id=? AND instrument_id=?");
   const finish = db.prepare("UPDATE yahoo_compat_sync SET status=?,projection_json=? WHERE run_id=? AND instrument_id=?");
   const current = db.prepare("SELECT status,projection_json FROM yahoo_compat_sync WHERE run_id=? AND instrument_id=?");
   const registered = db.prepare("SELECT symbol, COALESCE(NULLIF(yahoo_symbol,''), symbol) AS yahoo_symbol FROM instruments WHERE id=? AND symbol=?");
@@ -120,39 +153,37 @@ async function projectRegistered({ runId, captures, status: acquisition }: RunRe
     const id = row.instrument_id;
     const claimed = claim.get(runId, id, captures);
     if (claimed) {
-      let status: BatchSyncItemResult["status"] = "failed";
+      const instrument = registered.get(id, row.symbol);
+      const prior = JSON.parse(claimed.projection_json ?? "{}");
       let projection: SyncResult["projection"];
-      const instrument = registered.get(id, row.symbol) as any;
-      if (instrument) {
-        try {
-          const yahooSymbol = String(instrument.yahoo_symbol).toUpperCase();
-          // Pre-normalization runs retain their exact, case-sensitive archive keys.
-          const archived = symbols.find(symbol => symbol.toUpperCase() === yahooSymbol) ?? yahooSymbol;
-          projection = await project(db, runId, `symbol:${archived}`, Number(id), true);
-          if (projection.status === "failed") {
-            status = "failed";
-          } else if (claimed.input_captures === captures) {
-            // Only repair the local projection. Fresh acquisition (including
-            // recovery from zero captures) still runs the independent sync.
-            status = projection.status === "complete" ? "success" : "partial";
-          } else {
-            const investing = await syncInvesting(row.symbol);
-            const warnings = [...investing.warnings];
-            if (acquisition !== "success") warnings.push(`Yahoo: ${acquisition}`);
-            if (projection.status !== "complete") warnings.push(...(projection.reasons ?? ["incomplete projection"]));
-            const success = acquisition === "success" && projection.status === "complete" && investing.status === "success";
-            recordStockOutcome(db, Number(id), !!row.full_sync, success, warnings);
-            status = !success && investing.status === "success" ? "partial" : investing.status;
-          }
-        } catch (error) {
-          console.error(`[${row.symbol}] compatibility projection failed`, error);
+      try {
+        if (!instrument) throw new Error("missing registered instrument");
+        const yahooSymbol = String(instrument.yahoo_symbol).toUpperCase();
+        // Pre-normalization runs retain their exact, case-sensitive archive keys.
+        const archived = symbols.find(symbol => symbol.toUpperCase() === yahooSymbol) ?? yahooSymbol;
+        projection = await project(db, runId, `symbol:${archived}`, Number(id), true);
+        if (projection.status === "failed") {
+          finish.run("failed", JSON.stringify({ ...projection, inputCaptures: captures, provider: prior.provider }), runId, id);
+        } else if (prior.inputCaptures === captures && !prior.provider) {
+          // A local-only projection repair must not start independent acquisition.
+          finish.run(projection.status === "complete" ? "success" : "partial", JSON.stringify(projection), runId, id);
+        } else {
+          const investing: ProviderResult = prior.provider ?? await syncInvesting(row.symbol);
+          if (!prior.provider) checkpoint.run(JSON.stringify({ provider: investing }), runId, id);
+          const stored = JSON.stringify(projection);
+          commitStockOutcome(db, { instrumentId: Number(id), full: !!row.full_sync, investing, report, projection },
+            status => finish.run(status, stored, runId, id));
         }
+      } catch (error) {
+        // Keep the claim resumable. A local exception is not a terminal provider result.
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[${row.symbol}] compatibility sync failed`, error);
+        results.push({ symbol: row.symbol, status: "failed", error: message, projection });
+        continue;
       }
-      const stored = projection?.status === "failed" ? { ...projection, inputCaptures: captures } : projection;
-      finish.run(status, stored ? JSON.stringify(stored) : null, runId, id);
     }
     const { status, projection_json } = current.get(runId, id);
-    const { inputCaptures, ...projection } = JSON.parse(projection_json ?? "{}");
+    const { inputCaptures, provider, ...projection } = JSON.parse(projection_json ?? "{}");
     results.push({ symbol: row.symbol, status, ...(projection_json ? { projection } : {}) });
   }
   return { status: summarizeBatchSyncStatus(results.map(r => r.status)), results };

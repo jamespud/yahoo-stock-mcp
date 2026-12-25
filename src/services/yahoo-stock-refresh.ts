@@ -1,14 +1,13 @@
 import { config } from "../config.js";
-import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
+import { sqliteDatabase } from "../storage/sqlite.js";
 import { acquireYahooRun, releaseYahooRun } from "../storage/yahoo-full.js";
 import {
   incrementalBarsStart,
   incrementalBarsStartFromCoverage,
   syncInvesting,
-  recordStockOutcome,
   type IntradayInterval,
 } from "./sync.service.js";
-import { resolveTargets } from "./yahoo-sync-mode.js";
+import { commitStockOutcome, resolveTargets } from "./yahoo-sync-mode.js";
 import type { StockPlan } from "./yahoo-full.service.js";
 import type { CommandOptions, CommandResult } from "./yahoo-command.js";
 
@@ -64,22 +63,14 @@ async function finishProviders(command: CommandResult, signal?: AbortSignal) {
       : await syncInvesting(request.symbol, { signal });
     if (signal?.aborted) return null;
     const projection = command.parts.find(part => part.id === `project:${id}`);
-    const warnings: string[] = [...(investing.warnings ?? [])];
-    if (report.status !== "success") warnings.push(...(report.issues.length ? report.issues : [`Yahoo: ${report.status}`]));
-    if (projection?.status !== "complete") {
-      warnings.push(...(projection?.reasons?.length ? projection.reasons : ["incomplete Yahoo projection"]));
+    const save = db.prepare("UPDATE yahoo_stock_refresh SET instrument_id=?,result_json=? WHERE run_id=?");
+    if (investing !== cached && investing.status === "success") {
+      save.run(instrument.id, JSON.stringify(investing), id);
     }
-    const success = command.exitCode === 0 && report.status === "success" &&
-      projection?.status === "complete" && investing.status === "success";
-    const next = { success, errors: warnings.length, lastError: warnings.at(-1) ?? null };
-    if (investing !== cached || !aggregate || aggregate.success !== success ||
-        aggregate.errors !== next.errors || aggregate.lastError !== next.lastError) {
-      withSqliteTransaction(db, () => {
-        recordStockOutcome(db, instrument.id, !!request.full_sync, success, warnings);
-        db.prepare("UPDATE yahoo_stock_refresh SET instrument_id=?,result_json=? WHERE run_id=?")
-          .run(instrument.id, JSON.stringify({ ...investing, aggregate: next }), id);
-      });
-    }
+    commitStockOutcome(db, {
+      instrumentId: instrument.id, full: !!request.full_sync, investing, report, projection,
+      previous: investing === cached ? aggregate : undefined, commandOk: command.exitCode === 0,
+    }, (_, next) => save.run(instrument.id, JSON.stringify({ ...investing, aggregate: next }), id));
     return investing;
   } finally {
     await releaseYahooRun(id, owner);

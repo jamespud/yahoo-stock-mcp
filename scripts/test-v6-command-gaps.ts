@@ -259,3 +259,30 @@ test("limited projection remains visible even when an independent provider succe
   assert.equal(response.status, "limited");
   assert.equal(response.compatibility.results[0].projection.reasons[0], "unconfirmed financial observation");
 });
+
+for (const [stage, target] of [
+  ["outcome", "INSERT ON sync_state WHEN NEW.last_incremental_at IS NOT NULL"],
+  ["receipt", "UPDATE OF status ON yahoo_compat_sync WHEN NEW.status='success'"],
+]) {
+  test("CLI recovers a rejected " + stage + " without repeating successful provider requests", t => {
+    const { db, run, log } = sandbox(t, true);
+    db.exec(`INSERT INTO instruments(symbol) VALUES ('AAPL');
+      CREATE TRIGGER reject_commit BEFORE ${target} BEGIN SELECT RAISE(ABORT,'write rejected'); END`);
+    const first = run(["sync"], { symbols: ["AAPL"], datasets: ["quote"], includeDiscovery: false });
+    assert.equal(first.status, 1);
+    const calls = readFileSync(log, "utf8");
+    assert.match(calls, /investing:AAPL/);
+    const state = () => db.prepare("SELECT last_incremental_at FROM sync_state").get()?.last_incremental_at;
+    const receipt = () => db.prepare("SELECT run_id,status FROM yahoo_compat_sync").get()!;
+    assert.equal(state(), null);
+    assert.equal(receipt().status, "running");
+    db.exec("DROP TRIGGER reject_commit");
+    for (let i = 0; i < 2; i++) {
+      const resumed = run(["sync", "--resume", String(receipt().run_id)]);
+      assert.equal(resumed.status, 0, resumed.stderr);
+      assert.equal(receipt().status, "success");
+      assert.ok(state());
+      assert.equal(readFileSync(log, "utf8"), calls);
+    }
+  });
+}

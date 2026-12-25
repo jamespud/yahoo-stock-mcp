@@ -395,3 +395,19 @@ test("replaying a newer trading day after a delayed old quote cannot return a pr
   const current = await getQuote("AAPL");
   assert.deepEqual([current?.currency, current?.latestBar.close, current?.price], ["USD", "99", null]);
 });
+
+test("a rejected stock aggregate reuses the persisted provider receipt on resume", async t => {
+  const db = await sandbox(t);
+  db.exec(`CREATE TRIGGER reject_aggregate BEFORE UPDATE OF result_json ON yahoo_stock_refresh
+    WHEN json_extract(NEW.result_json,'$.aggregate') IS NOT NULL
+    BEGIN SELECT RAISE(ABORT,'aggregate rejected'); END`);
+  await assert.rejects(quoteRefresh(db, quote), /aggregate rejected/);
+  const row = db.prepare("SELECT run_id,result_json FROM yahoo_stock_refresh").get();
+  assert.equal(JSON.parse(row.result_json).status, "success");
+  assert.equal(db.prepare("SELECT full_synced FROM sync_state").get().full_synced, 0);
+  db.exec("DROP TRIGGER reject_aggregate");
+  const result = await runWithInvestingRequestHandler(async () => ({status:403,text:"must not retry"}),
+    () => execute({resume: row.run_id}, {transport: rejected}));
+  assert.equal(result.exitCode, 0);
+  assert.equal(db.prepare("SELECT full_synced FROM sync_state").get().full_synced, 1);
+});
