@@ -117,15 +117,22 @@ async function verifyProjectedBars(db: DatabaseSync) {
         JOIN yahoo_projection_receipts p USING(run_id,capture_id,instrument_id)
         WHERE instrument_id=? AND bar_interval=? AND ts=? AND observed_ms>=? AND status IN ('disputed','conflict')`)
     : null;
-  const receipts = db.prepare(`SELECT c.id,c.run_id,c.query_json,c.fetched_at,p.instrument_id
+  const receipts = db.prepare(`SELECT c.id,c.run_id,c.query_json,c.fetched_at,p.instrument_id,
+      json_type(r.calendar_json,'$.recheck') AS paired,
+      json_extract(r.calendar_json,'$.publication') AS publication
     FROM yahoo_projection_receipts p JOIN yahoo_captures c ON c.run_id=p.run_id AND c.id=p.capture_id
-    WHERE c.dataset='chart'`);
+    JOIN yahoo_runs r ON r.id=c.run_id WHERE c.dataset='chart'`);
   for (const row of receipts.iterate()) {
     const id = String(row.id);
     const query = JSON.parse(String(row.query_json));
     const body = await readBody(db, String(row.run_id), id);
     const result = JSON.parse(body.toString("utf8")).chart.result[0];
     const observed = Date.parse(String(row.fetched_at));
+    // Recheck receipts cover the paired subset of each original HTTP response.
+    const published = row.paired ? JSON.parse(String(row.publication))?.[id]?.starts : undefined;
+    if (row.paired && (!Array.isArray(published) || !published.length))
+      throw new Error(`missing recheck publication for ${id}`);
+    const pending = published && new Set<number>(published);
     const isDaily = query.interval === "1d";
     const periods = isDaily ? [] : regularPeriods(result.meta);
     const validation = isDaily ? chartWindowStatus(result, query, String(row.fetched_at)) : null;
@@ -134,6 +141,7 @@ async function verifyProjectedBars(db: DatabaseSync) {
       const close = result.indicators.quote[0].close[i];
       if (!Number.isSafeInteger(ts) || ts < Number(query.period1) || ts >= Number(query.period2) ||
           close == null || (isDaily && !isClosedDailyBar(result.meta, ts, String(row.fetched_at)))) continue;
+      if (pending && !pending.delete(ts)) continue;
       const iso = new Date(ts * 1000).toISOString();
       const timestamp = iso.slice(0, 19).replace("T", " ");
       const bar = isDaily ? daily.get(row.instrument_id, iso.slice(0, 10))
@@ -145,6 +153,7 @@ async function verifyProjectedBars(db: DatabaseSync) {
         throw new Error(`standard bar mismatch: ${id} at ${iso}`);
       checked++;
     }
+    if (pending?.size) throw new Error(`unknown published timestamp for ${id}`);
   }
   return checked;
 }

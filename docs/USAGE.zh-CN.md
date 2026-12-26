@@ -131,6 +131,16 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 
 `1m` 保留原值。受影响的行带 `disputedWindowStartMs`（UTC 毫秒）。分歧只能定位到五分钟窗口，无法确定其中哪根有误。`minuteRisk` 对请求范围内符合条件的分钟和窗口分别去重计数。例如 `{"affectedCount":95,"windowCount":19,"excludedCount":0}` 表示保留了 95 根受影响的分钟线，缺口数不变。`windows` 最多列 20 个示例，更多时 `truncated` 为真。`get_indicators` 按实际计算输入统计风险，含预热行，使用了争议分钟时另附警告。
 
+用双周期复核刷新单个标的的争议窗口。预演不联网、不写库。执行须指定正整数请求上限，可用 `--max-bytes` 限制抓取字节数。恢复时的限额按同一任务累计计算。
+
+```bash
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --dry-run
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
+yahoo-stock-mcp sync --resume <runId> --max-requests 8
+```
+
+两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。`recheck` 显示未解决窗口和各周期修订数，包含原争议窗口外可比行情的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
+
 日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
 
 离线导入接受从 0001 开始、连续且校验和正确、最后版本在 0001 至 0007 之间的迁移记录。升级只在独立副本上执行。导入会跟随符号链接读取实际数据库和 WAL。主文件有多个硬链接时，预演和导入均会拒绝，避免漏读其他文件名对应的 WAL。请使用独立的一致性 SQLite 快照。

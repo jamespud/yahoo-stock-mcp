@@ -1,3 +1,4 @@
+import { readRevisions } from "../services/yahoo-recheck.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -546,8 +547,9 @@ server.tool(
 
 server.tool(
   "get_yahoo_coverage",
-  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset.",
+  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed paired rechecks, pass runId and view=revisions to page the changed native bars.",
   {
+    view: z.enum(["coverage", "revisions"]).optional(),
     runId: z.string().optional(),
     dataset: z.string().optional(),
     scopeKey: z.string().optional(),
@@ -555,7 +557,12 @@ server.tool(
     limit: z.number().int().min(1).max(500).optional().default(100),
     offset: z.number().int().min(0).optional().default(0),
   },
-  async (filters) => guard(() => readYahooCoverage(filters))
+  async ({view, ...filters}) => guard(async () => {
+    if (view !== "revisions") return readYahooCoverage(filters);
+    if (!filters.runId || filters.dataset || filters.scopeKey || filters.status)
+      throw new Error("view=revisions requires runId and accepts only limit and offset");
+    return readRevisions(filters.runId, filters.offset, filters.limit);
+  })
 );
 
 server.tool(

@@ -19,6 +19,7 @@ export interface InputObjectRef {
     path: string;
     taskStatus: string | null;
     taskTerminal?: string;
+    recheck?: { starts: number[]; availableAt: number };
     error: string | null;
   };
 }
@@ -146,7 +147,10 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
   const objects: InputObjectRef[] = [];
   let through = 0;
   const watermarks = new Map<string, { scopeKey: string; dataset: string; through: number }>();
+  const clock = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?");
   for (const runId of runIds) {
+    const calendar = JSON.parse(String(clock.get(runId)?.calendar_json ?? "{}"));
+    if (calendar.recheck && !calendar.publication) throw new Error("cannot freeze an incomplete recheck");
     const rows = db.prepare(
       `SELECT c.id AS capture_id,r.object_digest,r.commit_index,c.dataset,c.scope_key,c.variant,c.http_status,
               c.digest,c.byte_length,o.bytes,
@@ -164,6 +168,10 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
       if (row.bytes == null) throw new Error(`missing object reference for ${runId}/${row.capture_id}`);
       if (row.object_digest !== row.digest || row.bytes !== row.byte_length)
         throw new Error(`capture digest or length mismatch for ${runId}/${row.capture_id}`);
+      // The immutable HTTP objects also contain incomplete and superseded
+      // windows. Only the pairs committed together may enter a generation.
+      const recheck = calendar.publication?.[String(row.capture_id)];
+      if (calendar.recheck && !recheck) continue;
       const dataset = String(row.dataset ?? "unknown");
       const seq = Number(row.commit_index);
       through = Math.max(through, seq);
@@ -176,6 +184,7 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
         dataset,
         metadata: {
           scopeKey,
+          ...(recheck ? { recheck } : {}),
           variant: String(row.variant),
           httpStatus: Number(row.http_status),
           fetchedAt: String(row.fetched_at),

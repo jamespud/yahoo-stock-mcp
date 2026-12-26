@@ -74,6 +74,8 @@ const required = new Set([
   "db/sqlite/migrations/0033_yahoo_shared_fields.sql",
   "db/sqlite/migrations/0034_yahoo_intraday_evidence.sql",
   "dist/services/yahoo-command.js",
+  "dist/services/yahoo-recheck.js",
+  "dist/services/minute-risk.js",
   "dist/quant/warehouse.js",
   "dist/providers/yahoo-stream.js",
   "dist/providers/yahoo-transport.js",

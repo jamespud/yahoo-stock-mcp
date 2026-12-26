@@ -31,7 +31,9 @@ import { currentCatalog } from "../storage/yahoo-registry.js";
 import { project } from "./yahoo-project.js";
 import { type Manifest, type RunReport } from "../providers/yahoo-contracts.js";
 import { probe } from "./yahoo-probe.js";
+import { resumeRecheck } from "./yahoo-recheck.js";
 import { groupRemaining, recordReceivedBytes, reserve, setBudgetLimit } from "../storage/yahoo-budget.js";
+export { recheckDisputes } from "./yahoo-recheck.js";
 export { probe, type ProbeResult } from "./yahoo-probe.js";
 
 export interface CommandOptions extends RunYahooOptions {
@@ -298,6 +300,8 @@ export async function execute(
   let preflightId: string | undefined;
   if ("resume" in input && !options.dryRun) {
     const db = await sqliteDatabase();
+    if (db.prepare("SELECT 1 FROM yahoo_runs WHERE id=? AND json_type(calendar_json, '$.recheck')='object'").get(input.resume))
+      return resumeRecheck(db, input.resume, options);
     const saved = db.prepare("SELECT * FROM yahoo_preflights WHERE id=?").get(input.resume);
     if (saved?.request_id) input = { resume: saved.request_id };
     else if (saved) {

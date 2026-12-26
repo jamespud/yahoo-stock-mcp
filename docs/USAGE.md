@@ -131,6 +131,16 @@ Migration 0034 records the latest Yahoo 1m and 5m evidence. Refresh both interva
 
 For `1m`, the original values stay in the result. Each affected bar carries `disputedWindowStartMs` (UTC milliseconds). A dispute identifies a five-minute window, without identifying which input changed. `minuteRisk` counts the eligible minutes and distinct windows across the requested range. For example, `{"affectedCount":95,"windowCount":19,"excludedCount":0}` leaves the gap count unchanged. `windows` shows up to 20 examples and `truncated` signals more. `get_indicators` reports the risk of the inputs it used, including warm-up rows, and warns when affected minutes contributed.
 
+Use a paired recheck to refresh disputed windows for one symbol. Preview is offline and does not write to the database. Execution requires a positive request ceiling. An optional `--max-bytes` caps captured bytes. Resume uses cumulative limits for the same run.
+
+```bash
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --dry-run
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
+yahoo-stock-mcp sync --resume <runId> --max-requests 8
+```
+
+Only complete, newer pairs publish together. Exit 0 means success, 2 means paused or limited, and 1 means failure. Inspect `recheck` for unresolved windows and changes per interval. Changes include comparable bars outside the original disputes. Page them via `get_yahoo_coverage` with `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}` and follow `nextOffset`. Build a new analytics generation to see committed changes.
+
 A daily response with inconsistent OHLC ranges and other valid closed bars is `limited`. The sync reports the number skipped and up to five dates. Invalid ranges are excluded from bars and analytics. An entirely invalid response still fails. A matching options root with no listed expiries is also `limited`.
 
 Offline import accepts a consecutive, checksum-verified migration history starting at 0001 and ending at any version through 0007. Only the separate copy is upgraded. Import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.

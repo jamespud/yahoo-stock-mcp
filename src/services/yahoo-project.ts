@@ -609,7 +609,7 @@ function clearExtendedBars(
 
 function projectChart(
   db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter,
-  runId: string, gaps: IntradayGaps, skipped?: ReadonlySet<number>
+  runId: string, gaps: IntradayGaps, skipped?: ReadonlySet<number>, allowed?: ReadonlySet<number>
 ): boolean | null {
   const { interval } = capture.query;
   if (!YAHOO_CHART_INTERVALS.some(value => value === interval)) return false;
@@ -643,7 +643,7 @@ function projectChart(
   let latestBar: number | undefined;
   for (const [i, ts] of result.timestamp.entries()) {
     if (!Number.isSafeInteger(ts) || ts < start || ts >= end) continue;
-    if (skipped?.has(i)) continue;
+    if (skipped?.has(i) || (allowed && !allowed.has(ts))) continue;
     if (daily && !isClosedDailyBar(result.meta, ts, capture.fetchedAt)) continue;
     const close = numericText(quotes.close[i]);
     if (close === null) continue;
@@ -654,7 +654,7 @@ function projectChart(
     const volume = Number.isSafeInteger(quotes.volume?.[i]) && quotes.volume[i] >= 0 ? quotes.volume[i] : null;
     if (instrumentId == null) {
       instrumentId = instrument(result.meta.symbol);
-      if (!daily) clearExtendedBars(db, instrumentId, interval, start, end);
+      if (!daily && !allowed) clearExtendedBars(db, instrumentId, interval, start, end);
     }
     const timestamp = iso.slice(0, 19).replace("T", " ");
     if (closingPrint(periods, ts)) {
@@ -772,17 +772,8 @@ function isPartialChart(row: any): boolean {
   return row.dataset === "chart" && row.task_status === "limited" && row.task_terminal === "partial-chart";
 }
 
-// A null result means this archive item has no representation in the standard tables.
-async function projectCapture(
-  db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>,
-  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean, gaps: string[], intradayGaps: IntradayGaps
-): Promise<boolean | null> {
-  if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete" && !isPartialChart(row))) return false;
+async function loadCapture(db: SqliteConnection["db"], runId: string, row: any) {
   const bodyText = (await readCaptureBody(db, runId, row.id)).toString("utf8");
-  const financial = row.dataset === "series" || row.dataset === "statements";
-  const data = financial ? parseSeriesBody(bodyText) : JSON.parse(bodyText);
-  if (!data || data.error || data.finance?.error || data.chart?.error || data.quoteResponse?.error ||
-      data.quoteSummary?.error || data.optionChain?.error || data.timeseries?.error) return false;
   const capture: Capture = {
     id: row.id, taskKey: row.task_key, dataset: row.dataset, scopeKey: row.scope_key, variant: row.variant,
     method: row.method, host: row.host, path: row.path, query: JSON.parse(row.query_json), body: row.request_body,
@@ -790,6 +781,54 @@ async function projectCapture(
     digest: row.digest, bodyText, redactedPaths: JSON.parse(row.redacted_paths_json), leaves: [],
     dynamic: Boolean(row.dynamic), error: row.error,
   };
+  return capture;
+}
+
+// Decode outside the write lock. The recheck only publishes complete pairs,
+// in a single transaction with its run receipt.
+export async function loadRecheckCharts(db: SqliteConnection["db"], runId: string) {
+  const charts = [];
+  for (const row of projectionInputs(db, runId, runId)) {
+    if (row.http_status !== 200 || row.task_status !== "complete" || row.error) continue;
+    const capture = await loadCapture(db, runId, row);
+    const data = JSON.parse(capture.bodyText);
+    const task = makeTask({
+      dataset: capture.dataset, scopeKey: capture.scopeKey, variant: capture.variant,
+      request: { method: capture.method, host: capture.host, path: capture.path, query: capture.query },
+    });
+    if (capture.dataset !== "chart" || !Number.isFinite(Date.parse(capture.fetchedAt)) ||
+        businessError(task, capture, data)) throw new Error("invalid recheck chart");
+    charts.push({capture, data});
+  }
+  return charts;
+}
+
+export function publishRecheckChart(
+  db: SqliteConnection["db"], runId: string, id: number,
+  chart: {capture: Capture; data: any}, allowed: Set<number>
+) {
+  const {capture, data} = chart;
+  const instrument = bindInstruments(db, new Set([capture.scopeKey]), id);
+  const digest = captureSource(db, runId, capture.id).digest;
+  if (digest !== capture.digest ||
+      !projectChart(db, data, capture, instrument, runId, new IntradayGaps(), undefined, allowed))
+    throw new Error("cannot project recheck chart");
+  db.prepare("INSERT INTO yahoo_projection_receipts(run_id,capture_id,digest,instrument_id) VALUES(?,?,?,?)")
+    .run(runId, capture.id, digest, id);
+}
+
+// A null result means this archive item has no representation in the standard tables.
+async function projectCapture(
+  db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>,
+  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean, gaps: string[], intradayGaps: IntradayGaps
+): Promise<boolean | null> {
+  if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete" && !isPartialChart(row))) return false;
+  const capture = await loadCapture(db, runId, row);
+  const {bodyText} = capture;
+  const financial = row.dataset === "series" || row.dataset === "statements";
+  const data = financial ? parseSeriesBody(bodyText) : JSON.parse(bodyText);
+  if (!data || data.error || data.finance?.error || data.chart?.error || data.quoteResponse?.error ||
+      data.quoteSummary?.error || data.optionChain?.error || data.timeseries?.error) return false;
   if (!Number.isFinite(Date.parse(capture.fetchedAt))) return false;
   if (capture.dataset !== "search" && !/^symbol:\S+$/.test(capture.scopeKey)) return false;
   let skipped: ReadonlySet<number> | undefined;
@@ -892,6 +931,8 @@ function projectionInputs(db: SqliteConnection["db"], runId: string, scopeId: st
 export async function project(
   db: SqliteConnection["db"], runId: string, scopeId: string, expectedInstrumentId?: number, reuseProjected = false
 ): Promise<ProjectionResult> {
+  if (db.prepare("SELECT 1 FROM yahoo_runs WHERE id=? AND json_type(calendar_json, '$.recheck')='object'").get(runId))
+    return { id: scopeId, status: "failed", required: true, reasons: ["resume the paired intraday recheck instead"] };
   const captures = projectionInputs(db, runId, scopeId);
   if (!captures.length) {
     return { id: scopeId, status: "failed", required: true, reasons: [`missing Yahoo input object: ${runId}/${scopeId}`] };

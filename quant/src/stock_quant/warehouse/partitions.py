@@ -234,6 +234,12 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
         return []
     periods = _regular_periods(meta) if not daily else set()
     occurrences = Counter(map(_timestamp, timestamps)) if not daily else {}
+    recheck = capture.get("recheck")
+    if recheck is not None:
+        paired = {t * 1000 for t in recheck["starts"]}
+        available_at = max(observed_at, recheck["availableAt"])
+    else:
+        paired, available_at = None, observed_at
 
     def point(values, index):
         return _finite(values[index]) if isinstance(values, list) and index < len(values) else None
@@ -241,6 +247,8 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
     for index, raw_ts in enumerate(timestamps):
         ts_ms = _timestamp(raw_ts)
         if ts_ms is None or not _in_window(query, ts_ms):
+            continue
+        if paired is not None and ts_ms not in paired:
             continue
         # Yahoo sometimes appends a quote at the closing instant. It does
         # not start a new regular bar unless another session opens there.
@@ -301,7 +309,7 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
             "adjustment": "price_return_unadjusted",
             "verified": verified,
             "observedAt": observed_at,
-            "availableAt": observed_at if verified else None,
+            "availableAt": available_at if verified else None,
             "evidence": "observed" if verified else "none",
             "source": "yahoo",
             "sourceVersion": "yahoo-archive-v6",
@@ -831,6 +839,8 @@ def extract_records(conn: sqlite3.Connection, input_id: str, manifest: dict[str,
         if dataset == "chart":
             if meta["taskStatus"] == "limited" and capture["query"].get("interval") != "1d":
                 continue
+            if "recheck" in meta:
+                capture["recheck"] = meta["recheck"]
             records.extend(_extract_chart(capture, body))
         elif dataset == "options":
             records.extend(_extract_options(capture, body))

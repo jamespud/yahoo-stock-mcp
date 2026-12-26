@@ -2,7 +2,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { validateManifest } from "./services/yahoo-full.service.js";
-import { execute as executeYahooCommand, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
+import { execute as executeYahooCommand, recheckDisputes, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
 import type { Manifest } from "./providers/yahoo-contracts.js";
 import { stockPlan } from "./services/yahoo-stock-refresh.js";
@@ -56,6 +56,7 @@ Usage:
   ${NAME} sync --all [--full|--incremental] [--yahoo compact|all] [--intraday <interval>]
   ${NAME} sync --yahoo all --market US,HK [--strategy <strategy>] [--dry-run]
   ${NAME} sync --yahoo all --manifest <path> [--strategy <strategy>] [--dry-run]
+  ${NAME} sync --symbol <SYMBOL> --recheck-disputes --max-requests N [--max-bytes B] [--dry-run]
   ${NAME} sync --yahoo all --resume <runId> [--max-requests N] [--max-bytes B]
   ${NAME} sync --sectors [--no-members]
 
@@ -72,7 +73,8 @@ Options:
   --manifest <path>     JSON manifest for Yahoo all capture
   --market US,HK        Capture explicit Yahoo market scopes without symbol fanout
   --universe US,HK      Enumerate Yahoo screener universes and expand every discovered symbol
-  --resume <runId>      Continue a paused Yahoo all run
+  --recheck-disputes    Recheck disputed regular 5m bars against fresh 1m bars
+  --resume <runId>      Continue a paused Yahoo run or paired recheck
   --discover            Enable public page/script discovery (default in all mode)
   --no-discover         Disable dynamic discovery but keep the complete built-in catalog
   --max-requests N      Stop and return a resume id after N actual HTTP requests
@@ -168,6 +170,7 @@ interface SyncArgs {
   resume?: string;
   discover?: boolean;
   dryRun: boolean;
+  recheckDisputes?: boolean;
   maxRequests?: number;
   maxBytes?: number;
   streamSeconds?: number;
@@ -230,6 +233,7 @@ function parseArgs(args: string[]): SyncArgs {
     else if (a === "--resume" && args[i + 1]) opts.resume = args[++i];
     else if (a === "--discover") opts.discover = true;
     else if (a === "--no-discover") opts.discover = false;
+    else if (a === "--recheck-disputes" && cmd === "sync") opts.recheckDisputes = true;
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--max-requests") opts.maxRequests = positiveIntegerFlag(a, args[++i]);
     else if (a === "--max-bytes") opts.maxBytes = positiveIntegerFlag(a, args[++i]);
@@ -268,6 +272,11 @@ function parseArgs(args: string[]): SyncArgs {
       throw new Error("conflicting sync scopes");
     }
     if (!opts.sectors && !opts.sectorMembers) throw new Error("--no-members requires --sectors");
+    if (opts.recheckDisputes) {
+      if (!opts.symbol) throw new Error("--recheck-disputes requires --symbol");
+      const allowed = ["--symbol", "--recheck-disputes", "--sqlite", "--max-requests", "--max-bytes", "--dry-run"];
+      for (const key of seen) if (!allowed.includes(key)) throw new Error("unsupported recheck option: " + key);
+    }
     if (opts.sectors || opts.resume) {
       const allowed = opts.sectors ? ["--sectors", "--no-members"] : ["--resume", "--yahoo", "--max-requests", "--max-bytes"];
       for (const key of seen) {
@@ -320,7 +329,7 @@ async function main() {
 
   const {
     cmd, symbol, market, all, full, incremental, strategy, yahoo, manifest, universe, resume, discover, dryRun, maxRequests, maxBytes,
-    streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help,
+    streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help, recheckDisputes: recheck,
   } = parseArgs(args);
 
   const valueAfter = (flag: string) => {
@@ -526,6 +535,12 @@ async function main() {
         return;
       }
       if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
+      if (recheck) {
+        const result = await recheckDisputes(symbol!, { dryRun, maxRequests, maxBytes });
+        console.log(JSON.stringify(result, null, 2));
+        process.exitCode = result.exitCode;
+        break;
+      }
       if (sectors) {
         const r = await syncSectors({ members: sectorMembers });
         console.log(`sync --sectors status=${r.status} sectors=${r.sectors.length}`);
