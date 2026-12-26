@@ -619,7 +619,7 @@ server.tool(
 
 server.tool(
   "get_yahoo_analytics",
-  "Inspect, build or query the optional versioned Yahoo analytics warehouse. For intraday OHLCV use request.view=bars to count each interval and timestamp once. The default observations view retains revisions. Set requireCorroboration=true in bars to exclude unconfirmed 5m bars.",
+  "Inspect, build or query the optional versioned Yahoo analytics warehouse. For intraday OHLCV use request.view=bars to count each interval and timestamp once. The default observations view retains revisions. In bars, requireCorroboration=true excludes unconfirmed 5m bars. Set excludeDisputedMinutes=true to also omit 1m inputs from disputed 5m windows. Check minuteRisk for affected counts.",
   {
     operation: z.enum(["check", "build", "query"]),
     inputId: z.string().trim().min(1).optional(),

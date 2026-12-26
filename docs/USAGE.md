@@ -162,12 +162,14 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <optional-resume-id>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
-yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true,"excludeDisputedMinutes":true}'
 ```
 
 With `requireLatest` enabled, a query returns `state: "not_ready"` and no rows if the requested generation is behind or publication is pending. The `pendingCommits` count includes relevant committed captures missing from the published generations, even before an input is frozen. The count also includes published financial evidence invalidated by a conflict in another market while the current generation still trusts it. Disable this option to read a pinned older generation. Member queries with `asOfMs` check expiry after selecting the newest version visible at that time.
 
 The default `intraday` view, `observations`, preserves revisions. Summing it can count volume repeatedly. For totals, use `view: "bars"` and sum each interval separately. Each market, symbol, interval and start time has one latest eligible observation visible at `asOfMs`. Conflicting ties fail the query. Selection and dispute filtering precede counting and pagination. Set `requireCorroboration: true` to also exclude unconfirmed 5m bars. Checks use only evidence visible in the pinned generation at the cutoff. Build a new generation for older partitions missing session evidence. Restart pagination after upgrading or switching views.
+
+In `intraday` bars, `excludeDisputedMinutes: true` removes 1m rows belonging to disputed windows before pagination. It works independently of `requireCorroboration`. By default these rows retain their marker. Each page repeats the same `minuteRisk` summary for the whole query. Only excluded rows increase `qualityGapCount`. A range starting or ending inside a window still uses adjacent evidence. Restart pagination when changing either flag.
 
 Reusing a committed `--job-id` returns the original result without starting Python. A new job can resume after an interrupted build.
 

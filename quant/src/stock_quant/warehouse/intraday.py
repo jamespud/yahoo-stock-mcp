@@ -2,21 +2,37 @@
 
 import struct
 from collections import OrderedDict
+from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 
 KEY = ("market", "symbol", "timestampMs", "interval")
-REQUIRED = {*KEY, "observedAt", "availableAt", "verified", "regularSession", "closed"}
+_PRICES = ("open", "high", "low", "close")
+_NON_NULL = {*KEY, "observedAt", "verified", "regularSession", "closed", "comparisonEligible",
+             "runId", "captureId"}
+REQUIRED = {*_NON_NULL, *_PRICES, "volume", "currency", "exchange", "availableAt"}
 REBUILD = "rebuild legacy intraday partitions for the bars view"
 MINUTE = 60_000
 LOOKAHEAD = 4 * MINUTE
 GAP_LIMIT = 20
 MAX_VOLUME = 2**53 - 1
 _MAX_FLOAT32 = float.fromhex("0x1.fffffep+127")
-_NON_NULL = REQUIRED - {"availableAt"}
-_PRICES = ("open", "high", "low", "close")
 _VALUES = (*_PRICES, "volume", "adjustedClose", "currency", "exchange", "adjustment", "source",
            "comparisonEligible")
+
+
+@dataclass(slots=True)
+class _Candidate:
+    row: dict | None
+    conflict: bool
+    dispute: dict | None = None
+
+    def resolve(self):
+        # An edge key can be unrelated to every requested bar. Check ties
+        # only when returning this key or consuming it as window evidence.
+        if self.conflict:
+            raise ValueError("conflicting intraday observations at the same observation time")
+        return self.row
 
 
 def _latest(history, as_of):
@@ -43,24 +59,21 @@ def _latest(history, as_of):
         order = (observed, available, row.get("runId") or "", row.get("captureId") or "")
         if winner is None or order > rank:
             winner, rank = row, order
-    if conflict:
-        raise ValueError("conflicting intraday observations at the same observation time")
-    return winner
+    return _Candidate(winner, conflict)
 
 
 def _comparable(row):
     volume = row.get("volume")
-    return (row.get("comparisonEligible") is True and bool(row.get("currency"))
+    return (row["comparisonEligible"] is True and bool(row["currency"]) and bool(row["exchange"])
+            and row.get("source", "yahoo") == "yahoo"
             and row.get("adjustment", "price_return_unadjusted") == "price_return_unadjusted"
             and all(type(row.get(k)) in (float, int) and 0 < row[k] <= _MAX_FLOAT32
                     for k in _PRICES)
             and type(volume) in (float, int) and 0 <= volume <= MAX_VOLUME and int(volume) == volume)
 
 
-def _quality(five, window):
-    start = five["timestampMs"]
-    minutes = [window.get(start + i * MINUTE, {}).get("1m") for i in range(5)]
-    effective = max(five["observedAt"], five["availableAt"])
+def _quality(five, minutes):
+    effective = int(max(five["observedAt"], five["availableAt"]))
     if not _comparable(five) or not all(minutes):
         return {"qualityStatus": "unconfirmed", "qualityEffectiveAt": effective, "differenceFields": []}
 
@@ -69,7 +82,7 @@ def _quality(five, window):
             or (volume := sum(int(m["volume"]) for m in minutes)) > MAX_VOLUME):
         return {"qualityStatus": "unconfirmed", "qualityEffectiveAt": effective, "differenceFields": []}
 
-    effective = max(effective, *(max(m["observedAt"], m["availableAt"]) for m in minutes))
+    effective = int(max(effective, *(max(m["observedAt"], m["availableAt"]) for m in minutes)))
     aggregate = {
         "open": minutes[0]["open"], "high": max(m["high"] for m in minutes),
         "low": min(m["low"] for m in minutes), "close": minutes[-1]["close"],
@@ -87,27 +100,61 @@ def _quality(five, window):
     }
 
 
-def _selected(rows, request):
-    """Keep four minutes of lookahead per instrument, even across page and partition boundaries."""
-    end = request.get("toMs")
+def _assess(window, start, in_range, risk):
+    five = window[start].get("5m")
+    if not five or not five.row:
+        return
+    stamps = [start + i * MINUTE for i in range(5)]
+    minutes = [window.get(t, {}).get("1m") for t in stamps]
+    requested = [m for t, m in zip(stamps, minutes) if in_range(t) and m and m.row]
+    # A hidden native start matters only through a requested minute.
+    hidden = not in_range(start)
+    if hidden and not any(_comparable(m.resolve()) for m in requested):
+        return
+    row = five.resolve()
+    if hidden and not _comparable(row):
+        return
+    quality = _quality(row, [m.resolve() if m else None for m in minutes])
+    row.update(quality)
+    if quality["qualityStatus"] != "disputed" or not requested:
+        return
+
+    detail = {k: row[k] for k in ("market", "symbol", "differenceFields", "qualityEffectiveAt",
+                                  "runId", "captureId")}
+    detail["windowStartMs"] = int(start)
+    risk["windowCount"] += 1
+    if len(risk["windows"]) < GAP_LIMIT:
+        risk["windows"].append(detail)
+    else:
+        risk["truncated"] = True
+    for minute in requested:
+        # Overlapping native windows count separately. A minute keeps the
+        # earliest marker and contributes only once when its key is emitted.
+        if minute.dispute is None:
+            minute.dispute = detail
+
+
+def _selected(rows, request, risk):
+    """Assess native starts in key order, before emitting even the first minute."""
+    begin, end = request.get("fromMs"), request.get("toMs")
+
+    def in_range(t):
+        return (begin is None or t >= begin) and (end is None or t < end)
+
     for _, instrument in groupby(rows, itemgetter("market", "symbol")):
         window = OrderedDict()
 
         def emit_first():
-            _, bars = next(iter(window.items()))
-            for interval, row in bars.items():
-                if row and interval == "5m":
-                    row.update(_quality(row, window))
-                yield row
-            window.popitem(last=False)
+            start = next(iter(window))
+            _assess(window, start, in_range, risk)
+            _, bars = window.popitem(last=False)
+            if in_range(start):
+                for candidate in bars.values():
+                    yield candidate.resolve(), candidate.dispute
 
         for stamp, batch in groupby(instrument, itemgetter("timestampMs")):
             while window and next(iter(window)) + LOOKAHEAD < stamp:
                 yield from emit_first()
-            if end is not None and stamp >= end:
-                # Only consume out-of-range minutes actually needed by a visible 5m.
-                if not any(bars.get("5m") and (stamp - t) % MINUTE == 0 for t, bars in window.items()):
-                    continue
             window[stamp] = {interval: _latest(history, request.get("asOfMs"))
                              for interval, history in groupby(batch, itemgetter("interval"))}
         while window and (end is None or next(iter(window)) < end):
@@ -118,19 +165,29 @@ def bar_page(rows, request, limit, cursor):
     """Scan all keys for conflicts and totals, retaining only the requested page."""
     page, gaps, quality_gaps = [], [], []
     total = excluded = gap_count = 0
-    for row in _selected(rows, request):
+    risk = dict(affectedCount=0, windowCount=0, excludedCount=0, windows=[], truncated=False)
+    for row, dispute in _selected(rows, request, risk):
         if row is None:
             excluded += 1
             continue
         status = row.get("qualityStatus") if row["interval"] == "5m" else None
+        if dispute:
+            risk["affectedCount"] += 1
+            row["disputedWindowStartMs"] = dispute["windowStartMs"]
+            if request.get("excludeDisputedMinutes"):
+                risk["excludedCount"] += 1
+                status = "disputed"
+                row.update(qualityStatus=status, differenceFields=dispute["differenceFields"],
+                           qualityEffectiveAt=dispute["qualityEffectiveAt"])
         if status == "disputed" or (status == "unconfirmed" and request.get("requireCorroboration")):
             gap_count += 1
             if gap_count <= GAP_LIMIT:
                 quality_gaps.append({k: row[k] for k in (
                     *KEY, "currency", "exchange", "observedAt", "availableAt", "runId", "captureId",
                     "qualityStatus", "qualityEffectiveAt", "differenceFields", "minuteEvidence",
+                    "disputedWindowStartMs",
                 ) if k in row})
-            reason = f"intraday-5m-{status}"
+            reason = f"intraday-{row['interval']}-{status}"
             if reason not in gaps:
                 gaps.append(reason)
             continue
@@ -140,7 +197,7 @@ def bar_page(rows, request, limit, cursor):
     if excluded:
         gaps.append("strict-as-of-excluded")
     return {
-        "view": "bars", "rows": page, "gaps": gaps, "qualityGaps": quality_gaps,
+        "view": "bars", "rows": page, "gaps": gaps, "qualityGaps": quality_gaps, "minuteRisk": risk,
         "qualityGapCount": gap_count, "qualityGapsTruncated": gap_count > GAP_LIMIT,
         "excludedCount": excluded + gap_count,
         "missingCount": max(gap_count, (request.get("expectedCount") or 0) - total),

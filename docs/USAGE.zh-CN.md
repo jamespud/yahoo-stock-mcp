@@ -162,12 +162,14 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <可选续跑ID>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
-yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true,"excludeDisputedMinutes":true}'
 ```
 
 开启 `requireLatest` 后，若请求代次落后或仍有待发布数据，查询会返回 `state: "not_ready"` 和空结果。即使尚未冻结输入，已提交且未被发布代覆盖的相关采集也会计入 `pendingCommits`。其他市场的同一财报出现冲突时，已发布且仍被视为可信的受影响记录也会计入待处理数。关闭该选项可继续读取固定旧代。按 `asOfMs` 查询成员时，先选取当时可见的最新成员版本，再检查有效期。
 
 `intraday` 默认视图 `observations` 保留历次观测，直接相加会重复计算成交量。统计行情时用 `view: "bars"`，再按周期分别汇总。每个市场、标的、周期和起始时刻只选截止 `asOfMs` 可见的最新合格观测，同刻冲突报错。先选取版本并排除已知分歧，再计数和分页。`requireCorroboration: true` 还会排除缺少完整对照的 5m。分析只使用该代中当时可见的证据。旧分区缺少时段信息时需新建分析版本。升级或更换视图后从第一页重新查询。
+
+`intraday` 的 `bars` 视图支持 `excludeDisputedMinutes: true`，在分页前排除争议窗口内的 1m 行，和 `requireCorroboration` 独立生效。默认保留这些行并标记。每页的 `minuteRisk` 都统计整个查询范围，只有被排除的行才增加 `qualityGapCount`。起止时间切在窗口内部时仍使用相邻证据。切换任一开关后需重新分页。
 
 重复使用已提交的 `--job-id` 会直接返回原结果，无需启动 Python。新作业可在中断后续跑。
 

@@ -23,6 +23,7 @@ QUERY_DATASETS = {
 ALLOWED_KEYS = {
     "query", "kind", "dataset", "market", "fromMs", "toMs", "asOfMs", "symbols",
     "cursor", "limit", "expectedCount", "requireLatest", "view", "requireCorroboration",
+    "excludeDisputedMinutes",
 }
 _DAILY_VALUES = ("open", "high", "low", "close", "volume", "adjustedClose", "currency", "adjustment")
 _DAILY_CONFLICT = "Conflicting Yahoo revisions at the same observation time"
@@ -85,8 +86,9 @@ def _cursor_binding(kind: str, request: dict[str, Any]) -> str:
         "asOfMs": request.get("asOfMs"),
     }
     if kind == "intraday":
-        binding.update(semantics=2, view=request.get("view", "observations"),
+        binding.update(semantics=3, view=request.get("view", "observations"),
                        requireCorroboration=request.get("requireCorroboration", False),
+                       excludeDisputedMinutes=request.get("excludeDisputedMinutes", False),
                        requireLatest=request.get("requireLatest", False))
     return hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
@@ -123,10 +125,9 @@ def _parse_request(request: Any) -> tuple[str, int, int | str, dict[str, Any]]:
         raise ValueError("query must be one of members, daily, intraday, financials, options, news")
     if "view" in request and (kind != "intraday" or request["view"] not in ("bars", "observations")):
         raise ValueError("intraday view must be observations or bars")
-    if "requireCorroboration" in request and (
-        request.get("view") != "bars" or not isinstance(request["requireCorroboration"], bool)
-    ):
-        raise ValueError("requireCorroboration must be a boolean for the intraday bars view")
+    for key in ("requireCorroboration", "excludeDisputedMinutes"):
+        if key in request and (request.get("view") != "bars" or not isinstance(request[key], bool)):
+            raise ValueError(f"{key} must be a boolean for the intraday bars view")
     limit = request.get("limit", 500)
     cursor = request.get("cursor")
     if cursor is None:
@@ -137,6 +138,8 @@ def _parse_request(request: Any) -> tuple[str, int, int | str, dict[str, Any]]:
         raise ValueError("cursor must be a non-negative integer or opaque cursor")
     if isinstance(cursor, int) and cursor < 0:
         raise ValueError("cursor must be a non-negative integer")
+    if request.get("view") == "bars" and isinstance(cursor, int) and cursor:
+        raise ValueError("unbound intraday bars cursor, restart pagination")
     for key in ("fromMs", "toMs", "asOfMs", "expectedCount"):
         value = request.get(key)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
@@ -363,9 +366,12 @@ def _duckdb_query(
             base_where.append(clause)
             base_params.extend(str(symbol).upper() for symbol in symbols)
         if request.get("fromMs") is not None and "timestampMs" in columns:
-            clause = "timestampMs >= ?"
-            base_where.append(clause)
             base_params.append(int(request["fromMs"]))
+            if bars:
+                base_where.append("""(timestampMs >= ? OR ("interval" IN ('1m','5m') AND timestampMs >= ?))""")
+                base_params.append(int(request["fromMs"]) - intraday.LOOKAHEAD)
+            else:
+                base_where.append("timestampMs >= ?")
         if request.get("toMs") is not None and "timestampMs" in columns:
             base_params.append(int(request["toMs"]))
             if bars:
@@ -374,8 +380,14 @@ def _duckdb_query(
             else:
                 base_where.append("timestampMs < ?")
         if bars:
-            if not intraday.REQUIRED.issubset(columns):
-                raise ValueError(intraday.REBUILD)
+            # union_by_name fills absent fields with NULL, which is also a
+            # legitimate value for incomplete observations. Check each file.
+            import pyarrow.parquet as pq
+
+            for path in files:
+                with pq.ParquetFile(path) as part:
+                    if not intraday.REQUIRED.issubset(part.schema_arrow.names):
+                        raise ValueError(intraday.REBUILD)
             order = ", ".join(f'"{k}"' for k in intraday.KEY)
             scope = " AND ".join(base_where) or "TRUE"
             con.execute(f"SELECT * FROM {relation} WHERE {scope} ORDER BY {order}", base_params)
@@ -555,10 +567,12 @@ def _sqlite_bar_rows(conn, generation_id, request):
     """, (generation_id,))
     # Apply visibility in the shared selector so excluded keys can be counted once.
     scope = {**request, "asOfMs": None}
-    end = request.get("toMs")
+    begin, end = request.get("fromMs"), request.get("toMs")
     for raw, market in rows:
         row = json.loads(raw)
         row.setdefault("market", market)
+        if begin is not None:
+            scope["fromMs"] = begin - intraday.LOOKAHEAD if row.get("interval") in ("1m", "5m") else begin
         scope["toMs"] = end + intraday.LOOKAHEAD if end is not None and row.get("interval") == "1m" else end
         if _sqlite_row_matches("intraday", row, scope, market):
             if any(row.get(k) is None for k in intraday.KEY):
@@ -829,6 +843,7 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any],
         latest_row = conn.execute("SELECT id FROM yahoo_generations ORDER BY rowid DESC LIMIT 1").fetchone()
         if latest_row is None:
             return {
+                **(intraday.bar_page([], normalized, limit, 0)[0] if normalized.get("view") == "bars" else {}),
                 "generationId": None, "latestGenerationId": None, "requestedIsLatest": False,
                 "state": "not_ready", "latestState": "not_ready", "gaps": ["not_ready"],
                 "rows": [], "nextCursor": None, "excludedCount": 0,
@@ -857,7 +872,12 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any],
     library_id = str(library[0]) if library is not None else None
     normalized.update(_library=library_id, _input=input_id)
     binding = _cursor_binding(kind, normalized)
-    cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
+    try:
+        cursor = raw_cursor if isinstance(raw_cursor, int) else _decode_cursor(generation_id, raw_cursor, binding)
+    except ValueError as exc:
+        if kind == "intraday":
+            raise ValueError(f"{exc}, restart pagination") from exc
+        raise
     files = _partition_files(manifest, root, QUERY_DATASETS[kind]) if manifest else None
     if readers is not None and files is None:
         raise ValueError("Streaming requires a published warehouse generation")
@@ -932,6 +952,8 @@ def query(conn: sqlite3.Connection, generation_id: str, request: dict[str, Any],
         result["pendingJobs"] = 0
         result["latestState"] = "not_ready"
     if normalized.get("requireLatest") and (not result.get("requestedIsLatest") or result.get("latestState") != "ready"):
+        if normalized.get("view") == "bars":
+            result.update(intraday.bar_page([], normalized, limit, 0)[0])
         result["rows"] = []
         result["nextCursor"] = None
         result["state"] = "not_ready"
