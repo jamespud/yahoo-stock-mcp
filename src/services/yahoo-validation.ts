@@ -8,7 +8,7 @@ import { readCaptureBody } from "../storage/yahoo-objects.js";
 const extra = new Set<string>(YAHOO_EXTRA_PROBE_KEYS);
 const revenueKeys = ["EQT07_12M", "annualTotalRevenue", "EQT07_3M", "quarterlyTotalRevenue"];
 
-export function financialPage(task: YahooTask, page: SeriesPage) {
+export function financialPage(task: YahooTask, page: SeriesPage, emptyResult = false) {
   const { keys: requested, missing } = page;
   // Mixed valid/unsupported batches may silently omit individual keys with HTTP 200.
   const children =
@@ -23,43 +23,43 @@ export function financialPage(task: YahooTask, page: SeriesPage) {
           }),
         )
       : [];
-  const missingCore = requested.length === 1 && missing.some((k) => !extra.has(k));
+  // Empty revenue retries depend on the security type. Mismatched rows
+  // and malformed responses still fail the per-key check.
+  const deferRevenue = emptyResult && !page.hasError && !page.history && revenueKeys.includes(requested[0]);
+  const missingCore = requested.length === 1 && !deferRevenue && missing.some((k) => !extra.has(k));
   return { children, missingCore, empty: !page.observations.length, missing };
 }
 
-export async function revenueGap(runId: string, task: YahooTask, page: SeriesPage, hasChildren: boolean) {
-  // Backfills can run before or after the current batches, including split retries.
-  if (task.variant.startsWith("history:") || task.variant.startsWith("single:trailing")) return null;
-  if (hasChildren && page.missing.some((k) => !k.startsWith("trailing"))) return null;
+export async function revenueGap(runId: string, scopeKey: string) {
   const db = await sqliteDatabase();
-  const pending = db
-    .prepare(
-      `SELECT 1 FROM yahoo_tasks WHERE run_id=? AND dataset='statements'
-    AND scope_key=? AND status='pending' AND task_key<>? AND variant NOT LIKE 'history:%' AND variant NOT LIKE 'single:trailing%' LIMIT 1`,
-    )
-    .get(runId, task.scopeKey, task.taskKey);
-  if (pending) return null;
   const quote = db
     .prepare(
-      "SELECT id AS capture_id FROM yahoo_captures WHERE run_id=? AND dataset='quote' AND scope_key=? AND http_status=200",
+      `SELECT t.status, t.terminal, c.id AS capture_id, c.http_status FROM yahoo_tasks t
+       LEFT JOIN yahoo_captures c ON c.run_id=t.run_id AND c.task_key=t.task_key
+       LEFT JOIN yahoo_capture_refs r ON r.run_id=c.run_id AND r.capture_id=c.id
+       WHERE t.run_id=? AND t.dataset='quote' AND t.scope_key=?
+       ORDER BY r.commit_index DESC LIMIT 1`,
     )
-    .get(runId, task.scopeKey);
-  const symbol = task.scopeKey.slice(7).toUpperCase();
-  const quoteText = quote ? (await readCaptureBody(db, runId, String(quote.capture_id))).toString("utf8") : "";
-  const quoteType = quote && readJson(quoteText)?.quoteResponse?.result?.[0]?.quoteType;
-  if (quoteType && quoteType !== "EQUITY") return null;
-  // Only validated, current observations can establish revenue. The last
-  // batch is still in memory until its capture and status commit together.
+    .get(runId, scopeKey);
+  // A retryable quote failure already blocks success. Resume can still establish a fund.
+  if (quote?.terminal === "transport-rejected" || quote?.http_status === 0) return null;
+  const symbol = scopeKey.slice(7).toUpperCase();
+  const quoteText = quote?.http_status === 200 && quote.status === "complete"
+    ? (await readCaptureBody(db, runId, String(quote.capture_id))).toString("utf8") : "";
+  const quoteType = readJson(quoteText)?.quoteResponse?.result?.[0]?.quoteType;
+  if (typeof quoteType === "string" &&
+      ["ETF", "MUTUALFUND", "INDEX", "CURRENCY", "CRYPTOCURRENCY", "FUTURE", "OPTION"].includes(quoteType.trim().toUpperCase()))
+    return null;
+  // Only validated, current observations can establish revenue.
   if (
     !quoteType &&
-    page.hasError &&
     !db
       .prepare(
         `SELECT 1 FROM yahoo_captures
     WHERE run_id=? AND scope_key=? AND dataset='statements' AND http_status=200
     AND variant NOT LIKE 'history:%' LIMIT 1`,
       )
-      .get(runId, task.scopeKey)
+      .get(runId, scopeKey)
   )
     return null;
   const blocked = new Set(
@@ -77,7 +77,7 @@ export async function revenueGap(runId: string, task: YahooTask, page: SeriesPag
     .all(runId, symbol, ...revenueKeys);
   const periods = new Set<string>();
   const seen = new Map<string, YahooObservation>();
-  for (const row of [...saved, ...page.observations]) {
+  for (const row of saved) {
     if (
       !revenueKeys.includes(row.key) ||
       blocked.has(row.key) ||
@@ -140,7 +140,7 @@ function validOptions(results: any, task: YahooTask, symbol: string): boolean {
       }
     }
   }
-  return task.variant === "root" ? dates.length > 0 : actual.has(Number(task.request.query?.date));
+  return task.variant === "root" || actual.has(Number(task.request.query?.date));
 }
 
 export function isClosedDailyBar(meta: any, timestamp: number, fetchedAt: string): boolean {
@@ -168,6 +168,7 @@ export function chartWindowStatus(result: any, query: Record<string, unknown>, f
     return "malformed";
   const start = Number(query.period1);
   const end = Number(query.period2);
+  const skipped = new Set<number>();
   let valid = false;
   for (const [i, time] of times.entries()) {
     if (!Number.isSafeInteger(time) || !(time >= start && time < end)) continue;
@@ -177,11 +178,17 @@ export function chartWindowStatus(result: any, query: Record<string, unknown>, f
         (volume != null && (!Number.isSafeInteger(volume) || volume < 0))) return "malformed";
     const high = quote.high?.[i], low = quote.low?.[i];
     if ((high != null && low != null && high < low) ||
-        [quote.open?.[i], prices[i]].some(v => v != null && ((high != null && v > high) || (low != null && v < low))))
-      return "malformed";
+        [quote.open?.[i], prices[i]].some(v => v != null && ((high != null && v > high) || (low != null && v < low)))) {
+      if (query.interval !== "1d") return "malformed";
+      skipped.add(i);
+      continue;
+    }
     if (prices[i] !== null && (query.interval !== "1d" || isClosedDailyBar(result.meta, time, fetchedAt))) valid = true;
   }
-  return valid ? "valid" : "empty";
+  if (!skipped.size) return valid ? "valid" : "empty";
+  if (!valid) return "malformed";
+  const dates = [...skipped].slice(0, 5).map(i => new Date(times[i] * 1000).toISOString().slice(0, 10));
+  return { skipped, issue: `skipped ${skipped.size} malformed daily OHLC bars (${dates.join(", ")})` };
 }
 
 function hasBusinessValue(value: unknown): boolean {
@@ -196,7 +203,7 @@ function hasBusinessValue(value: unknown): boolean {
   );
 }
 
-export function businessError(task: YahooTask, capture: Capture, data = readJson(capture.bodyText)): string | null {
+export function businessError(task: YahooTask, capture: Capture, data = readJson(capture.bodyText)) {
   const symbol = task.scopeKey.slice(7).toUpperCase();
   const matches = (row: any) => typeof row?.symbol === "string" && row.symbol.toUpperCase() === symbol;
   const invalid = `empty, malformed or mismatched ${task.dataset} response for ${task.scopeKey} ${task.variant}`;
@@ -228,6 +235,7 @@ export function businessError(task: YahooTask, capture: Capture, data = readJson
       if (!matches(result?.meta) || !(granularity === interval || (interval === "60m" && granularity === "1h")))
         return invalid;
       const window = chartWindowStatus(result, task.request.query!, capture.fetchedAt);
+      if (typeof window === "object") return window;
       return window === "malformed" ? invalid : window === "empty" ? "no in-window bars" : null;
     }
     case "calendar":

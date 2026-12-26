@@ -121,7 +121,13 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 
 财报回放会重新检查冲突。同一标准字段存在多个币种或口径时，采用最新可信观测，同一时刻优先采用 reported。已发布的 Yahoo 值失去可信证据时，恢复上一条可信投影。没有可恢复的版本时撤下该值。
 
-v5 离线导入会跟随符号链接读取实际数据库和 WAL。主文件有多个硬链接时，预演和导入均会拒绝，避免漏读其他文件名对应的 WAL。请使用独立的一致性 SQLite 快照。
+`get_financials` 按完整报表期间返回。字段或质量记录各自超过 5,000 条时，会通过 `truncated` 和 `truncationReasons` 提示截断。可指定报表类型和周期缩小范围。营收检查在采集结束后使用已验证的报价类型，ETF 缺少公司营收时可报告数据受限。
+
+标准分钟线、指标和新建分析版本使用常规交易时段，扩展时段响应保留在归档中。若旧版 v6 已混入盘前盘后行情，请在 Yahoo 仍提供对应时间窗口时按受影响的周期重新同步。刷新只替换窗口内能通过写入记录确认来自扩展时段的行情，保留来源不明的记录。
+
+日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
+
+离线导入接受从 0001 开始、连续且校验和正确、最后版本在 0001 至 0007 之间的迁移记录。升级只在独立副本上执行。导入会跟随符号链接读取实际数据库和 WAL。主文件有多个硬链接时，预演和导入均会拒绝，避免漏读其他文件名对应的 WAL。请使用独立的一致性 SQLite 快照。
 
 Yahoo v6 的 Alpha 数据默认使用 `availability_policy=observed`。只有开启探索模式并显式选择 `modeled_bar_end_plus_delay` 才使用 5 分钟推算延迟。缺少可信修订证据的历史观测仍会被严格查询排除。
 
@@ -139,7 +145,7 @@ yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 # 只读市场诊断，不写业务快照、不改变预算
 yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
 
-# v5 离线导入与校验后备份恢复
+# 0001 至 0007 离线导入与校验后备份恢复
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
 yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
@@ -260,7 +266,7 @@ SQLite 的 DDL 是事务性的：迁移要么整体生效，要么完全不生�
 - 全量同步：从 `YAHOO_STOCK_MCP_BARS_START_DATE`（默认 2000-01-01）拉全部日 K + 全部基本面 + 期权快照 + 新闻 + 数据清单（事件/内部人/分析师/盈利趋势/空头/基金等）。
 - 增量同步：会围绕 `sync_state.last_bar_date` 重拉一小段近期日 K 并幂等 upsert，用于刷新盘中未收盘 K 线和数据源后续修正；同时刷新行情、比率、预测、新闻、期权快照与数据清单。
 - 分钟线：`--intraday <1m|5m|15m|30m|60m>` 拉取最近 7 天分钟 K 到 `intraday_bars`（幂等 upsert）。
-- 板块：`sync --sectors` 一键同步 11 个 GICS 板块 ETF（XLC..XLU）+ SPY 基准的行情与 `topHoldings` 成分股，`get_sector_performance` 输出板块轮动排名。
+- 首次运行 `sync --sectors` 或 `sync_sectors` 时，空板块列表会初始化为 11 个 GICS 板块 ETF 和基准 SPY。已有配置会保留。可用 `get_sector_performance` 查询排名。
 - 期权行情：`get_options` 读取同步入库的快照；`get_option_quote` 每次直接从 Yahoo 按需拉取最新报价（含标的现价、可选到期日、行权价、方向过滤），无需先执行同步。
 - 新闻采用规范化存储：共享文章元数据写入 `news_articles`，标的关联写入 `instrument_news`；同一篇 Yahoo 文章可以同时关联多个已同步标的，而不会重复保存文章内容。
 - Yahoo 历史分红只有在数据源同时提供分红金额和除息日时才写入；缺失日期不会用本机当前日期补造。

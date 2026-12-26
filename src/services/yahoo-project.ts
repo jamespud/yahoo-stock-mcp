@@ -586,9 +586,33 @@ function writeFinancials(db: SqliteConnection["db"], groups: StatementGroups, ga
   }
 }
 
-function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter): boolean | null {
+// A pre-fix extended capture may have written both regular and after-hours
+// rows. Repair only its proven writes in the regular window being replayed.
+// Preserve untracked rows and ambiguous same-millisecond observations.
+function clearExtendedBars(
+  db: SqliteConnection["db"], instrumentId: number, interval: string, start: number, end: number
+) {
+  db.prepare(`DELETE FROM intraday_bars
+    WHERE instrument_id=? AND bar_interval=? AND source='yahoo'
+      AND ts>=datetime(?,'unixepoch') AND ts<datetime(?,'unixepoch')
+      AND yahoo_observed_at_ms IN (
+        SELECT round(unixepoch(c.fetched_at,'subsec')*1000) AS observed
+        FROM yahoo_projection_receipts p JOIN yahoo_captures c
+          ON c.run_id=p.run_id AND c.id=p.capture_id AND c.digest=p.digest
+        WHERE p.instrument_id=? AND c.dataset='chart' AND json_extract(c.query_json,'$.interval')=?
+        GROUP BY observed
+        HAVING min(c.variant LIKE '%:extended:%' OR
+          coalesce(json_extract(c.query_json,'$.includePrePost'),'false')='true')=1
+      )`).run(instrumentId, interval, start, end, instrumentId, interval);
+}
+
+function projectChart(
+  db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter, skipped?: ReadonlySet<number>
+): boolean | null {
   const { interval } = capture.query;
   if (!YAHOO_CHART_INTERVALS.some(value => value === interval)) return false;
+  // intraday_bars has no session key. Extended captures include regular bars too.
+  if (capture.query.includePrePost === "true" || capture.variant.includes(":extended:")) return null;
   // Multi-day aggregates have no interval key in daily_bars. Keep them in the archive.
   if (["5d", "1wk", "1mo", "3mo"].includes(interval)) return null;
   const daily = interval === "1d";
@@ -615,6 +639,7 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, i
   let latestBar: number | undefined;
   for (const [i, ts] of result.timestamp.entries()) {
     if (!Number.isSafeInteger(ts) || ts < start || ts >= end) continue;
+    if (skipped?.has(i)) continue;
     if (daily && !isClosedDailyBar(result.meta, ts, capture.fetchedAt)) continue;
     const close = numericText(quotes.close[i]);
     if (close === null) continue;
@@ -623,7 +648,10 @@ function projectChart(db: SqliteConnection["db"], data: any, capture: Capture, i
     const high = numericText(quotes.high?.[i]);
     const low = numericText(quotes.low?.[i]);
     const volume = Number.isSafeInteger(quotes.volume?.[i]) && quotes.volume[i] >= 0 ? quotes.volume[i] : null;
-    instrumentId ??= instrument(result.meta.symbol);
+    if (instrumentId == null) {
+      instrumentId = instrument(result.meta.symbol);
+      if (!daily) clearExtendedBars(db, instrumentId, interval, start, end);
+    }
     const saved = daily
       ? insert.run(instrumentId, iso.slice(0, 10), open, high, low, close, numericText(adj?.[i]), volume, observedAt)
       : insert.run(instrumentId, iso.slice(0, 19).replace("T", " "), interval, open, high, low, close, volume, observedAt);
@@ -725,12 +753,16 @@ function projectNews(db: SqliteConnection["db"], data: any, capture: Capture, in
   return true;
 }
 
+function isPartialChart(row: any): boolean {
+  return row.dataset === "chart" && row.task_status === "limited" && row.task_terminal === "partial-chart";
+}
+
 // A null result means this archive item has no representation in the standard tables.
 async function projectCapture(
   db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>,
-  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean
+  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean, gaps: string[]
 ): Promise<boolean | null> {
-  if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete")) return false;
+  if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete" && !isPartialChart(row))) return false;
   const bodyText = (await readCaptureBody(db, runId, row.id)).toString("utf8");
   const financial = row.dataset === "series" || row.dataset === "statements";
   const data = financial ? parseSeriesBody(bodyText) : JSON.parse(bodyText);
@@ -745,6 +777,7 @@ async function projectCapture(
   };
   if (!Number.isFinite(Date.parse(capture.fetchedAt))) return false;
   if (capture.dataset !== "search" && !/^symbol:\S+$/.test(capture.scopeKey)) return false;
+  let skipped: ReadonlySet<number> | undefined;
   // Apply the collector's identity, granularity, module and option-chain checks on replay too.
   if (["quote", "summary", "chart", "options"].includes(capture.dataset)) {
     const task = makeTask({
@@ -752,14 +785,18 @@ async function projectCapture(
       request: { method: capture.method, host: capture.host, path: capture.path, query: capture.query },
     });
     const reason = businessError(task, capture, data);
-    if (reason) throw new Error(reason);
+    if (typeof reason === "string") throw new Error(reason);
+    if (reason) {
+      skipped = reason.skipped;
+      gaps.push(reason.issue);
+    } else if (isPartialChart(row)) return false;
   }
   if (financial) return collectFinancials(db, runId, data, capture, ambiguous, groups);
   const write = () => {
     switch (capture.dataset) {
       case "quote": return projectQuote(db, data, capture, runId, instrument);
       case "summary": return projectSummary(db, data, capture, instrument, runId);
-      case "chart": return projectChart(db, data, capture, instrument);
+      case "chart": return projectChart(db, data, capture, instrument, skipped);
       case "options": return projectOptions(db, data, Date.parse(capture.fetchedAt), instrument);
       case "search": return projectNews(db, data, capture, instrument);
       default: return null;
@@ -783,7 +820,7 @@ async function projectCapture(
 }
 
 function projectionInputs(db: SqliteConnection["db"], runId: string, scopeId: string) {
-  const base = `SELECT c.*, t.status AS task_status FROM yahoo_captures c
+  const base = `SELECT c.*, t.status AS task_status, t.terminal AS task_terminal FROM yahoo_captures c
     LEFT JOIN yahoo_tasks t ON t.run_id=c.run_id AND t.task_key=c.task_key
     WHERE c.run_id=? AND c.dataset IN ('quote','summary','chart','options','search','series','statements')`;
   const direct = db.prepare(base + " AND c.id=?").get(runId, scopeId);
@@ -858,13 +895,13 @@ export async function project(
   let projected = false;
   for (const capture of captures) {
     const label = `${capture.dataset} capture ${capture.id}`;
-    if (capture.task_status === "restricted" || capture.task_status === "limited") {
+    if (capture.task_status === "restricted" || (capture.task_status === "limited" && !isPartialChart(capture))) {
       if (!isDiagnostic(manifest, String(capture.dataset), String(capture.variant), JSON.parse(String(capture.query_json)).type))
         gaps.push(`${capture.task_status} ${label}`);
       continue;
     }
     try {
-      const result = await projectCapture(db, runId, capture, ambiguous, groups, instrument, reuseProjected);
+      const result = await projectCapture(db, runId, capture, ambiguous, groups, instrument, reuseProjected, gaps);
       if (result === false) failures.push(`invalid ${label}`);
       if (result === true) projected = true;
     } catch (error: any) {

@@ -73,9 +73,9 @@ test("v5_roundtrip_with_wal", async () => {
   }
 });
 
-function legacyArchive(tmp: string) {
+function legacyArchive(tmp: string, version = 7) {
   const conn = openDatabase(resolve(tmp, "old.sqlite"));
-  applySqliteMigrations(conn, loadSqliteMigrations().slice(0, 7));
+  applySqliteMigrations(conn, loadSqliteMigrations().slice(0, version));
   conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   const body = '{"x":1.00}';
   conn.db.exec(`
@@ -170,10 +170,10 @@ for (const [name, change] of [
   });
 }
 
-test("import preserves stripped discovery evidence and seals paused tasks without losing partial status", async (t) => {
+test("0004 import preserves capture bodies, stripped discovery evidence and partial status", async (t) => {
   const tmp = mkdtempSync(resolve(tmpdir(), "v5-evidence-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
-  const legacy = legacyArchive(tmp);
+  const legacy = legacyArchive(tmp, 4);
   const digest = createHash("sha256").update("stripped").digest("hex");
   legacy.db.prepare(`INSERT INTO yahoo_captures VALUES
     ('r','script','s','discovery-asset','US','v','GET','h','/','{}',NULL,'t',200,'application/javascript',8,?,'','[]',0,NULL)`).run(digest);
@@ -186,6 +186,7 @@ test("import preserves stripped discovery evidence and seals paused tasks withou
     assert.equal(copy.db.prepare("SELECT status FROM yahoo_runs").get().status, "partial");
     assert.equal(copy.db.prepare("SELECT status FROM yahoo_tasks").get().status, "unprobed");
     assert.equal(copy.db.prepare("SELECT digest FROM yahoo_captures WHERE id='script'").get().digest, digest);
+    assert.equal((await readBody(copy.db, "r", "c")).toString(), '{"x":1.00}');
     assert.equal((await readBody(copy.db, "r", "script")).length, 0);
   } finally {
     copy.close();
@@ -267,13 +268,14 @@ test("a salt mismatch after a valid WAL commit cannot hide the last committed va
   }
 });
 
-for (const version of [2, 7]) {
-  test(`000${version} with ordinary data refuses v6 before any migration writes`, async (t) => {
+for (const version of [1, 2, 3, 4, 5, 6, 7]) {
+  test(`000${version} refuses in-place upgrade and imports ordinary data from the WAL offline`, async (t) => {
     const tmp = mkdtempSync(resolve(tmpdir(), "v5-business-"));
     t.after(() => rmSync(tmp, { recursive: true, force: true }));
     const conn = openDatabase(resolve(tmp, "old.sqlite"));
     try {
       applySqliteMigrations(conn, loadSqliteMigrations().slice(0, version));
+      conn.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       conn.db.exec("INSERT INTO instruments(symbol,name) VALUES ('AAPL','Apple')");
       const before = conn.db.prepare("SELECT total_changes() AS n").get();
       assert.throws(() => applySqliteMigrations(conn), /cannot upgrade a v5 database in place/);
@@ -283,18 +285,49 @@ for (const version of [2, 7]) {
         assert.equal(conn.db.prepare("SELECT count(*) AS n FROM yahoo_leaves").get().n, 0);
         assert.equal(conn.db.prepare("SELECT count(*) AS n FROM yahoo_runs").get().n, 0);
       }
-    } finally {
-      conn.close();
-    }
-    if (version === 7) {
+      const original = readFileSync(conn.path);
+      const wal = readFileSync(conn.path + "-wal");
       const dst = resolve(tmp, "import");
+      const dry = await importV5(conn.path, dst, true);
+      assert.deepEqual([dry.captures, dry.leaves, dry.sealed], [0, 0, false]);
+      assert.equal(existsSync(dst), false);
       assert.equal((await importV5(conn.path, dst)).sealed, true);
+      assert.deepEqual(readFileSync(conn.path), original);
+      assert.deepEqual(readFileSync(conn.path + "-wal"), wal);
       const copy = openDatabase(resolve(dst, "old.sqlite"));
       try {
+        assert.deepEqual(applySqliteMigrations(copy), []);
         assert.equal(copy.db.prepare("SELECT name FROM instruments WHERE symbol='AAPL'").get().name, "Apple");
       } finally {
         copy.close();
       }
+    } finally {
+      conn.close();
+    }
+  });
+}
+
+for (const [name, version, change] of [
+  ["empty history", 3, "DELETE FROM schema_migrations"],
+  ["a gap", 3, "DELETE FROM schema_migrations WHERE version LIKE '0002%'"],
+  ["a bad checksum", 3, "UPDATE schema_migrations SET checksum='bad' WHERE version LIKE '0003%'"],
+  ["an unknown version", 3, "UPDATE schema_migrations SET version='0003_unknown' WHERE version LIKE '0003%'"],
+  ["an already upgraded 0008 schema", 8, null],
+] as const) {
+  test(`offline import rejects ${name} before publishing`, async (t) => {
+    const tmp = mkdtempSync(resolve(tmpdir(), "v5-history-"));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const conn = openDatabase(resolve(tmp, "old.sqlite"));
+    try {
+      applySqliteMigrations(conn, loadSqliteMigrations().slice(0, version));
+      if (change) conn.db.exec(change);
+    } finally {
+      conn.close();
+    }
+    const dst = resolve(tmp, "new");
+    for (const dryRun of [true, false]) {
+      await assert.rejects(importV5(conn.path, dst, dryRun), /migration/i);
+      assert.equal(existsSync(dst), false);
     }
   });
 }

@@ -121,7 +121,13 @@ A manifest must be able to satisfy each requested dataset within its selected sc
 
 Financial replay rechecks conflicts and selects the latest trusted observation across currencies and bases for each standard field. Reported values win ties. When evidence for a published Yahoo value becomes invalid, replay restores the previous trusted projection or withdraws the value if none remains.
 
-Offline v5 import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.
+`get_financials` returns whole statement periods. It reports `truncated` and `truncationReasons` when results exceed 5,000 fields or 5,000 quality entries. Filter by statement and period to narrow the result. Revenue checks use the validated quote type after collection, so an ETF can report limited coverage without failing a company revenue check.
+
+Standard intraday bars, indicators and new analytics builds use regular sessions. Extended responses remain available in the archive. For windows previously mixed by v6, sync each affected interval again while Yahoo still serves the window. A regular refresh replaces extended observations identified by projection receipts in that window. Rows without provenance are left alone.
+
+A daily response with inconsistent OHLC ranges and other valid closed bars is `limited`. The sync reports the number skipped and up to five dates. Invalid ranges are excluded from bars and analytics. An entirely invalid response still fails. A matching options root with no listed expiries is also `limited`.
+
+Offline import accepts a consecutive, checksum-verified migration history starting at 0001 and ending at any version through 0007. Only the separate copy is upgraded. Import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.
 
 Yahoo v6 Alpha datasets use `availability_policy=observed` by default. Explicitly select `modeled_bar_end_plus_delay` in exploratory mode to model a five-minute delay. Legacy observations without verifiable revision evidence remain excluded from strict reads.
 
@@ -139,7 +145,7 @@ yahoo-stock-mcp schedule --manifest ./market.json --max-requests 300 --cycles 3
 # Read-only market diagnostics; no business snapshot or budget change
 yahoo-stock-mcp probe --market US --max-requests 8 --max-bytes 1048576
 
-# Offline v5 import and verified backup/restore
+# Offline import from 0001–0007 and verified backup/restore
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run
 yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import
 yahoo-stock-mcp db:backup-yahoo --root ./data --target ./backup
@@ -261,7 +267,7 @@ released migration is rejected on the next run because its checksum no longer ma
 - Full sync: pulls all daily bars from `YAHOO_STOCK_MCP_BARS_START_DATE` (default `2000-01-01`) + all fundamentals + an options snapshot + news + the data checklist (events/insiders/analysts/earnings trend/short interest/funds, etc.).
 - Incremental sync: replays a small recent daily-bar window around `sync_state.last_bar_date` so partial current-day candles/provider corrections are refreshed, then upserts the results; it also refreshes quotes, ratios, estimates, news, the options snapshot and the data checklist.
 - Minute bars: `--intraday <1m|5m|15m|30m|60m>` pulls the last 7 days of minute bars into `intraday_bars` (idempotent upsert).
-- Sectors: `sync --sectors` syncs the 11 GICS sector ETFs (XLC..XLU) + SPY benchmark quotes and `topHoldings` constituents in one go; `get_sector_performance` returns the rotation ranking.
+- On the first `sync --sectors` or `sync_sectors`, an empty sector list gets 11 GICS ETFs and SPY as the benchmark. Existing selections are preserved. Use `get_sector_performance` for the ranking.
 - Options: `get_options` reads the snapshot synced to the DB; `get_option_quote` fetches the latest quotes directly from Yahoo on demand (incl. underlying price, optional expiry, strike, and direction filters) — no prior sync required.
 - News is normalized as shared article metadata in `news_articles` plus per-instrument links in `instrument_news`; the same Yahoo article can therefore appear for multiple synced symbols without duplicating the article row.
 - Yahoo dividend history rows are only written when Yahoo supplies both the dividend amount and its ex-date; missing dates are never synthesized from the local clock.

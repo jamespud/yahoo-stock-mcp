@@ -259,9 +259,13 @@ export async function getProfile(symbol: string) {
   };
 }
 
-export async function getFinancials(symbol: string, statementType?: string, periodType?: string, limit = 8) {
+export async function getFinancials(symbol: string, statementType?: string, periodType?: string, limit?: number) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
+  const fieldLimit = 5000;
+  const qualityLimit = 5000;
+  const periodLimit = limit == null ? Infinity : Math.max(1, Math.trunc(limit));
+  const truncationReasons: string[] = [];
   const cond = ["instrument_id = ?", "(unverified_yahoo_revenue IS NULL OR value IS NOT NULL)"];
   const params: any[] = [inst.id];
   if (statementType) { cond.push("statement_type = ?"); params.push(statementType.toUpperCase()); }
@@ -278,13 +282,22 @@ export async function getFinancials(symbol: string, statementType?: string, peri
          AND (p.evidence_id IS NULL OR e.available_at IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM json_each(p.flags_json) WHERE value IN ('conflict','unconfirmed','unverified'))
          AND NOT EXISTS (SELECT 1 FROM json_each(e.flags_json) WHERE value IN ('conflict','unconfirmed','unverified'))))
-     ORDER BY period_end DESC, field_name LIMIT ${Math.max(1, Math.min(limit * 40, 5000))}`,
+     ORDER BY period_end DESC, statement_type, period_type, field_name LIMIT ${fieldLimit + 1}`,
     params
   );
-  // pivot: period_end -> values + per-field provenance
+  // Each statement period is contiguous. The lookahead row identifies any partial final period.
   const pivoted = new Map<string, any>();
-  for (const r of rows) {
+  for (const [index, r] of rows.entries()) {
     const key = `${r.statement_type}|${r.period_type}|${r.period_end}`;
+    if (index === fieldLimit) {
+      pivoted.delete(key);
+      truncationReasons.push("fieldLimit");
+      break;
+    }
+    if (pivoted.size >= periodLimit && !pivoted.has(key)) {
+      truncationReasons.push("periodLimit");
+      break;
+    }
     const entry = pivoted.get(key) ?? {
       statementType: r.statement_type,
       periodType: r.period_type,
@@ -316,9 +329,16 @@ export async function getFinancials(symbol: string, statementType?: string, peri
      WHERE p.is_projection=1 AND p.entity_key BETWEEN ? AND ?
        AND (p.available_at IS NULL OR p.flags_json <> '[]' OR
          (p.evidence_id IS NOT NULL AND (e.available_at IS NULL OR e.flags_json <> '[]')))
-     ORDER BY field LIMIT 5000`, [prefix, prefix + "\u{10ffff}"]
+     ORDER BY field, reason LIMIT ${qualityLimit + 1}`, [prefix, prefix + "\u{10ffff}"]
   );
-  return { symbol: inst.symbol, periods: [...pivoted.values()], quality };
+  if (quality.length > qualityLimit) {
+    quality.pop();
+    truncationReasons.push("qualityLimit");
+  }
+  return {
+    symbol: inst.symbol, periods: [...pivoted.values()], quality,
+    truncated: truncationReasons.length > 0, truncationReasons,
+  };
 }
 
 export async function getRatios(symbol: string) {

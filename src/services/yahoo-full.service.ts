@@ -1033,7 +1033,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
       }
     } else if (task.dataset === "statements" && seriesPage) {
       if (status === "complete" || [404,422].includes(capture.status)) {
-        const check = financialPage(task, seriesPage);
+        const check = financialPage(task, seriesPage, data?.timeseries?.result?.length === 0);
         children.push(...check.children);
         if (check.missingCore) {
           status = "failed";
@@ -1049,17 +1049,15 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           issue = "no finite observations";
         }
       }
-      const gap = captureStatus === 0 ? null : await revenueGap(runId, task, seriesPage, children.length > 0);
-      if (gap) {
-        status = "failed";
-        terminal = "missing-revenue";
-        issue = gap;
-      }
     } else if (status === "complete") {
       const market = manifest.universe?.[0];
       const reason = businessError(task, capture, data) ?? (task.dataset === "quote" && market
         ? universeQuoteError(db, runId, market, refresh?.versions[market], capture, data) : null);
-      if (reason) {
+      if (reason && typeof reason === "object") {
+        status = "limited";
+        terminal = "partial-chart";
+        issue = reason.issue;
+      } else if (reason) {
         status = reason === "no in-window bars" || task.dataset === "dynamic" ? "limited" : "failed";
         terminal = "invalid-business-data";
         issue = reason;
@@ -1103,7 +1101,11 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
           onCommit = () => recordSessions(db, sessions, now());
         }
       }
-      if (light && task.dataset === "options" && !data?.optionChain?.result?.[0]?.options?.length) {
+      if (task.dataset === "options" && !data.optionChain.result[0].expirationDates.length) {
+        status = "limited";
+        terminal = "no-expiries";
+        issue = "no option expiries listed";
+      } else if (light && task.dataset === "options" && !data?.optionChain?.result?.[0]?.options?.length) {
         status = "limited";
         terminal = "missing-expiry";
         issue = "missing near-term option chain";
@@ -1163,6 +1165,21 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
 
   }
 
+  // A background slot can capture statements before the quote. Check each
+  // symbol's last current batch only after quotes and split retries settle.
+  if (!pausedForBudget && !interrupted) {
+    const statements = db.prepare(`SELECT c.scope_key, c.task_key, MAX(r.commit_index)
+      FROM yahoo_captures c JOIN yahoo_capture_refs r ON r.run_id=c.run_id AND r.capture_id=c.id
+      WHERE c.run_id=? AND c.dataset='statements' AND c.variant NOT LIKE 'history:%'
+        AND c.variant NOT LIKE 'single:trailing%'
+      GROUP BY c.scope_key HAVING c.http_status<>0`).all(runId);
+    for (const row of statements) {
+      const gap = await revenueGap(runId, row.scope_key);
+      if (!gap) continue;
+      const [task] = await listYahooTasks(runId, { taskKey: row.task_key });
+      await markYahooTask(runId, task, "failed", "missing-revenue", gap);
+    }
+  }
   run = await getYahooRun(runId);
   const counts = await getYahooRunCounts(runId);
   let finalStatus: "success" | "partial" | "paused" | "failed";

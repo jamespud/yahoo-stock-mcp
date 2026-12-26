@@ -18,6 +18,7 @@ export interface InputObjectRef {
     queryJson: string;
     path: string;
     taskStatus: string | null;
+    taskTerminal?: string;
     error: string | null;
   };
 }
@@ -149,7 +150,7 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
     const rows = db.prepare(
       `SELECT c.id AS capture_id,r.object_digest,r.commit_index,c.dataset,c.scope_key,c.variant,c.http_status,
               c.digest,c.byte_length,o.bytes,
-              c.fetched_at,c.query_json,c.path,c.error,t.status AS task_status
+              c.fetched_at,c.query_json,c.path,c.error,t.status AS task_status,t.terminal AS task_terminal
        FROM yahoo_captures c
        LEFT JOIN yahoo_capture_refs r ON c.run_id = r.run_id AND c.id = r.capture_id
        LEFT JOIN yahoo_tasks t ON t.run_id = c.run_id AND t.task_key = c.task_key
@@ -181,6 +182,7 @@ function freezeSnapshot(db: SqliteConnection["db"], runIds: string[]): InputMani
           queryJson: String(row.query_json),
           path: String(row.path),
           taskStatus: row.task_status == null ? null : String(row.task_status),
+          ...(row.task_terminal === "partial-chart" ? { taskTerminal: "partial-chart" } : {}),
           error: row.error == null ? null : String(row.error),
         },
       });

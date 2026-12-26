@@ -1,6 +1,6 @@
 import { config } from "../config.js";
 // Reads and writes both go through the unified backend: the SQLite path performs no MySQL I/O.
-import { query, sqliteDatabase } from "../storage/sqlite.js";
+import { query, sqliteDatabase, sqlitePath } from "../storage/sqlite.js";
 import { execute, executeBatch, upsertUpdates } from "../storage/write.js";
 import { priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
 import { fetchInvestingSnapshot, type InvestingSnapshot } from "../providers/investing.js";
@@ -520,6 +520,28 @@ async function syncSectorEtf(
 }
 
 export async function syncSectors(opts: { members?: boolean } = {}): Promise<SectorBatchSyncResult> {
+  const db = await sqliteDatabase();
+  if (!db.prepare("SELECT 1 FROM main.sqlite_schema LIMIT 1").get()) {
+    const { initSqliteSchema } = await import("../storage/migrations.js");
+    initSqliteSchema({ db, path: sqlitePath(), close: () => db.close() });
+  }
+  // Seed atomically. Even a single configured ETF is a complete user selection.
+  db.exec(`WITH defaults(symbol, name, benchmark) AS (VALUES
+    ('XLB', 'Materials', 0),
+    ('XLC', 'Communication Services', 0),
+    ('XLE', 'Energy', 0),
+    ('XLF', 'Financials', 0),
+    ('XLI', 'Industrials', 0),
+    ('XLK', 'Technology', 0),
+    ('XLP', 'Consumer Staples', 0),
+    ('XLRE', 'Real Estate', 0),
+    ('XLU', 'Utilities', 0),
+    ('XLV', 'Health Care', 0),
+    ('XLY', 'Consumer Discretionary', 0),
+    ('SPY', 'S&P 500 (benchmark)', 1)
+  )
+  INSERT INTO sectors (sector_code, name, etf_symbol, is_benchmark)
+  SELECT symbol, name, symbol, benchmark FROM defaults WHERE NOT EXISTS (SELECT 1 FROM sectors)`);
   const rows = await query<SectorRow[]>(
     "SELECT sector_code, name, etf_symbol, is_benchmark, instrument_id FROM sectors ORDER BY is_benchmark, sector_code"
   );
@@ -532,7 +554,7 @@ export async function syncSectors(opts: { members?: boolean } = {}): Promise<Sec
       const r = await syncSectorEtf(s, { members });
       sectors.push({ sector_code: s.sector_code, name: s.name, ...r });
       warnings.push(...r.warnings.map((warning) => `sector.${s.sector_code}: ${warning}`));
-      console.log(
+      console.error(
         `[sector:${s.sector_code}] status=${r.status} etf=${s.etf_symbol} bars=${r.bars} members=${r.members}`
       );
     } catch (e) {
