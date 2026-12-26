@@ -1,7 +1,11 @@
-import { query } from "../storage/sqlite.js";
+import { query, sqliteDatabase } from "../storage/sqlite.js";
+import type { SqliteConnection } from "../storage/database.js";
+import { markDisputedMinutes } from "./minute-risk.js";
 import { config } from "../config.js";
 import { canonicalizeStoredRatioRows } from "../providers/ratios.js";
-import { sortByDecimalKeys, sortRows, utcDateOnlyDaysAgo } from "../storage/values.js";
+import {
+  integerOut, parseUtcTimestamp, sortByDecimalKeys, sortRows, statementWithBigInts, utcDateOnlyDaysAgo,
+} from "../storage/values.js";
 
 function rows<T = any>(r: T): T {
   return r;
@@ -565,6 +569,7 @@ export async function getHolderBreakdown(symbol: string) {
 /**
  * Intraday bar query. By default it takes the latest `limit` bars and returns them in ascending
  * timestamp order. `order: "asc"` remains available for callers that explicitly need the earliest window.
+ * Indicators use the input scope to count only bars in the calculation, including warm-up.
  */
 export async function getIntradayBars(
   symbol: string,
@@ -572,37 +577,73 @@ export async function getIntradayBars(
   from?: string,
   to?: string,
   limit = 5000,
-  order: "asc" | "desc" = "desc"
+  order: "asc" | "desc" = "desc",
+  riskScope: "range" | "input" = "range"
 ) {
-  const inst = await instOrNull(symbol);
+  const db = await sqliteDatabase();
+  // Keep instrument resolution, page, gaps and evidence on one WAL snapshot.
+  // No await or writer lock while the process-wide connection is pinned.
+  db.exec("SAVEPOINT intraday_read");
+  try {
+    return readIntradayBars(db, symbol, interval, from, to, limit, order, riskScope);
+  } finally {
+    db.exec("RELEASE intraday_read");
+  }
+}
+
+function readIntradayBars(
+  db: SqliteConnection["db"], symbol: string, interval: string, from: string | undefined, to: string | undefined,
+  limit: number, order: "asc" | "desc", riskScope: "range" | "input"
+) {
+  const inst = db.prepare("SELECT id,symbol,yahoo_symbol FROM instruments WHERE symbol=? OR yahoo_symbol=?")
+    .get(symbol, symbol);
   if (!inst) return null;
   const cond = ["instrument_id = ?", "bar_interval = ?"];
-  const params: any[] = [inst.id, interval];
-  if (from) { cond.push("ts >= ?"); params.push(from + " 00:00:00"); }
-  if (to) { cond.push("ts <= ?"); params.push(to + " 23:59:59"); }
+  const params = [inst.id, interval];
+  const lower = from ? from + " 00:00:00" : undefined;
+  const upper = to ? to + " 23:59:59" : undefined;
+  if (lower) { cond.push("ts >= ?"); params.push(lower); }
+  if (upper) { cond.push("ts <= ?"); params.push(upper); }
   const quality = interval === "5m" ? `,
        coalesce(e.status,'unconfirmed') AS qualityStatus, e.checked_ms AS qualityEffectiveAt,
        b.yahoo_observed_at_ms AS observedAt` : "";
   const join = interval === "5m" ? `LEFT JOIN yahoo_intraday_evidence e
        ON e.instrument_id=b.instrument_id AND e.bar_interval=b.bar_interval AND e.ts=b.ts
           AND b.source='yahoo' AND e.observed_ms=b.yahoo_observed_at_ms` : "";
-  const rows = await query<any[]>(
+  const rows: any[] = statementWithBigInts(db.prepare(
     `SELECT b.ts, b.bar_interval, open, high, low, close, volume, source ${quality}
      FROM intraday_bars b ${join} WHERE ${cond.map(c => "b." + c).join(" AND ")}
-     ORDER BY b.ts ${order === "desc" ? "DESC" : "ASC"} LIMIT ${Math.max(1, Math.min(limit, 20000))}`,
-    params
-  );
-  const gaps = interval === "1m" || interval === "5m" ? await query<any[]>(
+     ORDER BY b.ts ${order === "desc" ? "DESC" : "ASC"} LIMIT ?`
+  )).all(...params, Math.max(1, Math.min(limit, 20000)));
+  if (order === "desc") rows.reverse();
+  const gaps: any[] = interval === "1m" || interval === "5m" ? db.prepare(
     `SELECT ts, status AS qualityStatus, checked_ms AS qualityEffectiveAt, differences,
        observed_ms AS observedAt, run_id AS runId, capture_id AS captureId, count(*) OVER () AS total
      FROM yahoo_intraday_evidence WHERE ${cond.join(" AND ")} AND status IN ('disputed','conflict')
-     ORDER BY ts ${order === "desc" ? "DESC" : "ASC"} LIMIT 20`, params
-  ) : [];
+     ORDER BY ts ${order === "desc" ? "DESC" : "ASC"} LIMIT 20`
+  ).all(...params) : [];
   const qualityGapCount = gaps[0]?.total ?? 0;
+  const minuteRisk = interval === "1m" ? markDisputedMinutes(
+    db, Number(inst.id), String(inst.yahoo_symbol || inst.symbol).toUpperCase(), rows,
+    riskScope === "input" ? rows[0]?.ts : lower,
+    riskScope === "input" ? rows.at(-1)?.ts : upper
+  ) : undefined;
   return {
-    symbol: inst.symbol, interval, bars: order === "desc" ? rows.reverse() : rows,
+    symbol: String(inst.symbol), interval,
+    bars: rows.map(row => ({
+      ...row,
+      // 0032 canonicalized Yahoo timestamps only. Preserve other providers' ISO strings.
+      ts: row.ts[10] === " " ? parseUtcTimestamp(row.ts) : row.ts,
+      volume: integerOut(row.volume),
+      ...(interval === "5m" && {
+        qualityEffectiveAt: integerOut(row.qualityEffectiveAt), observedAt: integerOut(row.observedAt),
+      }),
+    })),
+    ...(minuteRisk && { minuteRisk }),
     qualityGapCount, qualityGapsTruncated: qualityGapCount > gaps.length,
-    qualityGaps: gaps.map(({ total, differences, ...gap }) => ({ ...gap, differenceFields: differences?.split(",") ?? [] })),
+    qualityGaps: gaps.map(({ total, differences, ts, ...gap }) => ({
+      ...gap, ts: parseUtcTimestamp(ts), differenceFields: differences?.split(",") ?? [],
+    })),
   };
 }
 

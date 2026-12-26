@@ -343,7 +343,7 @@ server.tool(
 
 server.tool(
   "get_intraday_bars",
-  "Get stored intraday OHLCV bars. Disputed bars are withheld and reported in qualityGaps. A 5m bar is consistent with five 1m bars or unconfirmed.",
+  "Get stored intraday OHLCV bars. Disputed 5m bars are withheld and reported in qualityGaps. Affected 1m bars remain available with disputedWindowStartMs and a minuteRisk summary.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     interval: z.enum(["1m", "5m", "15m", "30m", "60m"]).default("15m"),
@@ -361,7 +361,7 @@ server.tool(
 
 server.tool(
   "get_indicators",
-  "Compute technical indicators from stored bars (SMA/EMA/RSI/MACD/KDJ/ATR/ADX/OBV/BBANDS/... call list_indicators for the full catalog). Returns a date-aligned series plus the latest value per channel.",
+  "Compute technical indicators from stored bars (SMA/EMA/RSI/MACD/KDJ/ATR/ADX/OBV/BBANDS/... call list_indicators for the full catalog). Returns a date-aligned series plus the latest value per channel. For 1m, check minuteRisk before using values derived from disputed windows, including warm-up inputs.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     indicators: z
