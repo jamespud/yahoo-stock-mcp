@@ -195,6 +195,14 @@ node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-
 
 Import verification uses the source database size for the 25% storage target. With `--db`, pass the original size as `--baseline-bytes` to evaluate this target. Without a baseline the space result is unverified. The verifier checks capture bindings and compares receipted daily and intraday closes at matching observation times. `--packed` adds local npm package replay over stdio. The separate `--live` controls sample three markets and do not certify full directory coverage.
 
+For separate offline checks, use `--space-policy split` without `--baseline-bytes` or `--live`. The following limits are examples.
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./split-import --space-policy split --max-bytes 150000000 --max-total-bytes 500000000
+```
+
+Read `results.storage` for the three outcomes. `fidelity` requires archive integrity and, with a source snapshot, the same business columns and rows including duplicates. Without a source, business fidelity is unverified. `compression` reports the Yahoo table and index pages plus unique compressed objects relative to the original Yahoo pages. This diagnostic and the legacy `space` result do not decide the split exit code. `capacity` enforces configured limits. `--max-bytes` covers the database, WAL and objects. `--max-total-bytes` includes the warehouse, counting staging once. An unmeasurable or exceeded limit fails verification. Unset limits are reported as unconfigured.
+
 ### Template catalog and backfill
 
 Run `yahoo-stock-mcp db:migrate` on existing databases. Migration 0006 adds registry and observation tables. Earlier compact syncs labelled supplemental disclosure as total revenue. For existing Yahoo restated Total Revenue only, migration copies the original text to unverified_yahoo_revenue on the same row and clears value. Standard queries omit quarantined values until a verified sync repopulates the period. Reported, unknown, other providers and old raw captures remain unchanged.

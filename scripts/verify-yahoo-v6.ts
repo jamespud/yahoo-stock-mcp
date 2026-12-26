@@ -1,13 +1,15 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { flattenResponseText, YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { probe } from "../src/services/yahoo-command.js";
 import { versionPrefix } from "../src/services/yahoo-partitions.js";
-import { importV5 } from "../src/storage/yahoo-import.js";
-import { assertCaptureReference, objectPath, readBody, readVerifiedObject } from "../src/storage/yahoo-objects.js";
+import { importV5, type ImportReport } from "../src/storage/yahoo-import.js";
+import { assertCaptureReference, assertObjectOwner, objectPath, readBody, readVerifiedObject } from "../src/storage/yahoo-objects.js";
 import { closingPrint, regularPeriods } from "../src/services/yahoo-intraday.js";
 import { chartWindowStatus, isClosedDailyBar } from "../src/services/yahoo-validation.js";
+import { checkedDatabase, overlapsDatabase, physicalPath, withSourceSnapshot } from "./yahoo-v6-snapshot.js";
+import { capacityChecks, matchingCaptures, storageChecks, warehouseUsage } from "./yahoo-v6-storage.js";
 
 export interface VerifyResult {
   exitCode: number;
@@ -18,15 +20,6 @@ export interface VerifyResult {
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
-}
-
-function directoryBytes(root: string): number {
-  if (!existsSync(root)) return 0;
-  let total = 0;
-  for (const item of readdirSync(root, { recursive: true, withFileTypes: true })) {
-    if (item.isFile()) total += statSync(join(item.parentPath, item.name)).size;
-  }
-  return total;
 }
 
 function verifyRanks(db: DatabaseSync): boolean {
@@ -167,10 +160,7 @@ function reportPath(args: string[]): string | undefined {
   for (const key of ["--source", "--db", "--target"]) {
     const value = flag(args, key);
     if (!value) continue;
-    const root = existsSync(value) ? realpathSync(value) : resolve(value);
-    if (path === root || path.startsWith(root + sep) ||
-        ["-wal", "-journal", "-shm"].some(suffix => path === root + suffix) ||
-        ["-objects", "-warehouse"].some(suffix => path === root + suffix || path.startsWith(root + suffix + sep))) {
+    if (overlapsDatabase(path, physicalPath(value))) {
       throw new Error("output overlaps archive or SQLite files");
     }
   }
@@ -185,7 +175,20 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
   } catch (error) {
     return invalid(`invalid --output: ${error instanceof Error ? error.message : error}`);
   }
-  for (const name of ["--baseline-bytes", "--max-bytes"]) {
+  const split = args.includes("--space-policy");
+  if (split && flag(args, "--space-policy") !== "split") return invalid("invalid --space-policy");
+  if (split && args.includes("--baseline-bytes")) return invalid("--space-policy split excludes --baseline-bytes");
+  if (args.includes("--live") && (split || args.includes("--max-total-bytes")))
+    return invalid("--space-policy split and --max-total-bytes are offline only");
+  for (const name of ["--source", "--target", "--db", "--space-policy", "--output",
+    "--baseline-bytes", "--max-bytes", "--max-total-bytes"]) {
+    if (args.some(arg => arg.startsWith(name + "="))) return invalid(`use ${name} VALUE`);
+    if (!args.includes(name)) continue;
+    const value = flag(args, name);
+    if (!value || value.startsWith("--") || args.indexOf(name) !== args.lastIndexOf(name))
+      return invalid(`invalid or repeated ${name}`);
+  }
+  for (const name of ["--baseline-bytes", "--max-bytes", "--max-total-bytes"]) {
     const value = Number(flag(args, name));
     if (args.includes(name) && (!Number.isSafeInteger(value) || value <= 0)) return invalid(`invalid ${name}`);
   }
@@ -200,17 +203,32 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     }
     return result;
   };
+  const source = flag(args, "--source");
+  const target = flag(args, "--target");
+  if (source && !target) return invalid("--source requires --target");
+  if (split && flag(args, "--db") && target) return invalid("choose --db or --target");
+  try {
+    if (source && target && overlapsDatabase(physicalPath(target), realpathSync(source)))
+      return invalid("target overlaps source or SQLite sidecars");
+    const run = (path?: string) => verifyArchive(args, split, path, output, transport);
+    const result = split && source && target ? await withSourceSnapshot(source, run) : await run(source);
+    return done(result);
+  } catch (error) {
+    return invalid(`verification failed: ${String(error)}`);
+  }
+}
+
+async function verifyArchive(args: string[], split: boolean, sourceFlag?: string, output?: string,
+  transport?: YahooCaptureTransport): Promise<VerifyResult> {
   let dbFlag = flag(args, "--db") ?? flag(args, "--target");
-  const sourceFlag = flag(args, "--source");
   let baselineBytes = args.includes("--baseline-bytes") ? Number(flag(args, "--baseline-bytes")) : null;
-  let imported: Record<string, unknown> | undefined;
+  let imported: ImportReport | undefined;
   if (sourceFlag) {
-    const targetFlag = flag(args, "--target");
-    if (!targetFlag) return { exitCode: 1, results: { live: "unverified" }, gaps: ["--source requires --target"] };
+    const targetFlag = flag(args, "--target")!;
     try {
       baselineBytes = statSync(sourceFlag).size;
-      imported = await importV5(sourceFlag, targetFlag, false) as unknown as Record<string, unknown>;
-      dbFlag = targetFlag;
+      imported = await importV5(sourceFlag, targetFlag, false);
+      dbFlag = join(resolve(targetFlag), basename(sourceFlag));
     } catch (error) {
       return {
         exitCode: 1,
@@ -221,7 +239,7 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
   }
   if (args.includes("--live") && !args.includes("--packed") && !sourceFlag && !flag(args, "--db") &&
       (!dbFlag || !existsSync(dbFlag) || (statSync(dbFlag).isDirectory() && !readdirSync(dbFlag).length))) {
-    return done(await verifyMarkets(args, transport));
+    return verifyMarkets(args, transport);
   }
   let dbPath = dbFlag;
   if (dbFlag && statSync(dbFlag, { throwIfNoEntry: false })?.isDirectory()) {
@@ -236,19 +254,30 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
   if (!statSync(dbPath, { throwIfNoEntry: false })?.isFile()) {
     return { exitCode: 1, results: { live }, gaps: [`missing database: ${dbPath}`] };
   }
+  const maxBytes = args.includes("--live") ? null : Number(flag(args, "--max-bytes")) || null;
+  const maxTotal = Number(flag(args, "--max-total-bytes")) || null;
+  const strictSize = split || maxBytes != null || maxTotal != null;
+  if (output && overlapsDatabase(output, realpathSync(dbPath))) throw new Error("output overlaps SQLite files");
+  if (strictSize) dbPath = checkedDatabase(dbPath);
   const raw = new DatabaseSync(dbPath, { readOnly: true });
   const conn = { db: raw, path: dbPath, close: () => raw.close() };
-  const tables = new Set(conn.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row: any) => String(row.name)));
-  const required = ["yahoo_runs", "yahoo_captures", "yahoo_capture_refs", "yahoo_objects", "yahoo_inputs"];
-  const missingTables = required.filter((name) => !tables.has(name));
-  const results: Record<string, unknown> = { live, ...(imported ? { imported } : {}) };
-  const gaps: string[] = [];
-  if (missingTables.length) {
-    gaps.push(`missing tables: ${missingTables.join(", ")}`);
-    conn.close();
-    return { exitCode: 1, results, gaps };
-  }
   try {
+    if (split && sourceFlag) raw.prepare("ATTACH DATABASE ? AS original").run(sourceFlag);
+    if (strictSize) {
+      raw.exec("BEGIN");
+      const size = lstatSync(dbPath + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+      const page = Number(raw.prepare("PRAGMA main.page_size").get()?.page_size);
+      if (size && (size < 32 || (size - 32) % (page + 24) !== 0)) throw new Error("truncated target WAL");
+    }
+    const tables = new Set(conn.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row: any) => String(row.name)));
+    const required = ["yahoo_runs", "yahoo_captures", "yahoo_capture_refs", "yahoo_objects", "yahoo_inputs"];
+    const missingTables = required.filter((name) => !tables.has(name));
+    const results: Record<string, unknown> = { live, ...(imported ? { imported } : {}) };
+    const gaps: string[] = [];
+    if (missingTables.length) {
+      gaps.push(`missing tables: ${missingTables.join(", ")}`);
+      return { exitCode: 1, results, gaps };
+    }
     const runs = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_runs").get() as any).c);
     const captures = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_captures").get() as any).c);
     const objects = Number((conn.db.prepare("SELECT COUNT(*) c FROM yahoo_objects").get() as any).c);
@@ -279,11 +308,16 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     let storedBytes = 0;
     let missingFiles = 0;
     let corruptObjects = 0;
+    const verifiedRoots = new Set<string>();
     const empty = new Set<string>();
     const leafCounts = new Map<string, number>();
     for (const row of objectRows) {
       try {
         const root = String(row.root_path);
+        if (split && !verifiedRoots.has(root)) {
+          assertObjectOwner(raw, root);
+          verifiedRoots.add(root);
+        }
         const digest = String(row.digest);
         const stat = lstatSync(objectPath(root, digest), { throwIfNoEntry: false });
         if (!stat) {
@@ -330,17 +364,26 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
        )`
     ).get() as any).c);
     const dbBytes = statSync(dbPath).size;
-    const walBytes = existsSync(dbPath + "-wal") ? statSync(dbPath + "-wal").size : 0;
-    const totalBytes = dbBytes + walBytes + storedBytes;
-    const maxBytes = args.includes("--live") || flag(args, "--max-bytes") == null ? null : Number(flag(args, "--max-bytes"));
-    const oversize = (maxBytes != null && Number.isFinite(maxBytes) && totalBytes > maxBytes) ||
-      (baselineBytes != null && Number.isFinite(baselineBytes) && totalBytes > Math.floor(baselineBytes * 0.25));
-    results.archive = !runs || !captures || missingCaptureRefs || invalidReceipts || mismatchedRefs || repeated || missingRefs ||
+    const walBytes = statSync(dbPath + "-wal", { throwIfNoEntry: false })?.size ?? 0;
+    const objectBytes = strictSize && (missingFiles || corruptObjects) ? null : storedBytes;
+    const totalBytes = objectBytes == null ? null : dbBytes + walBytes + objectBytes;
+    const { warehouseBytes, stagingBytes, error } = warehouseUsage(dbPath + "-warehouse");
+    const combined = totalBytes == null || warehouseBytes == null ? null : totalBytes + warehouseBytes;
+    const capacity = capacityChecks(Number.isSafeInteger(totalBytes) ? totalBytes : null,
+      Number.isSafeInteger(combined) ? combined : null, maxBytes, maxTotal, error);
+    const limitFailed = capacity.required && capacity.status !== "complete";
+    const ratioFailed = baselineBytes != null && totalBytes != null && totalBytes > Math.floor(baselineBytes * 0.25);
+    const changedCaptures = split && imported && (imported.captures !== captures || imported.leaves !== leaves ||
+      (captures > 0 && !matchingCaptures(raw)));
+    const archive = !runs || !captures || changedCaptures || missingCaptureRefs || invalidReceipts || mismatchedRefs || repeated || missingRefs ||
       missingCaptureMetadata || missingFiles || corruptObjects || leafMismatch ? "failed" : "complete";
+    results.archive = archive;
     results.mismatchedRefs = mismatchedRefs;
     results.invalidReceipts = invalidReceipts;
     results.baselineBytes = baselineBytes;
-    results.space = oversize ? "failed" : baselineBytes == null ? "unverified" : "complete";
+    // Keep the original space verdict visible. Only the default policy gates on 25%.
+    results.space = limitFailed || ratioFailed ? "failed" :
+      baselineBytes == null || totalBytes == null ? "unverified" : "complete";
     results.captures = String(captures);
     results.objects = String(objects);
     results.refs = String(refs);
@@ -354,15 +397,14 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     results.evidenceOnly = evidenceOnly;
     results.leaves = leaves;
     results.rankComplete = repeated === 0 && verifyRanks(conn.db);
-    const warehouseBytes = directoryBytes(dbPath + "-warehouse");
-    const stagingBytes = directoryBytes(join(dbPath + "-warehouse", ".staging"));
     results.storedBytes = totalBytes;
     results.dbBytes = dbBytes;
     results.walBytes = walBytes;
-    results.objectBytes = storedBytes;
+    results.objectBytes = objectBytes;
     results.warehouseBytes = warehouseBytes;
     results.stagingBytes = stagingBytes;
-    results.totalWithWarehouseBytes = totalBytes + warehouseBytes;
+    results.totalWithWarehouseBytes = combined;
+    if (changedCaptures) gaps.push("source capture metadata or archive totals changed");
     if (!runs) gaps.push("no yahoo runs");
     if (!captures) gaps.push("no Yahoo captures");
     if (missingCaptureRefs) gaps.push(`missing capture refs: ${missingCaptureRefs}`);
@@ -373,7 +415,15 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
     if (corruptObjects) gaps.push(`corrupt object files: ${corruptObjects}`);
     if (leafMismatch) gaps.push(`leaf count mismatches: ${leafMismatch}`);
     if (repeated) gaps.push(`repeated capture keys with conflicting snapshots: ${repeated}`);
-    if (oversize) gaps.push(`archive bytes exceed limit: ${totalBytes}`);
+    if (ratioFailed && !split) gaps.push(`archive bytes exceed limit: ${totalBytes}`);
+    const checks = split ? storageChecks(raw, imported?.captures, { archive, objects, objectBytes, leaves }, gaps) : null;
+    for (const limit of [capacity.archive, capacity.total]) {
+      if (limit.required && limit.status !== "complete") gaps.push(`${limit.baseline}: ${limit.reason}`);
+    }
+    if (checks) {
+      results.spacePolicy = "split";
+      results.storage = { ...checks, capacity };
+    }
     results.projectedBars = "unverified";
     if (results.archive === "complete" && tables.has("yahoo_projection_receipts") &&
         conn.db.prepare("SELECT 1 FROM pragma_table_info('daily_bars') WHERE name='yahoo_observed_at_ms'").get()) {
@@ -386,6 +436,8 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
         gaps.push(`projection: ${String(error)}`);
       }
     }
+    // Packed replay takes its own SQLite snapshot with VACUUM INTO.
+    if (strictSize) raw.exec("COMMIT");
     if (args.includes("--packed")) {
       if (!runs || results.archive !== "complete") {
         results.packed = "unverified";
@@ -410,9 +462,10 @@ export async function verifyV6(args: string[], transport?: YahooCaptureTransport
       gaps.push(...controls.gaps);
       liveExit = controls.exitCode;
     }
-    const failed = results.archive === "failed" || results.projectedBars === "failed" || oversize;
+    const failed = results.archive === "failed" || results.projectedBars === "failed" || limitFailed ||
+      (!split && ratioFailed) || checks?.fidelity.status === "failed";
     const exitCode = failed || results.packed === "failed" ? 1 : liveExit;
-    return done({ exitCode, results, gaps });
+    return { exitCode, results, gaps };
   } finally {
     conn.close();
   }

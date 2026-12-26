@@ -195,6 +195,14 @@ node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-
 
 导入验收以源库主文件大小核对 25% 存储目标。使用 `--db` 验收时通过 `--baseline-bytes` 传入原始大小，未提供基准则空间结果为未验证。验收器核对捕获和对象的关联，并按写入回执和观测时间比对日线与分钟线收盘价。`--packed` 额外通过本地 npm 包启动 stdio 回放。单独执行 `--live` 只核对三个市场的对照请求，不能证明目录全覆盖。
 
+若要分项离线验收，使用 `--space-policy split`，不能同时传入 `--baseline-bytes` 或 `--live`。以下限额仅作示例。
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./split-import --space-policy split --max-bytes 150000000 --max-total-bytes 500000000
+```
+
+查看 `results.storage` 的三项结果。`fidelity` 要求归档完整，有源快照时还要核对业务列、行值和重复次数。无源快照时业务保真标为未验证。`compression` 用导入后的 Yahoo 表和索引页加去重压缩对象字节，除以原 Yahoo 表及索引页字节。这个诊断比例和原 `space` 结果均不决定分项模式的退出码。`capacity` 执行已配置的容量限制。`--max-bytes` 覆盖主库、WAL 和对象，`--max-total-bytes` 另含分析仓库，暂存区只计一次。无法测量或超过指定限额均失败，未设置的限额显示为未配置。
+
 ### 模板目录与历史回填
 
 升级已有数据库先运行 `yahoo-stock-mcp db:migrate`。迁移 0006 新增模板与观测表。旧版 compact 将 Yahoo 的补充披露误作总营收。迁移仅把来源为 Yahoo、口径为 restated 的旧 Total Revenue 原值转存到同一行的 unverified_yahoo_revenue，清空该行的 value 并从标准查询隐藏。重新同步可取期间后，标准查询恢复显示已验证值。旧版 reported、unknown 和其他来源不受影响，历史原始归档不变。
