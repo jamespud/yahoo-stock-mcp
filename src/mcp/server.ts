@@ -199,7 +199,7 @@ server.tool(
 
 server.tool(
   "get_options",
-  "Get the latest options chain snapshot for a stock (from Yahoo).",
+  "Get stored Yahoo options. By default include expirations on or after today (UTC). Pass an expiration to read a specific date, including stored history.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     expiration: isoDateSchema.optional().describe("Expiration date YYYY-MM-DD"),

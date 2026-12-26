@@ -235,11 +235,11 @@ test("option replacement removes disappeared contracts and respects a migrated e
   const first = await chain([10, 12], firstTime);
   assert.equal((await chain([10], laterTime)).exitCode, 0);
   assert.equal((await project(db, first.id, "symbol:AAPL")).status, "complete");
-  assert.equal((await getOptions("AAPL"))?.legs.length, 1);
+  assert.equal((await getOptions("AAPL", "2026-12-25"))?.legs.length, 1);
   // Existing databases can retain the watermark of a pre-upgrade empty snapshot.
   db.exec("DELETE FROM options; UPDATE instruments SET yahoo_options_snapshot_ms=1900000000000");
   await project(db, first.id, "symbol:AAPL");
-  assert.deepEqual((await getOptions("AAPL"))?.legs, []);
+  assert.deepEqual((await getOptions("AAPL", "2026-12-25"))?.legs, []);
 });
 
 test("cached primary Investing profile survives resumed Yahoo success", async t => {
@@ -412,4 +412,23 @@ test("a rejected stock aggregate reuses the persisted provider receipt on resume
     () => execute({resume: row.run_id}, {transport: rejected}));
   assert.equal(result.exitCode, 0);
   assert.equal(db.prepare("SELECT full_synced FROM sync_state").get().full_synced, 1);
+});
+
+test("default option reads hide expired legs and dates but keep today's contracts and explicit history", async t => {
+  const db = await sandbox(t);
+  const insert = db.prepare(`INSERT INTO options(instrument_id,contract_symbol,expiration,option_type,strike)
+    VALUES(1,?,?,'CALL','100')`);
+  const today = new Date().toISOString().slice(0, 10);
+  insert.run("OLD", "2000-01-21");
+  const expiredOnly = await getOptions("AAPL");
+  assert.deepEqual(expiredOnly?.legs, []);
+  assert.deepEqual(expiredOnly?.expirations, []);
+  insert.run("TODAY", today);
+  insert.run("LATER", "2099-12-18");
+  const current = await getOptions("AAPL");
+  assert.deepEqual(current?.legs.map(row => row.contract_symbol), ["TODAY", "LATER"]);
+  assert.deepEqual(current?.expirations.map(date => date.toISOString().slice(0, 10)), [today, "2099-12-18"]);
+  const historical = await getOptions("AAPL", "2000-01-21");
+  assert.deepEqual(historical?.legs.map(row => row.contract_symbol), ["OLD"]);
+  assert.deepEqual((await getOptions("AAPL", "2099-12-18"))?.legs.map(row => row.contract_symbol), ["LATER"]);
 });

@@ -298,7 +298,7 @@ SQLite 的 DDL 是事务性的：迁移要么整体生效，要么完全不生�
 - 增量同步：会围绕 `sync_state.last_bar_date` 重拉一小段近期日 K 并幂等 upsert，用于刷新盘中未收盘 K 线和数据源后续修正；同时刷新行情、比率、预测、新闻、期权快照与数据清单。
 - 分钟线：`--intraday <1m|5m|15m|30m|60m>` 拉取最近 7 天分钟 K 到 `intraday_bars`（幂等 upsert）。
 - 首次运行 `sync --sectors` 或 `sync_sectors` 时，空板块列表会初始化为 11 个 GICS 板块 ETF 和基准 SPY。已有配置会保留。可用 `get_sector_performance` 查询排名。
-- 期权行情：`get_options` 读取同步入库的快照；`get_option_quote` 每次直接从 Yahoo 按需拉取最新报价（含标的现价、可选到期日、行权价、方向过滤），无需先执行同步。
+- `get_options` 默认读取 UTC 当天及以后到期的已入库合约。传入 `expiration`（`YYYY-MM-DD`）可查询指定到期日，包括已保存的历史合约。若库中合约均已到期，默认返回空列表。`get_option_quote` 每次直接从 Yahoo 按需拉取最新报价（含标的现价、可选到期日、行权价、方向过滤），无需先执行同步。
 - 新闻采用规范化存储：共享文章元数据写入 `news_articles`，标的关联写入 `instrument_news`；同一篇 Yahoo 文章可以同时关联多个已同步标的，而不会重复保存文章内容。
 - Yahoo 历史分红只有在数据源同时提供分红金额和除息日时才写入；缺失日期不会用本机当前日期补造。
 - 所有写入均为幂等 upsert（`INSERT ... ON DUPLICATE KEY UPDATE`），可重复执行。
