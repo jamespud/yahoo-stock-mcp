@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+from collections import Counter
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from functools import lru_cache
@@ -175,6 +176,20 @@ def _in_window(query: dict, timestamp_ms: int) -> bool:
     return True
 
 
+def _regular_periods(meta: dict) -> set[tuple[int, int]]:
+    periods = meta.get("tradingPeriods")
+    if isinstance(periods, dict):
+        periods = periods.get("regular")
+    current = meta.get("currentTradingPeriod")
+    candidates = [current.get("regular")] if isinstance(current, dict) else []
+    if isinstance(periods, list):
+        for group in periods:
+            candidates.extend(group if isinstance(group, list) else [group])
+    return {(p["start"] * 1000, p["end"] * 1000) for p in candidates
+            if isinstance(p, dict) and type(p.get("start")) is int and type(p.get("end")) is int
+            and p["start"] < p["end"]}
+
+
 def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
     chart = body.get("chart") or {}
     results = chart.get("result")
@@ -217,12 +232,19 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
                    "30m": 1_800_000, "60m": 3_600_000, "90m": 5_400_000, "1h": 3_600_000}.get(interval, 0)
     if not daily and not duration_ms:
         return []
+    periods = _regular_periods(meta) if not daily else set()
+    occurrences = Counter(map(_timestamp, timestamps)) if not daily else {}
+
     def point(values, index):
         return _finite(values[index]) if isinstance(values, list) and index < len(values) else None
 
     for index, raw_ts in enumerate(timestamps):
         ts_ms = _timestamp(raw_ts)
         if ts_ms is None or not _in_window(query, ts_ms):
+            continue
+        # Yahoo sometimes appends a quote at the closing instant. It does
+        # not start a new regular bar unless another session opens there.
+        if any(b == ts_ms for _, b in periods) and not any(a <= ts_ms < b for a, b in periods):
             continue
         # Nulls are provider gaps. Malformed cells invalidate the capture,
         # including any earlier rows that would otherwise appear complete.
@@ -285,7 +307,15 @@ def _extract_chart(capture: dict[str, Any], body: dict[str, Any]) -> list[dict[s
             "sourceVersion": "yahoo-archive-v6",
         }
         if not daily:
-            row["regularSession"] = True
+            row.update(
+                regularSession=True, exchange=exchange, currency=meta.get("currency") or None,
+                runId=capture.get("run_id"), captureId=capture.get("capture_id"),
+                comparisonEligible=bool(
+                    verified and volume is not None and meta.get("currency") and occurrences[ts_ms] == 1
+                    and _in_window(query, ts_ms + duration_ms - 1)
+                    and any(a <= ts_ms and ts_ms + duration_ms <= b for a, b in periods)
+                ),
+            )
         records.append(_record(dataset, market, row["period"], f"{symbol}:{ts_ms}", row))
     return records
 
@@ -872,7 +902,7 @@ def _replay_legacy(conn: sqlite3.Connection, parent: dict, extracted: list[dict]
         }.issubset(fields):
             rebuild.add(dataset)
         # Older intraday partitions can contain both regular and extended captures.
-        if dataset == "intraday" and "regularSession" not in fields:
+        if dataset == "intraday" and not {"regularSession", "comparisonEligible"}.issubset(fields):
             rebuild.add(dataset)
         if dataset in {"daily", "intraday"} and "verified" not in fields and (
             dataset == "intraday" or "close_ms" in fields or "adjustment" in fields
