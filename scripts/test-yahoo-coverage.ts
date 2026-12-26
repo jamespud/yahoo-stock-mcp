@@ -126,6 +126,17 @@ test("last HTTP survives later DNS failures without changing archive status", as
   assert.equal(first.category, "network");
 });
 
+test("oversized response headers are distinguishable from a lost connection", async () => {
+  const transport = new YahooCaptureTransport({
+    maxRetries: 0,
+    fetcher: async () => { throw new TypeError(marker, { cause: { code: "UND_ERR_HEADERS_OVERFLOW" } }); },
+  });
+  const report = await checkTemplates(layoutsOnly, transport);
+  assert.equal(report.diagnostics[0].causeCode, "UND_ERR_HEADERS_OVERFLOW");
+  assert.equal(report.diagnostics[0].lastHttpStatus, null);
+  assert.doesNotMatch(JSON.stringify(report), /UNTRUSTED/);
+});
+
 test("body read failure retains HTTP 200 and only the known socket code", async () => {
   const transport = new YahooCaptureTransport({
     maxRetries: 0,
