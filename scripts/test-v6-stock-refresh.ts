@@ -217,6 +217,8 @@ test("projected intraday bars work with bounded reads and local Quant sessions",
   assert.equal(db.prepare("SELECT count(*) n FROM intraday_bars").get().n, 1);
   const bars = await getIntradayBars("AAPL", "5m", "2024-01-02", "2024-01-02");
   assert.equal(bars?.bars.length, 1);
+  assert.equal(bars?.bars[0].qualityStatus, "unconfirmed");
+  assert.equal(bars?.qualityGapCount, 0);
   const snapshot = await localSnapshot({ symbol: "AAPL", timeframe: "5m", publication_delay_seconds: 0,
     calendar_version: "test", sessions: [{ date: "2024-01-02", open: "2024-01-02T14:30:00Z", close: "2024-01-02T21:00:00Z" }] });
   assert.equal(snapshot.bars[0].start_time, "2024-01-02T14:30:00.000Z");

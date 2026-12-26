@@ -580,13 +580,30 @@ export async function getIntradayBars(
   const params: any[] = [inst.id, interval];
   if (from) { cond.push("ts >= ?"); params.push(from + " 00:00:00"); }
   if (to) { cond.push("ts <= ?"); params.push(to + " 23:59:59"); }
+  const quality = interval === "5m" ? `,
+       coalesce(e.status,'unconfirmed') AS qualityStatus, e.checked_ms AS qualityEffectiveAt,
+       b.yahoo_observed_at_ms AS observedAt` : "";
+  const join = interval === "5m" ? `LEFT JOIN yahoo_intraday_evidence e
+       ON e.instrument_id=b.instrument_id AND e.bar_interval=b.bar_interval AND e.ts=b.ts
+          AND b.source='yahoo' AND e.observed_ms=b.yahoo_observed_at_ms` : "";
   const rows = await query<any[]>(
-    `SELECT ts, bar_interval, open, high, low, close, volume, source
-     FROM intraday_bars WHERE ${cond.join(" AND ")}
-     ORDER BY ts ${order === "desc" ? "DESC" : "ASC"} LIMIT ${Math.max(1, Math.min(limit, 20000))}`,
+    `SELECT b.ts, b.bar_interval, open, high, low, close, volume, source ${quality}
+     FROM intraday_bars b ${join} WHERE ${cond.map(c => "b." + c).join(" AND ")}
+     ORDER BY b.ts ${order === "desc" ? "DESC" : "ASC"} LIMIT ${Math.max(1, Math.min(limit, 20000))}`,
     params
   );
-  return { symbol: inst.symbol, interval, bars: order === "desc" ? rows.reverse() : rows };
+  const gaps = interval === "1m" || interval === "5m" ? await query<any[]>(
+    `SELECT ts, status AS qualityStatus, checked_ms AS qualityEffectiveAt, differences,
+       observed_ms AS observedAt, run_id AS runId, capture_id AS captureId, count(*) OVER () AS total
+     FROM yahoo_intraday_evidence WHERE ${cond.join(" AND ")} AND status IN ('disputed','conflict')
+     ORDER BY ts ${order === "desc" ? "DESC" : "ASC"} LIMIT 20`, params
+  ) : [];
+  const qualityGapCount = gaps[0]?.total ?? 0;
+  return {
+    symbol: inst.symbol, interval, bars: order === "desc" ? rows.reverse() : rows,
+    qualityGapCount, qualityGapsTruncated: qualityGapCount > gaps.length,
+    qualityGaps: gaps.map(({ total, differences, ...gap }) => ({ ...gap, differenceFields: differences?.split(",") ?? [] })),
+  };
 }
 
 // ── sector queries ─────────────────────────────────────────────

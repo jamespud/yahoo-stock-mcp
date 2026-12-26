@@ -6,7 +6,8 @@ import { probe } from "../src/services/yahoo-command.js";
 import { versionPrefix } from "../src/services/yahoo-partitions.js";
 import { importV5 } from "../src/storage/yahoo-import.js";
 import { assertCaptureReference, objectPath, readBody, readVerifiedObject } from "../src/storage/yahoo-objects.js";
-import { isClosedDailyBar } from "../src/services/yahoo-validation.js";
+import { closingPrint, regularPeriods } from "../src/services/yahoo-intraday.js";
+import { chartWindowStatus, isClosedDailyBar } from "../src/services/yahoo-validation.js";
 
 export interface VerifyResult {
   exitCode: number;
@@ -111,6 +112,11 @@ async function verifyProjectedBars(db: DatabaseSync) {
   const intraday = db.prepare(`SELECT close,yahoo_observed_at_ms FROM intraday_bars
     WHERE instrument_id=? AND bar_interval=? AND ts=? AND source='yahoo'`);
   let checked = 0;
+  const withheld = db.prepare("SELECT 1 FROM sqlite_master WHERE name='yahoo_intraday_evidence'").get()
+    ? db.prepare(`SELECT 1 FROM yahoo_intraday_evidence e
+        JOIN yahoo_projection_receipts p USING(run_id,capture_id,instrument_id)
+        WHERE instrument_id=? AND bar_interval=? AND ts=? AND observed_ms>=? AND status IN ('disputed','conflict')`)
+    : null;
   const receipts = db.prepare(`SELECT c.id,c.run_id,c.query_json,c.fetched_at,p.instrument_id
     FROM yahoo_projection_receipts p JOIN yahoo_captures c ON c.run_id=p.run_id AND c.id=p.capture_id
     WHERE c.dataset='chart'`);
@@ -121,13 +127,19 @@ async function verifyProjectedBars(db: DatabaseSync) {
     const result = JSON.parse(body.toString("utf8")).chart.result[0];
     const observed = Date.parse(String(row.fetched_at));
     const isDaily = query.interval === "1d";
+    const periods = isDaily ? [] : regularPeriods(result.meta);
+    const validation = isDaily ? chartWindowStatus(result, query, String(row.fetched_at)) : null;
+    const skipped = validation && typeof validation === "object" ? validation.skipped : undefined;
     for (const [i, ts] of result.timestamp.entries()) {
       const close = result.indicators.quote[0].close[i];
       if (!Number.isSafeInteger(ts) || ts < Number(query.period1) || ts >= Number(query.period2) ||
           close == null || (isDaily && !isClosedDailyBar(result.meta, ts, String(row.fetched_at)))) continue;
       const iso = new Date(ts * 1000).toISOString();
+      const timestamp = iso.slice(0, 19).replace("T", " ");
       const bar = isDaily ? daily.get(row.instrument_id, iso.slice(0, 10))
-        : intraday.get(row.instrument_id, query.interval, iso.slice(0, 19).replace("T", " "));
+        : intraday.get(row.instrument_id, query.interval, timestamp);
+      if (!bar && (skipped?.has(i) || closingPrint(periods, ts) ||
+          (!isDaily && withheld?.get(row.instrument_id, query.interval, timestamp, observed)))) continue;
       if (bar && Number(bar.yahoo_observed_at_ms) > observed) continue;
       if (!bar || bar.yahoo_observed_at_ms !== observed || bar.close == null || Number(bar.close) !== close)
         throw new Error(`standard bar mismatch: ${id} at ${iso}`);
