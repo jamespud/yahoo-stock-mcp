@@ -397,7 +397,34 @@ function retryDelay(header: string | null, now: number, minimum: number): number
   return Number.isFinite(ms) ? Math.max(minimum, Math.ceil(ms)) : MIN_YAHOO_RETRY_MS;
 }
 
-class NetworkFailure extends Error {}
+// Opt-in, request-local telemetry. Never attach it to a durable Capture.
+export class YahooTransportDiagnostic {
+  phase: "fetch" | "http" | "redirect" | "body" = "fetch";
+  attempts = 0;
+  lastHttpStatus: number | null = null;
+  causeCode: string | null = null;
+  failure: "network" | "timeout" | "rate-limit" | null = null;
+  retryAfterMs: number | null = null;
+}
+
+const NETWORK_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT",
+  "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+  "CERT_HAS_EXPIRED", "ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT",
+]);
+
+class NetworkFailure extends Error {
+  readonly causeCode: string | null;
+
+  constructor(error: unknown, readonly timeout: boolean) {
+    super(timeout ? "Yahoo request timed out" : "Yahoo network request failed");
+    const e = error as { cause?: { code?: unknown }; code?: unknown } | null;
+    const code = e?.cause?.code ?? e?.code;
+    this.causeCode = typeof code === "string" && NETWORK_CODES.has(code) ? code : null;
+  }
+}
 
 // Also interrupt injected sleeps and the shared HTTP limiter while the actual
 // fetch receives the same cancellation signal.
@@ -441,7 +468,7 @@ export class YahooCaptureTransport {
     this.timeoutMs = options.timeoutMs ?? 30_000;
   }
 
-  private async rawFetch(url: string, init: RequestInit): Promise<{ response: Response; signal: AbortSignal }> {
+  private async rawFetch(url: string, init: RequestInit, diagnostic?: YahooTransportDiagnostic): Promise<{ response: Response; signal: AbortSignal }> {
     this.signal?.throwIfAborted();
     const host = new URL(url).hostname;
     // The shared limiter can outlive the lease. Wait before accepting
@@ -453,6 +480,11 @@ export class YahooCaptureTransport {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     const signal = this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
     this.requestsUsed++;
+    if (diagnostic) {
+      diagnostic.attempts++;
+      diagnostic.phase = "fetch";
+      diagnostic.causeCode = diagnostic.failure = null;
+    }
     let response: Response;
     try {
       const request: RequestInit = { ...init, signal, redirect: "manual" };
@@ -460,15 +492,21 @@ export class YahooCaptureTransport {
     } catch (error) {
       this.networkError(error);
     }
+    if (diagnostic) {
+      diagnostic.phase = "http";
+      diagnostic.lastHttpStatus = response.status;
+    }
     this.signal?.throwIfAborted();
     if (response.status === 429) {
       void response.body?.cancel().catch(() => {});
-      throw Object.assign(new Error("Yahoo HTTP 429"), {
-        host,
-        // Standalone callers get the server's delay. Scheduled requests
-        // (including probes) must always establish a positive cooldown.
-        retryAfterMs: retryDelay(response.headers.get("retry-after"), this.now(), this.beforeRequest ? MIN_YAHOO_RETRY_MS : 0),
-      });
+      // Standalone callers get the server's delay. Scheduled requests
+      // (including probes) must always establish a positive cooldown.
+      const retryAfterMs = retryDelay(response.headers.get("retry-after"), this.now(), this.beforeRequest ? MIN_YAHOO_RETRY_MS : 0);
+      if (diagnostic) {
+        diagnostic.failure = "rate-limit";
+        diagnostic.retryAfterMs = retryAfterMs;
+      }
+      throw Object.assign(new Error("Yahoo HTTP 429"), { host, retryAfterMs });
     }
     return { response, signal };
   }
@@ -477,8 +515,7 @@ export class YahooCaptureTransport {
     if (String(error instanceof Error ? error.message : error).includes("YAHOO_REQUEST_BUDGET_EXHAUSTED")) throw error;
     this.signal?.throwIfAborted();
     // Fetch and body errors can include a URL with a live crumb or proxy credentials.
-    throw new NetworkFailure(error instanceof Error && error.name === "TimeoutError"
-      ? "Yahoo request timed out" : "Yahoo network request failed");
+    throw new NetworkFailure(error, error instanceof Error && error.name === "TimeoutError");
   }
 
   private async readText(response: Response, signal: AbortSignal): Promise<string> {
@@ -550,7 +587,8 @@ export class YahooCaptureTransport {
     if (!this.crumb || this.now() >= this.crumbExpiresAt) await this.refreshAnonymousSession();
   }
 
-  async capture(task: YahooTask, wiring: { runId?: string; dynamic?: boolean } = {}): Promise<Capture> {
+  async capture(task: YahooTask, wiring: { runId?: string; dynamic?: boolean; diagnostic?: YahooTransportDiagnostic } = {}): Promise<Capture> {
+    const { diagnostic } = wiring;
     const spec = task.request;
     this.signal?.throwIfAborted();
     if (!spec.path.startsWith("/") || /[?#\\]/.test(spec.path) || !URL.canParse("https://" + spec.host + spec.path)) {
@@ -578,8 +616,9 @@ export class YahooCaptureTransport {
               ...(spec.body != null ? { "content-type": "application/json" } : {}),
             },
             body: spec.body != null ? JSON.stringify(spec.body) : undefined,
-          }));
+          }, diagnostic));
           if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          if (diagnostic) diagnostic.phase = "redirect";
           void response.body?.cancel().catch(() => {});
           const location = response.headers.get("location");
           if (!location || !URL.canParse(location, currentUrl)) throw new Error("invalid redirect location");
@@ -597,12 +636,20 @@ export class YahooCaptureTransport {
           continue;
         }
         if (response.status < 500) {
-          return await this.finishCapture(task, response, currentUrl, Boolean(wiring.dynamic ?? task.dynamic), signal);
+          if (diagnostic) diagnostic.phase = "body";
+          const capture = await this.finishCapture(task, response, currentUrl, Boolean(wiring.dynamic ?? task.dynamic), signal);
+          if (diagnostic) diagnostic.phase = "http";
+          return capture;
         }
         void response.body?.cancel().catch(() => {});
         lastError = new Error(`HTTP ${response.status}`);
       } catch (error) {
         if (!(error instanceof NetworkFailure)) throw error;
+        if (diagnostic) {
+          diagnostic.causeCode = error.causeCode;
+          diagnostic.failure = error.timeout || error.causeCode === "ETIMEDOUT" || error.causeCode?.endsWith("_TIMEOUT")
+            ? "timeout" : "network";
+        }
         lastError = error;
       }
       if (attempt < this.maxRetries) await this.backoff(250 * (attempt + 1));

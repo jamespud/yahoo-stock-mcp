@@ -19,6 +19,7 @@ function playback(fault: string) {
   const valuation = templates.find((f) => f.sourceUrl.includes("ValuationMeasuresToolbar"))!.sourceUrl;
   const scripts = templates
     .filter((f) => f.sourceUrl !== valuation)
+    .filter((f) => fault !== "omitted import" || !f.sourceUrl.includes("balanceSheet_B"))
     .map((f) => 'import("./' + f.sourceUrl.split("/").pop() + '")');
   files.set(
     root + "entry/app.hash.js",
@@ -30,16 +31,20 @@ function playback(fault: string) {
   return new YahooCaptureTransport({
     fetcher: async (raw) => {
       const url = new URL(raw);
+      if (fault === "page" && url.pathname.endsWith("/cash-flow/")) return new Response("<html/>");
       if (url.hostname === "finance.yahoo.com")
         return new Response('<script>import("' + root + 'entry/app.hash.js")</script>');
       if (url.hostname === "s.yimg.com") {
         const text = files.get(url.href)!;
+        if (fault === "asset" && url.pathname.includes("balanceSheet_B")) return new Response("invalid");
+        if (fault === "blocked" && url.pathname.includes("balanceSheet_B")) return new Response("", { status: 403 });
         return new Response(
           fault === "layout" && url.pathname.includes("balanceSheet_B")
             ? text.replace('key:"TotalAssets"', 'bad:"TotalAssets"')
             : text,
         );
       }
+      if (fault === "limited") return new Response("", { status: 429 });
       const symbol = url.pathname.split("/").pop();
       const sample = replay.samples.find((s: any) => s.symbol === symbol);
       const current = Number(url.searchParams.get("period2")) === day.getTime() / 1000;
@@ -56,6 +61,129 @@ function playback(fault: string) {
     },
   });
 }
+
+const daily = probePlan(new Date("2026-12-24T12:00:00Z"));
+const layoutsOnly = { ...daily, symbols: [] };
+const marker = "UNTRUSTED";
+for (const [mode, category, status, attempts] of [
+  ["timeout", "timeout", null, 3],
+  ["unknown", "network", null, 3],
+  ["redirect", "redirect", 302, 1],
+  ["unavailable", "http-503", 503, 3],
+  ["denied", "http-403", 403, 1],
+  ["limited", "rate-limit", 429, 1],
+  ["empty", "parse", 200, 1],
+] as const) {
+  test("canary classifies " + mode + " without disclosing errors or inventing drift", async () => {
+    const transport = new YahooCaptureTransport({
+      sleep: async () => {},
+      fetcher: async () => {
+        if (mode === "timeout") throw new DOMException(marker, "TimeoutError");
+        if (mode === "unknown") throw new Error(marker, { cause: { code: marker } });
+        if (mode === "redirect") return Response.redirect("https://invalid.example/?crumb=" + marker, 302);
+        return new Response(marker, { status: status!, headers: { "retry-after": "120" } });
+      },
+    });
+    const report = await checkTemplates(mode === "limited" ? daily : layoutsOnly, transport);
+    assert.ok(report.errors[0].includes(category));
+    assert.equal(report.missing, null);
+    assert.equal(report.missingMappings, null);
+    assert.doesNotMatch(JSON.stringify(report), /UNTRUSTED|HTTP 0|missing layout|semantics or coverage/);
+    const first = report.diagnostics[0];
+    assert.equal(first.resource, "financials");
+    assert.equal(first.category, category);
+    assert.equal(first.lastHttpStatus, status);
+    assert.equal(first.attempts, attempts);
+    assert.ok(first.elapsedMs >= 0);
+    assert.equal(first.causeCode, null);
+    if (mode === "limited") {
+      assert.equal(first.retryAfterMs, 120000);
+      assert.equal(transport.requestsUsed, 1);
+    }
+  });
+}
+
+test("last HTTP survives later DNS failures without changing archive status", async () => {
+  let calls = 0;
+  const transport = new YahooCaptureTransport({
+    sleep: async () => {},
+    fetcher: async () => {
+      if (calls++ % 3 === 0) return new Response("", { status: 503 });
+      throw new TypeError(marker, { cause: { code: "ENOTFOUND", hostname: marker } });
+    },
+  });
+  const { seriesTasks } = await import("../src/providers/yahoo-catalog.js");
+  const result = await transport.capture(seriesTasks("AAPL", ["shares_out"], day.getTime())[0]);
+  assert.equal(result.status, 0);
+  assert.equal(result.error, "Yahoo network request failed");
+  assert.doesNotMatch(JSON.stringify(result), /ENOTFOUND|UNTRUSTED/);
+  const report = await checkTemplates(layoutsOnly, transport);
+  assert.doesNotMatch(JSON.stringify(report), /UNTRUSTED/);
+  const first = report.diagnostics[0];
+  assert.equal(first.phase, "fetch");
+  assert.equal(first.causeCode, "ENOTFOUND");
+  assert.equal(first.lastHttpStatus, 503);
+  assert.equal(first.category, "network");
+});
+
+test("body read failure retains HTTP 200 and only the known socket code", async () => {
+  const transport = new YahooCaptureTransport({
+    maxRetries: 0,
+    fetcher: async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error(marker, { cause: { code: "UND_ERR_SOCKET" } })); },
+    })),
+  });
+  const report = await checkTemplates(layoutsOnly, transport);
+  assert.equal(report.missing, null);
+  assert.doesNotMatch(JSON.stringify(report), /UNTRUSTED/);
+  const first = report.diagnostics[0];
+  assert.equal(first.phase, "body");
+  assert.equal(first.causeCode, "UND_ERR_SOCKET");
+  assert.equal(first.lastHttpStatus, 200);
+});
+
+for (const fault of ["page", "asset", "blocked", "omitted import"]) {
+  test("partial layout coverage preserves independent series probes: " + fault, async () => {
+    const report = await checkTemplates({ ...daily, day }, playback(fault));
+    assert.ok(report.keys > 0);
+    assert.equal(report.missing, null);
+    assert.equal(report.missingMappings, null);
+    assert.equal(report.symbols.AAPL.valued, 6);
+    assert.ok(report.errors.length);
+    assert.equal(report.checks.semantics, "unknown");
+    assert.equal(report.checks.series, "pass");
+    assert.equal(report.checks.fetch, fault === "blocked" ? "fail" : "pass");
+    if (fault !== "blocked") assert.equal(report.checks.parse, "fail");
+  });
+}
+
+test("deadline ends all probes without leaking the abort reason", async () => {
+  const transport = new YahooCaptureTransport({ fetcher: async () => new Response("") });
+  transport.signal = AbortSignal.abort(new Error(marker));
+  const report = await checkTemplates(daily, transport);
+  assert.equal(report.errors.length, 1);
+  assert.equal(report.diagnostics[0].category, "aborted");
+  assert.equal(report.diagnostics[0].attempts, 0);
+  assert.equal(report.checks.series, "unknown");
+  assert.doesNotMatch(JSON.stringify(report), /UNTRUSTED/);
+});
+
+test("a series 429 stops all probes without invalidating completed template coverage", async () => {
+  const report = await checkTemplates(daily, playback("limited"));
+  assert.equal(report.missing, 0);
+  assert.equal(report.missingMappings, 0);
+  assert.equal(report.errors.length, 1);
+  assert.equal(report.diagnostics[0].resource, "timeseries");
+  assert.equal(report.diagnostics[0].category, "rate-limit");
+  assert.equal(report.checks.series, "fail");
+});
+
+test("a lost mapping on a parsed layout still hard-fails semantic checks", async () => {
+  const report = await checkTemplates(layoutsOnly, playback("layout"));
+  assert.ok(report.missingMappings && report.missingMappings > 0);
+  assert.equal(report.checks.semantics, "fail");
+  assert.ok(report.errors.some(error => error.includes("missing layout mappings")));
+});
 
 test("monthly controls accept the reference corpus including JPM's absent EBITDA", async () => {
   const result = await checkTemplates(probePlan(day), playback(""));
