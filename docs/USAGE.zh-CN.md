@@ -139,7 +139,9 @@ yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
 yahoo-stock-mcp sync --resume <runId> --max-requests 8
 ```
 
-两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。`recheck` 显示未解决窗口和各周期修订数，包含原争议窗口外可比行情的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
+两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。目标计数只描述原有争议窗口。`recheck.revisions` 按周期统计已提交为证据的修订，`recheck.deferredRevisions` 统计可比但暂缓发布的变化。两者都包含目标窗口外的变化。复核成功时也可能存在暂缓发布的变化。
+
+修订分页包含两类变化。`published: false` 的行附带原因 `reason` 和前后抓取引用。没有原生 5m 对照的分钟不带 `windowStartMs`。升级前已完成的任务保留原始记录，仅包含当时已提交的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
 
 日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
 

@@ -547,7 +547,7 @@ server.tool(
 
 server.tool(
   "get_yahoo_coverage",
-  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed paired rechecks, pass runId and view=revisions to page the changed native bars.",
+  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed rechecks, pass runId and view=revisions to page native changes. Check published and reason for changes held back from publication.",
   {
     view: z.enum(["coverage", "revisions"]).optional(),
     runId: z.string().optional(),
