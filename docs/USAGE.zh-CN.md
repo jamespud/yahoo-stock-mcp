@@ -111,7 +111,7 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 
 `sync_stock` 按已解析的标的身份投影 Yahoo 归档，然后独立刷新 Investing。只有 Yahoo 采集、标准投影和 Investing 都成功，才会更新全量同步成功时间。暂停时把返回的 `resumeId` 传给 `sync_yahoo.resume`。从 `get_yahoo_analytics` 直接启动的构建可以在两次调用之间继续运行，恢复时沿用原 `inputId`，并将返回的作业 `id` 作为 `jobId`。已经提交的作业即使移除可选运行环境也能查询原结果。
 
-已有 v6 库先执行 `db:migrate` 应用到 0033。归档未变化时，CLI 可离线重试失败的本地投影。报价、K 线与期权写入按观测时间排序，避免重放旧响应覆盖较新的数据。迁移前的 K 线和期权不推算观测时间。0032 会把 Yahoo 分钟线时间统一为 UTC 秒级格式，使区间查询可读。相同时刻已有标准格式的行时保留该行。
+已有 v6 库先执行 `db:migrate` 应用到 0034。归档未变化时，CLI 可离线重试失败的本地投影。报价、K 线与期权写入按观测时间排序，避免重放旧响应覆盖较新的数据。迁移前的 K 线和期权不推算观测时间。0032 会把 Yahoo 分钟线时间统一为 UTC 秒级格式，使区间查询可读。相同时刻已有标准格式的行时保留该行。
 
 0033 让新建的纯报价任务共享相同版本的冻结字段目录，并省去财报探测计划。历史任务仍可通过各自的 `runId` 查询字段。同步状态和完成记录一起提交。如果本地提交失败，恢复时复用已保存的 Investing 结果。
 
@@ -124,6 +124,10 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 `get_financials` 按完整报表期间返回。字段或质量记录各自超过 5,000 条时，会通过 `truncated` 和 `truncationReasons` 提示截断。可指定报表类型和周期缩小范围。营收检查在采集结束后使用已验证的报价类型，ETF 缺少公司营收时可报告数据受限。
 
 标准分钟线、指标和新建分析版本使用常规交易时段，扩展时段响应保留在归档中。若旧版 v6 已混入盘前盘后行情，请在 Yahoo 仍提供对应时间窗口时按受影响的周期重新同步。刷新只替换窗口内能通过写入记录确认来自扩展时段的行情，保留来源不明的记录。
+
+0034 开始记录 Yahoo 原始 1m 和 5m 的最新校验证据。已有行情需重新同步相应周期才有证据。两种周期均可用时，同一标的、交易所和币种的 5m 与五根连续、完整、已收盘的常规 1m 对照。价格按单精度比较，成交量精确求和。收盘瞬间的附加报价只保留在归档中。校验不额外发起请求。
+
+`get_intraday_bars` 将一致的 5m 标为 `consistent`，证据不足标为 `unconfirmed`。同源一致性无法证明交易所真值。若有分歧，同步返回 `limited`，标准行情和指标排除争议值。查询返回日期范围内的 `qualityGapCount` 和最多 20 个 `qualityGaps`，指标返回警告。再次同步受影响的周期后会复核，恢复时保留 Yahoo 原始行情和观测时间。
 
 日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
 
@@ -156,9 +160,12 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <可选续跑ID>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
 ```
 
 开启 `requireLatest` 后，若请求代次落后或仍有待发布数据，查询会返回 `state: "not_ready"` 和空结果。即使尚未冻结输入，已提交且未被发布代覆盖的相关采集也会计入 `pendingCommits`。其他市场的同一财报出现冲突时，已发布且仍被视为可信的受影响记录也会计入待处理数。关闭该选项可继续读取固定旧代。按 `asOfMs` 查询成员时，先选取当时可见的最新成员版本，再检查有效期。
+
+`intraday` 默认视图 `observations` 保留历次观测，直接相加会重复计算成交量。统计行情时用 `view: "bars"`，再按周期分别汇总。每个市场、标的、周期和起始时刻只选截止 `asOfMs` 可见的最新合格观测，同刻冲突报错。先选取版本并排除已知分歧，再计数和分页。`requireCorroboration: true` 还会排除缺少完整对照的 5m。分析只使用该代中当时可见的证据。旧分区缺少时段信息时需新建分析版本。升级或更换视图后从第一页重新查询。
 
 重复使用已提交的 `--job-id` 会直接返回原结果，无需启动 Python。新作业可在中断后续跑。
 
