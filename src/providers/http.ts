@@ -20,23 +20,27 @@ export function redactUrlForError(raw: string): string {
 }
 
 /**
- * Process-wide reservation-based rate limiter.
- *
- * Each waiter atomically reserves the next send slot before yielding, so concurrent callers cannot
- * observe the same timestamp and wake together. The limiter spaces request starts; it does not hold
- * a lock while the network request is in flight.
+ * Queue only the release of each caller. Network requests can still overlap.
+ * After an event loop stall, space the next release from the actual wake-up
+ * instead of letting several expired reservations fire together.
  */
 export class RateLimiter {
+  private tail = Promise.resolve();
   private nextAt = 0;
 
-  constructor(private intervalMs: number) {}
+  constructor(private readonly intervalMs: number) {}
 
-  async wait(): Promise<void> {
-    const now = Date.now();
-    const scheduledAt = Math.max(now, this.nextAt);
-    this.nextAt = scheduledAt + Math.max(0, this.intervalMs);
-    const delay = scheduledAt - now;
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  wait(): Promise<void> {
+    if (this.intervalMs <= 0) return Promise.resolve();
+    this.tail = this.tail.then(async () => {
+      let remaining = this.nextAt - performance.now();
+      while (remaining > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, Math.ceil(remaining)));
+        remaining = this.nextAt - performance.now();
+      }
+      this.nextAt = performance.now() + this.intervalMs;
+    });
+    return this.tail;
   }
 }
 

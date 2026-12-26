@@ -395,6 +395,27 @@ assert.equal(redactUrlForError("not a url"), "not a url", "malformed display URL
   }
 }
 
+// When multiple slots pass during a stall, late callers must still be spaced.
+{
+  const limiter = new RateLimiter(25);
+  await limiter.wait();
+  const released: number[] = [];
+  const order: number[] = [];
+  const queued = [0, 1, 2].map(async i => {
+    await limiter.wait();
+    order.push(i);
+    released.push(performance.now());
+  });
+  // Simulate an event loop stall that spans the next two deadlines.
+  await Promise.resolve();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 65);
+  await Promise.all(queued);
+  assert.deepEqual(order, [0, 1, 2]);
+  for (let i = 1; i < released.length; i++) {
+    assert.ok(released[i] - released[i - 1] >= 23, "late requests bunched together after a stall");
+  }
+}
+
 // ── shouldOverride: the primary always wins, otherwise the later writer fills in ──
 
 // primary=yahoo: Yahoo overrides investing, investing must not override Yahoo
