@@ -20,6 +20,7 @@ type Evidence = {
   t: number;
   bar_interval: Interval;
   status: string;
+  eligible: number;
   ohlcv: string;
   exchange: string;
   currency: string;
@@ -41,7 +42,9 @@ type Revision = {
   interval: Interval;
   timestampMs: number;
   fields: string[];
-  windowStartMs: number;
+  windowStartMs?: number;
+  published: boolean;
+  reason?: string;
   verdict?: string;
   before: { runId: string; captureId: string; observedAt: number };
   after: { runId: string; captureId: string; observedAt: number };
@@ -55,7 +58,7 @@ type Calendar = {
 
 function evidence(db: DatabaseSync, id: number, ranges: Range[]) {
   const rows =
-    db.prepare(`SELECT unixepoch(ts) AS t,bar_interval,status,ohlcv,exchange,currency,observed_ms,run_id,capture_id
+    db.prepare(`SELECT unixepoch(ts) AS t,bar_interval,status,eligible,ohlcv,exchange,currency,observed_ms,run_id,capture_id
     FROM yahoo_intraday_evidence WHERE instrument_id=? AND ts>=datetime(?,'unixepoch')
     AND ts<datetime(?,'unixepoch') ORDER BY ts,bar_interval`);
   const minutes = new Map<number, Evidence>(),
@@ -64,20 +67,29 @@ function evidence(db: DatabaseSync, id: number, ranges: Range[]) {
     for (const r of rows.all(id, start, end) as Evidence[])
       (r.bar_interval === "1m" ? minutes : fives).set(r.t, r);
   }
-  const windows = new Map<number, Evidence[]>();
+  const groups = new Map<number, Evidence[]>();
+  const unpaired = new Set(minutes.keys());
   for (const [t, five] of fives) {
     const rows = [five];
     for (let i = 0; i < 5; i++) {
       const minute = minutes.get(t + i * 60);
-      if (minute) rows.push(minute);
+      if (minute) {
+        rows.push(minute);
+        unpaired.delete(minute.t);
+      }
     }
-    windows.set(t, rows);
+    groups.set(t, rows);
   }
-  return windows;
+  // Pin orphan minutes too. Their own timestamps cannot collide with a native
+  // start, since the first child of that window would have been paired above.
+  for (const t of unpaired) groups.set(t, [minutes.get(t)!]);
+  return groups;
 }
 
 function version(rows: Evidence[]) {
-  return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  // Keep the original fingerprint for runs paused before eligibility was read.
+  const pinned = rows.map(({ eligible, ...row }) => row);
+  return createHash("sha256").update(JSON.stringify(pinned)).digest("hex");
 }
 
 function plan(db: DatabaseSync, input: string, now: number): Plan {
@@ -173,22 +185,22 @@ function summary(
 ) {
   const counts = { resolved: 0, disputed: 0, insufficient: 0, superseded: 0, pending: 0 };
   const revisions = { "1m": 0, "5m": 0 };
+  const deferredRevisions = { "1m": 0, "5m": 0 };
   for (const state of states.values()) counts[state]++;
-  for (const change of changes) revisions[change.interval]++;
+  for (const change of changes) (change.published ? revisions : deferredRevisions)[change.interval]++;
   const remaining = [...states].filter(([, state]) => state !== "resolved");
   return {
     targeted: states.size,
     ...counts,
     revisions,
+    deferredRevisions,
     addedDisputes: discovered.length,
     newDisputeSample: discovered.slice(0, 20).map((t) => t * 1000),
-    remaining: remaining
-      .slice(0, 20)
-      .map(([t, state]) => ({
-        windowStartMs: t * 1000,
-        state,
-        reason: reasons.get(t) ?? (state === "insufficient" ? "outside-retention" : undefined),
-      })),
+    remaining: remaining.slice(0, 20).map(([t, state]) => ({
+      windowStartMs: t * 1000,
+      state,
+      ...(state === "insufficient" && { reason: reasons.get(t) ?? "outside-retention" }),
+    })),
     remainingTruncated: remaining.length > 20,
     revisionSample: changes.slice(0, 20),
     revisionsTruncated: changes.length > 20,
@@ -310,47 +322,53 @@ function pairForRange(charts: Indexed[], { start, end }: Range, symbol: string) 
         Number(capture.query.period1) === start &&
         Number(capture.query.period2) === end
     );
-  const one = find("1m"),
-    five = find("5m");
-  if (!one || !five) return;
-  return { "1m": one, "5m": five };
+  return { "1m": find("1m"), "5m": find("5m") };
 }
 
 const fields = ["open", "high", "low", "close", "volume"];
 
-function applyPair(runId: string, pair: Record<Interval, Indexed>, rows: Evidence[], changes: Revision[]) {
-  if (
-    rows.length !== 6 ||
-    rows.some((row) => {
-      const { meta, values } = pair[row.bar_interval];
-      return (
-        !values.has(row.t) ||
-        row.currency !== meta.currency ||
-        row.exchange !== String(meta.exchangeName ?? "").toUpperCase() ||
-        row.status === "conflict"
-      );
-    })
-  )
-    return "insufficient";
-  if (rows.some((r) => pair[r.bar_interval].observed <= r.observed_ms)) return "superseded";
-  const volume = rows.slice(1).reduce((sum, r) => sum + pair["1m"].values.get(r.t)![4], 0);
-  if (!Number.isSafeInteger(volume)) return "insufficient";
-  for (const row of rows) {
-    const input = pair[row.bar_interval];
-    input.allow.add(row.t);
-    const prev = JSON.parse(row.ohlcv),
-      next = input.values.get(row.t)!;
-    const diff = fields.filter((_, i) => next[i] !== prev[i]);
-    if (diff.length)
-      changes.push({
-        windowStartMs: rows[0].t * 1000,
-        interval: row.bar_interval,
-        timestampMs: row.t * 1000,
-        fields: diff,
-        before: { runId: row.run_id, captureId: row.capture_id, observedAt: row.observed_ms },
-        after: { runId, captureId: input.chart.capture.id, observedAt: input.observed },
-      });
-  }
+type Pair = ReturnType<typeof pairForRange>;
+
+function matches(row: Evidence, input: Indexed) {
+  return (
+    input.values.has(row.t) &&
+    row.status !== "conflict" &&
+    row.currency === input.meta.currency &&
+    row.exchange === String(input.meta.exchangeName ?? "").toUpperCase()
+  );
+}
+
+// Compare native revisions independently of permission to publish the pair.
+// A sparse window can contain a valid correction to an individual minute.
+function revision(runId: string, row: Evidence, input: Indexed, windowStartMs?: number): Revision | undefined {
+  if (!row.eligible || input.observed <= row.observed_ms || !matches(row, input)) return;
+  const prev = JSON.parse(row.ohlcv);
+  const next = input.values.get(row.t)!;
+  const diff = fields.filter((_, i) => next[i] !== prev[i]);
+  if (!diff.length) return;
+  return {
+    ...(windowStartMs != null && { windowStartMs }),
+    interval: row.bar_interval,
+    timestampMs: row.t * 1000,
+    fields: diff,
+    published: input.allow.has(row.t),
+    before: { runId: row.run_id, captureId: row.capture_id, observedAt: row.observed_ms },
+    after: { runId, captureId: input.chart.capture.id, observedAt: input.observed },
+  };
+}
+
+function stagePair(pair: Pair, rows: Evidence[], overlaps: boolean) {
+  if (rows[0].bar_interval === "1m") return "missing-native-window";
+  if (overlaps) return "overlapping-starts";
+  const one = pair["1m"],
+    five = pair["5m"];
+  if (!one || !five) return "incomplete-chart-pair";
+  const input = (row: Evidence) => (row.bar_interval === "1m" ? one : five);
+  if (rows.length !== 6 || rows.some((row) => !matches(row, input(row)))) return "missing-or-incompatible-bars";
+  if (rows.some((row) => input(row).observed <= row.observed_ms)) return "superseded";
+  const volume = rows.slice(1).reduce((sum, row) => sum + one.values.get(row.t)![4], 0);
+  if (!Number.isSafeInteger(volume)) return "unsafe-volume";
+  for (const row of rows) input(row).allow.add(row.t);
   return "ready";
 }
 
@@ -369,30 +387,41 @@ function commitPairs(db: DatabaseSync, report: RunReport, charts: Indexed[], now
   const publication: Record<string, Publication> = {};
   for (const range of p.ranges) {
     const pair = pairForRange(charts, range, p.symbol);
-    if (!pair) continue;
+    const seen = new Set<Evidence>();
     for (const [t, rows] of current) {
-      if (t < range.start || t + 300 > range.end) continue;
-      const verdict =
-        version(rows) !== p.versions[t]
-          ? "superseded"
-          : overlaps.has(t)
-            ? "insufficient"
-            : applyPair(id, pair, rows, changes);
-      if (verdict === "insufficient")
-        reasons.set(t, overlaps.has(t) ? "overlapping-starts" : "missing-or-incompatible-bars");
+      if (t < range.start || t >= range.end) continue;
+      const verdict = version(rows) === p.versions[t] ? stagePair(pair, rows, overlaps.has(t)) : "superseded";
+      if (verdict === "superseded") {
+        if (states.has(t)) states.set(t, verdict);
+        continue;
+      }
       if (verdict === "ready") staged.add(t);
-      else if (states.has(t)) states.set(t, verdict);
+      else if (states.has(t)) {
+        states.set(t, "insufficient");
+        reasons.set(t, verdict);
+      }
+
+      const windowStartMs = rows[0].bar_interval === "5m" ? t * 1000 : undefined;
+      for (const row of rows) {
+        const input = pair[row.bar_interval];
+        if (!input || seen.has(row)) continue;
+        seen.add(row);
+        const change = revision(id, row, input, windowStartMs);
+        if (change) changes.push(verdict === "ready" ? change : { ...change, reason: verdict });
+      }
     }
     // The later response and the commit both bound availability. Never let
     // a historical query see the first response before its companion.
+    if (!pair["1m"] || !pair["5m"]) continue;
     const availableAt = Math.max(now, pair["1m"].observed, pair["5m"].observed);
     for (const iv of intervals) {
-      const { chart, allow } = pair[iv];
+      const { chart, allow } = pair[iv]!;
       if (!allow.size) continue;
       publishRecheckChart(db, id, p.id, chart, allow);
       publication[chart.capture.id] = { starts: [...allow], availableAt };
     }
   }
+  changes.sort((a, b) => a.timestampMs - b.timestampMs || a.interval.localeCompare(b.interval));
   const after = evidence(db, p.id, p.ranges);
   for (const t of staged) {
     const rows = after.get(t)!;
@@ -402,12 +431,9 @@ function commitPairs(db: DatabaseSync, report: RunReport, charts: Indexed[], now
     if (states.has(t)) states.set(t, status === "consistent" ? "resolved" : "disputed");
     else if (status === "disputed") discovered.push(t);
   }
-  for (const change of changes) change.verdict = after.get(change.windowStartMs / 1000)![0].status;
-  for (const [t, state] of states)
-    if (state === "pending") {
-      states.set(t, current.has(t) ? "insufficient" : "superseded");
-      if (current.has(t)) reasons.set(t, "incomplete-chart-pair");
-    }
+  for (const change of changes)
+    change.verdict = change.published ? after.get(change.windowStartMs! / 1000)![0].status : "deferred";
+  for (const [t, state] of states) if (state === "pending") states.set(t, "superseded");
   const recheck = summary(states, changes, discovered, reasons);
   const limited = report.status !== "success" || recheck.resolved !== states.size || discovered.length > 0;
   const result: CommandResult = {
@@ -460,7 +486,8 @@ export async function readRevisions(runId: string, offset: number, limit: number
   const db = await sqliteDatabase();
   const { recheck, recheckResult, changes } = readCalendar(db, runId);
   if (!recheck || !recheckResult || !changes) throw new Error("a completed intraday recheck is required");
-  const rows = changes.slice(offset, offset + limit);
+  // Earlier runs only recorded published revisions.
+  const rows = changes.slice(offset, offset + limit).map((row) => ({ ...row, published: row.published ?? true }));
   return {
     runId,
     symbol: recheck.symbol,

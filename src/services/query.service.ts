@@ -425,17 +425,19 @@ export async function getNews(symbol: string, limit = 20) {
 export async function getOptions(symbol: string, expiration?: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
-  const params: any[] = [inst.id];
-  let extra = "";
-  if (expiration) { extra = "AND expiration = ?"; params.push(expiration); }
+  // Yahoo expirations are UTC calendar dates. Keep the full expiry day and
+  // apply the cutoff before sorting and capping the returned contracts.
+  const today = utcDateOnlyDaysAgo(0);
+  const extra = expiration ? "AND expiration = ?" : "AND expiration >= ?";
   const rows = await query<any[]>(
     `SELECT contract_symbol, expiration, option_type, strike, last_price, bid, ask, volume, open_interest, implied_vol, in_the_money, currency, updated_at, yahoo_observed_at_ms
      FROM options WHERE instrument_id = ? ${extra} ORDER BY expiration ASC, contract_symbol ASC`,
-    params
+    [inst.id, expiration || today]
   );
   const expirations = await query<any[]>(
-    "SELECT DISTINCT expiration FROM options WHERE instrument_id = ? ORDER BY expiration",
-    [inst.id]
+    `SELECT DISTINCT expiration FROM options
+     WHERE instrument_id = ? AND (expiration >= ? OR expiration = ?) ORDER BY expiration`,
+    [inst.id, today, expiration ?? null]
   );
   // strike is DECIMAL(14,4) stored as TEXT: order exactly in JS, then apply the 5000-row cap.
   const legs = sortByDecimalKeys(rows, [{ column: "strike", direction: "asc" }]).slice(0, 5000);

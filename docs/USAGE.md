@@ -139,7 +139,9 @@ yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
 yahoo-stock-mcp sync --resume <runId> --max-requests 8
 ```
 
-Only complete, newer pairs publish together. Exit 0 means success, 2 means paused or limited, and 1 means failure. Inspect `recheck` for unresolved windows and changes per interval. Changes include comparable bars outside the original disputes. Page them via `get_yahoo_coverage` with `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}` and follow `nextOffset`. Build a new analytics generation to see committed changes.
+Only complete, newer pairs publish together. Exit 0 means success, 2 means paused or limited, and 1 means failure. The target counts describe the original disputes. For each interval, `recheck.revisions` counts changes committed as evidence and `recheck.deferredRevisions` counts comparable changes held back. Both include changes outside the target windows. A successful run can still have deferred changes.
+
+Revision pages include both groups. Rows with `published: false` give the `reason` and the two capture references. An isolated minute with no native 5m parent has no `windowStartMs`. Earlier completed runs retain their original history and only contain committed changes. Page them via `get_yahoo_coverage` with `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}` and follow `nextOffset`. Build a new analytics generation to see committed changes.
 
 A daily response with inconsistent OHLC ranges and other valid closed bars is `limited`. The sync reports the number skipped and up to five dates. Invalid ranges are excluded from bars and analytics. An entirely invalid response still fails. A matching options root with no listed expiries is also `limited`.
 
@@ -297,7 +299,7 @@ released migration is rejected on the next run because its checksum no longer ma
 - Incremental sync: replays a small recent daily-bar window around `sync_state.last_bar_date` so partial current-day candles/provider corrections are refreshed, then upserts the results; it also refreshes quotes, ratios, estimates, news, the options snapshot and the data checklist.
 - Minute bars: `--intraday <1m|5m|15m|30m|60m>` pulls the last 7 days of minute bars into `intraday_bars` (idempotent upsert).
 - On the first `sync --sectors` or `sync_sectors`, an empty sector list gets 11 GICS ETFs and SPY as the benchmark. Existing selections are preserved. Use `get_sector_performance` for the ranking.
-- Options: `get_options` reads the snapshot synced to the DB; `get_option_quote` fetches the latest quotes directly from Yahoo on demand (incl. underlying price, optional expiry, strike, and direction filters) — no prior sync required.
+- `get_options` reads stored contracts expiring today (UTC) or later. Supply `expiration` as `YYYY-MM-DD` to select one date, including an expired chain if stored. If all stored contracts have expired, the default response contains empty lists. `get_option_quote` fetches the latest quotes directly from Yahoo on demand (incl. underlying price, optional expiry, strike, and direction filters) — no prior sync required.
 - News is normalized as shared article metadata in `news_articles` plus per-instrument links in `instrument_news`; the same Yahoo article can therefore appear for multiple synced symbols without duplicating the article row.
 - Yahoo dividend history rows are only written when Yahoo supplies both the dividend amount and its ex-date; missing dates are never synthesized from the local clock.
 - All writes are idempotent upserts (`INSERT ... ON DUPLICATE KEY UPDATE`) and can be re-run safely.

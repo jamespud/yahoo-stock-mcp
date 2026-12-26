@@ -199,7 +199,7 @@ server.tool(
 
 server.tool(
   "get_options",
-  "Get the latest options chain snapshot for a stock (from Yahoo).",
+  "Get stored Yahoo options. By default include expirations on or after today (UTC). Pass an expiration to read a specific date, including stored history.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     expiration: isoDateSchema.optional().describe("Expiration date YYYY-MM-DD"),
@@ -547,7 +547,7 @@ server.tool(
 
 server.tool(
   "get_yahoo_coverage",
-  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed paired rechecks, pass runId and view=revisions to page the changed native bars.",
+  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed rechecks, pass runId and view=revisions to page native changes. Check published and reason for changes held back from publication.",
   {
     view: z.enum(["coverage", "revisions"]).optional(),
     runId: z.string().optional(),

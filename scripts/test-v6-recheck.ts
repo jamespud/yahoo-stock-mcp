@@ -14,7 +14,7 @@ const start = Date.parse("2026-12-21T14:30:00Z") / 1000;
 const now = () => Date.parse("2026-12-24T12:00:00Z");
 const date = "2026-12-21";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, tail?: "sparse" | "orphan") {
   const { db } = await executionFixture(t);
   const calls: string[] = [];
   const state = { volume: 8, missing: false, extra: false, time: now() - 10000 };
@@ -26,7 +26,11 @@ async function fixture(t: TestContext) {
       calls.push(iv);
       const n = iv === "1m" ? (state.missing ? 4 : 5) : 1;
       const timestamp = Array.from({ length: n + Number(state.extra) }, (_, i) => start + i * 60);
+      // The second window has only one quoted minute, like HK closing auctions.
+      if (tail && iv === "1m") timestamp.push(start + 480);
+      if (tail === "sparse" && iv === "5m") timestamp.push(start + 300);
       const volume = Array(timestamp.length).fill(1);
+      if (tail && iv === "1m") volume[volume.length - 1] = state.time === now() ? 1763400 : 0;
       if (iv === "1m") volume[0] = state.volume;
       if (iv === "5m") volume[0] = 5;
       const meta = {
@@ -107,6 +111,7 @@ for (const missing of [false, true])
     assert.equal(result.status, "limited");
     assert.equal(result.recheck[missing ? "insufficient" : "disputed"], 1);
     assert.equal(result.recheck.revisions["1m"], missing ? 0 : 1);
+    assert.equal(result.recheck.deferredRevisions["1m"], missing ? 1 : 0);
     assert.equal((await read()).qualityGapCount, 1);
     const minute = (await getIntradayBars("AAPL", "1m", date, date)).bars[0];
     assert.equal(minute.volume, missing ? 8 : 7);
@@ -208,6 +213,7 @@ test("a same-clock revision stays isolated", async (t) => {
   const result = await check();
   assert.equal(result.status, "limited");
   assert.equal(result.recheck.superseded, 1);
+  assert.equal((await readRevisions(result.id, 0, 10)).total, 0);
   assert.equal((await read()).qualityGapCount, 1);
 });
 
@@ -221,4 +227,45 @@ test("an overlapping native start cannot be released by a neighbor's minutes", a
   assert.equal(result.status, "limited");
   assert.equal(result.recheck.insufficient, 1);
   assert.equal((await read()).qualityGapCount, 1);
+});
+
+test("a sparse closing window reports an unpublished revision without changing the target result", async (t) => {
+  const { check, transport, calls, db } = await fixture(t, "sparse");
+  const result = await check();
+  assert.equal(result.status, "success");
+  assert.equal(result.recheck.resolved, 1);
+  assert.deepEqual(result.recheck.revisions, { "1m": 1, "5m": 0 });
+  const first = await readRevisions(result.id, 0, 1);
+  assert.equal(first.total, 2);
+  assert.equal(first.rows[0].published, true);
+  assert.equal(first.nextOffset, 1);
+  const last = await readRevisions(result.id, 1, 1);
+  const change = last.rows[0];
+  assert.equal(change.timestampMs, (start + 480) * 1000);
+  assert.equal(change.windowStartMs, (start + 300) * 1000);
+  assert.equal(change.published, false);
+  assert.equal(change.reason, "missing-or-incompatible-bars");
+  assert.deepEqual(change.fields, ["volume"]);
+  assert.notEqual(change.before.runId, result.id);
+  assert.equal(change.after.runId, result.id);
+  assert.equal(last.nextOffset, null);
+  assert.deepEqual(result.recheck.deferredRevisions, { "1m": 1, "5m": 0 });
+  assert.equal((await getIntradayBars("AAPL", "1m", date, date)).bars.at(-1)?.volume, 0);
+  const input = freezeInput(db, [result.id]);
+  assert.deepEqual(input.objects.map((o) => o.metadata?.recheck?.starts.length).sort(), [1, 5]);
+  assert.deepEqual((await execute({ resume: result.id }, { now, transport })).recheck, result.recheck);
+  assert.equal(calls.length, 2);
+});
+
+test("a changed minute without a native parent is auditable but never published", async (t) => {
+  const { check, transport } = await fixture(t, "orphan");
+  const result = await check();
+  const page = await readRevisions(result.id, 0, 10);
+  assert.equal(page.total, 2);
+  const change = page.rows.find((r) => !r.published)!;
+  assert.equal(change.windowStartMs, undefined);
+  assert.equal(change.reason, "missing-native-window");
+  assert.equal(change.timestampMs, (start + 480) * 1000);
+  assert.equal((await getIntradayBars("AAPL", "1m", date, date)).bars.at(-1)?.volume, 0);
+  assert.deepEqual((await execute({ resume: result.id }, { now, transport })).recheck, result.recheck);
 });

@@ -139,7 +139,9 @@ yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
 yahoo-stock-mcp sync --resume <runId> --max-requests 8
 ```
 
-两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。`recheck` 显示未解决窗口和各周期修订数，包含原争议窗口外可比行情的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
+两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。目标计数只描述原有争议窗口。`recheck.revisions` 按周期统计已提交为证据的修订，`recheck.deferredRevisions` 统计可比但暂缓发布的变化。两者都包含目标窗口外的变化。复核成功时也可能存在暂缓发布的变化。
+
+修订分页包含两类变化。`published: false` 的行附带原因 `reason` 和前后抓取引用。没有原生 5m 对照的分钟不带 `windowStartMs`。升级前已完成的任务保留原始记录，仅包含当时已提交的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
 
 日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
 
@@ -296,7 +298,7 @@ SQLite 的 DDL 是事务性的：迁移要么整体生效，要么完全不生�
 - 增量同步：会围绕 `sync_state.last_bar_date` 重拉一小段近期日 K 并幂等 upsert，用于刷新盘中未收盘 K 线和数据源后续修正；同时刷新行情、比率、预测、新闻、期权快照与数据清单。
 - 分钟线：`--intraday <1m|5m|15m|30m|60m>` 拉取最近 7 天分钟 K 到 `intraday_bars`（幂等 upsert）。
 - 首次运行 `sync --sectors` 或 `sync_sectors` 时，空板块列表会初始化为 11 个 GICS 板块 ETF 和基准 SPY。已有配置会保留。可用 `get_sector_performance` 查询排名。
-- 期权行情：`get_options` 读取同步入库的快照；`get_option_quote` 每次直接从 Yahoo 按需拉取最新报价（含标的现价、可选到期日、行权价、方向过滤），无需先执行同步。
+- `get_options` 默认读取 UTC 当天及以后到期的已入库合约。传入 `expiration`（`YYYY-MM-DD`）可查询指定到期日，包括已保存的历史合约。若库中合约均已到期，默认返回空列表。`get_option_quote` 每次直接从 Yahoo 按需拉取最新报价（含标的现价、可选到期日、行权价、方向过滤），无需先执行同步。
 - 新闻采用规范化存储：共享文章元数据写入 `news_articles`，标的关联写入 `instrument_news`；同一篇 Yahoo 文章可以同时关联多个已同步标的，而不会重复保存文章内容。
 - Yahoo 历史分红只有在数据源同时提供分红金额和除息日时才写入；缺失日期不会用本机当前日期补造。
 - 所有写入均为幂等 upsert（`INSERT ... ON DUPLICATE KEY UPDATE`），可重复执行。
