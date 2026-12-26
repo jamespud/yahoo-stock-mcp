@@ -71,6 +71,7 @@ const EXPECTED_TABLES = [
   "yahoo_input_objects",
   "yahoo_input_watermarks",
   "yahoo_inputs",
+  "yahoo_intraday_evidence",
   "yahoo_library",
   "yahoo_market_sessions",
   "yahoo_member_versions",
@@ -149,13 +150,13 @@ try {
   const applied = applySqliteMigrations(conn);
 
   await check("baseline applies all migrations", () => {
-    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening", "0022_yahoo_input_refs", "0023_yahoo_dispatch", "0024_yahoo_series_revisions", "0025_yahoo_dispatch_progress", "0026_yahoo_evidence", "0027_yahoo_jobs", "0028_yahoo_dispatch_outputs", "0029_yahoo_preflight", "0030_yahoo_refresh_identity", "0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
+    assert.deepEqual(applied, ["0001_initial", "0002_alpha_catalog", "0003_financial_value_basis", "0004_yahoo_full", "0005_yahoo_mode", "0006_yahoo_registry", "0007_yahoo_series_plan", "0008_yahoo_scopes", "0009_yahoo_work", "0010_yahoo_budgets", "0011_yahoo_members", "0012_yahoo_versions", "0013_yahoo_objects", "0014_retire_yahoo_leaves", "0015_yahoo_inputs", "0016_yahoo_generations", "0017_yahoo_warehouse", "0018_yahoo_work_reuse", "0019_yahoo_warehouse_source", "0020_yahoo_input_watermarks", "0021_yahoo_v6_hardening", "0022_yahoo_input_refs", "0023_yahoo_dispatch", "0024_yahoo_series_revisions", "0025_yahoo_dispatch_progress", "0026_yahoo_evidence", "0027_yahoo_jobs", "0028_yahoo_dispatch_outputs", "0029_yahoo_preflight", "0030_yahoo_refresh_identity", "0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields", "0034_yahoo_intraday_evidence"]);
   });
 
-  await check("terminal schema exposes 80 canonical market, Yahoo and Alpha tables", () => {
+  await check("terminal schema exposes 81 canonical market, Yahoo and Alpha tables", () => {
     const names = tableNames(conn).filter((n) => n !== "schema_migrations");
     assert.deepEqual(names, EXPECTED_TABLES, `table set mismatch: ${names.join(",")}`);
-    assert.equal(names.length, 80);
+    assert.equal(names.length, 81);
   });
 
   await check("schema_migrations records version, name, checksum", () => {
@@ -171,7 +172,7 @@ try {
     assert.deepEqual(again, []);
     const row: any = conn.db.prepare("SELECT name FROM sectors WHERE sector_code = 'XLE'").get();
     assert.equal(row.name, "Energy");
-    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 33);
+    assert.equal(conn.db.prepare("SELECT COUNT(*) c FROM schema_migrations").get().c, 34);
   });
 
   await check("0031 preserves pre-migration options without inventing an observation time", () => {
@@ -180,7 +181,7 @@ try {
       applySqliteMigrations(old, loadSqliteMigrations().slice(0, 30));
       old.db.exec(`INSERT INTO options(instrument_id,contract_symbol,expiration,option_type,strike,last_price)
         VALUES(1,'AAPL261225C00010000','2026-12-25','CALL','10','42')`);
-      assert.deepEqual(applySqliteMigrations(old), ["0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
+      assert.deepEqual(applySqliteMigrations(old), ["0031_yahoo_projection_order", "0032_yahoo_projection_evidence", "0033_yahoo_shared_fields", "0034_yahoo_intraday_evidence"]);
       const row = old.db.prepare("SELECT last_price,yahoo_observed_at_ms FROM options").get();
       assert.equal(row?.last_price, "42");
       assert.equal(row?.yahoo_observed_at_ms, null);
@@ -200,7 +201,7 @@ try {
         (1,'2024-01-02 14:30:00','1m','99','yahoo'),
         (1,'2024-01-02T14:30:00.000Z','5m','12','yahoo'),
         (1,'2024-01-02T14:31:00.000Z','1m','13','other')`);
-      assert.deepEqual(applySqliteMigrations(old), ["0032_yahoo_projection_evidence", "0033_yahoo_shared_fields"]);
+      assert.deepEqual(applySqliteMigrations(old), ["0032_yahoo_projection_evidence", "0033_yahoo_shared_fields", "0034_yahoo_intraday_evidence"]);
       assert.deepEqual(old.db.prepare("SELECT ts,bar_interval,close,yahoo_observed_at_ms FROM intraday_bars ORDER BY ts,bar_interval")
         .all().map(row => Object.values(row)), [
           ["2024-01-02 14:30:00", "1m", "99", null],

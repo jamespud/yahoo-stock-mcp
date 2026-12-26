@@ -111,7 +111,7 @@ Default download, speculative 6M/9M and additional trailing keys, and unverified
 
 `sync_stock` projects saved Yahoo responses for the selected instrument, then runs the independent Investing refresh. A full refresh advances its success timestamp only when Yahoo collection, standard projection and Investing all succeed. Pass the returned `resumeId` to `sync_yahoo.resume` after a pause. For an analytics build started via `get_yahoo_analytics`, reuse the same `inputId` and returned job `id` as `jobId`. A worker can continue between calls. A committed job can be read again after the optional runtime is removed.
 
-Run `db:migrate` on existing v6 databases to apply migrations through 0033. The CLI can retry failed local projections without another request when the archive is unchanged. Quote, bar and option writes use observation times to prevent older replays from replacing newer data. Existing bars and options have no inferred observation time. Migration 0032 converts Yahoo intraday timestamps to UTC seconds for bounded queries and preserves the existing canonical row on collision.
+Run `db:migrate` on existing v6 databases to apply migrations through 0034. The CLI can retry failed local projections without another request when the archive is unchanged. Quote, bar and option writes use observation times to prevent older replays from replacing newer data. Existing bars and options have no inferred observation time. Migration 0032 converts Yahoo intraday timestamps to UTC seconds for bounded queries and preserves the existing canonical row on collision.
 
 Migration 0033 lets new quote-only runs share an identical frozen field catalog and skip financial probe planning. Historical field queries still use each run’s own `runId`. Sync state and completion records commit together. After a local commit failure, resuming reuses the saved Investing result when available.
 
@@ -124,6 +124,10 @@ Financial replay rechecks conflicts and selects the latest trusted observation a
 `get_financials` returns whole statement periods. It reports `truncated` and `truncationReasons` when results exceed 5,000 fields or 5,000 quality entries. Filter by statement and period to narrow the result. Revenue checks use the validated quote type after collection, so an ETF can report limited coverage without failing a company revenue check.
 
 Standard intraday bars, indicators and new analytics builds use regular sessions. Extended responses remain available in the archive. For windows previously mixed by v6, sync each affected interval again while Yahoo still serves the window. A regular refresh replaces extended observations identified by projection receipts in that window. Rows without provenance are left alone.
+
+Migration 0034 records the latest Yahoo 1m and 5m evidence. Refresh both intervals for existing data. When both are available, each native 5m bar is checked against five consecutive complete, closed regular minutes for the same instrument, exchange and currency. Prices use single precision and volumes use exact integer sums. Closing prints stay in the archive. The check makes no extra requests.
+
+`get_intraday_bars` marks a matching 5m bar `consistent` and one without enough evidence `unconfirmed`. Agreement within Yahoo does not establish exchange accuracy. A disagreement makes sync `limited` and withholds the bar from standard reads and indicators. Reads report `qualityGapCount` and up to 20 `qualityGaps` for the date range. Indicators include a warning. Refreshing the affected interval rechecks the bar and can restore the native value with its original observation time.
 
 A daily response with inconsistent OHLC ranges and other valid closed bars is `limited`. The sync reports the number skipped and up to five dates. Invalid ranges are excluded from bars and analytics. An entirely invalid response still fails. A matching options root with no listed expiries is also `limited`.
 
@@ -156,9 +160,12 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <optional-resume-id>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
 ```
 
 With `requireLatest` enabled, a query returns `state: "not_ready"` and no rows if the requested generation is behind or publication is pending. The `pendingCommits` count includes relevant committed captures missing from the published generations, even before an input is frozen. The count also includes published financial evidence invalidated by a conflict in another market while the current generation still trusts it. Disable this option to read a pinned older generation. Member queries with `asOfMs` check expiry after selecting the newest version visible at that time.
+
+The default `intraday` view, `observations`, preserves revisions. Summing it can count volume repeatedly. For totals, use `view: "bars"` and sum each interval separately. Each market, symbol, interval and start time has one latest eligible observation visible at `asOfMs`. Conflicting ties fail the query. Selection and dispute filtering precede counting and pagination. Set `requireCorroboration: true` to also exclude unconfirmed 5m bars. Checks use only evidence visible in the pinned generation at the cutoff. Build a new generation for older partitions missing session evidence. Restart pagination after upgrading or switching views.
 
 Reusing a committed `--job-id` returns the original result without starting Python. A new job can resume after an interrupted build.
 

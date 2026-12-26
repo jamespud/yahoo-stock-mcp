@@ -420,3 +420,63 @@ for (const interval of ["1d", "5m"]) {
     }
   });
 }
+
+function minuteFixture(t: TestContext) {
+  const fixture = archive(t);
+  const { db, add } = fixture;
+  const bar = async (interval: string, volume: number[], offset: number, currency = "USD", price = 10) => {
+    const timestamp = volume.map((_, i) => start + i * (interval === "1m" ? 60 : 300));
+    const prices = volume.map(() => price);
+    const meta = { symbol: "AAPL", currency, exchangeName: "NMS", dataGranularity: interval,
+      tradingPeriods: [[{ start, end: start + 300 }]] };
+    const quote = { open: prices, high: prices, low: prices, close: prices, volume };
+    return add("chart", { chart: { result: [{ meta, timestamp, indicators: { quote: [quote] } }] } },
+      { ...window, interval }, { fetchedAt: new Date(Date.parse(fetchedAt) + offset).toISOString() });
+  };
+  const five = () => db.prepare("SELECT volume FROM intraday_bars WHERE bar_interval='5m'").all().map(r => r.volume);
+  return { ...fixture, bar, five };
+}
+
+for (const first of ["1m", "5m"]) {
+  test("quarantine disputed native 5m, then restore only on agreement, first " + first, async t => {
+    const { bar, db, replay, five } = minuteFixture(t);
+    const one = await bar("1m", [1, 2, 3, 4, 5, 100], 1);
+    const bad = await bar("5m", [19, 0], 2);
+    const ids = first === "1m" ? [one, bad] : [bad, one];
+    assert.equal((await replay(ids[0])).status, "complete");
+    const verdict = await replay(ids[1]);
+    assert.equal(verdict.status, "limited");
+    assert.match(verdict.reasons.join(), /volume/);
+    assert.deepEqual(five(), []);
+    assert.equal(db.prepare("SELECT count(*) n FROM intraday_bars WHERE bar_interval='1m'").get()?.n, 5);
+    assert.equal((await project(db, "run", bad, undefined, true)).status, "limited");
+    const good = await bar("5m", [15], 3);
+    assert.equal((await replay(good)).status, "complete");
+    await replay(bad);
+    assert.deepEqual(five(), [15]);
+    assert.equal((await replay()).status, "complete", "resolved gaps must not survive scope replay");
+    await replay(await bar("1m", [1, 2, 3, 4, 6], 4));
+    assert.deepEqual(five(), []);
+    await replay(await bar("1m", [1, 2, 3, 4, 5], 5));
+    assert.deepEqual(five(), [15]);
+  });
+}
+
+test("incomplete or foreign evidence cannot corroborate, matching zero volume can", async t => {
+  const { db, bar, replay, five } = minuteFixture(t);
+  const quality = () => db.prepare("SELECT status FROM yahoo_intraday_evidence WHERE bar_interval='5m'").get()?.status;
+  await replay(await bar("5m", [0], 1));
+  await replay(await bar("1m", [1, 2, 3, 4], 2));
+  assert.equal(quality(), "unconfirmed");
+  await replay(await bar("1m", [1, 2, 3, 4, 5], 3, "CAD"));
+  assert.equal(quality(), "unconfirmed");
+  await replay(await bar("1m", [0, 0, 0, 0, 0], 4));
+  assert.equal(quality(), "consistent");
+  assert.deepEqual(five(), [0]);
+  const mismatch = await replay(await bar("5m", [0], 5, "USD", 11));
+  assert.match(mismatch.reasons.join(), /open.*high.*low.*close/);
+  assert.deepEqual(five(), []);
+  await replay(await bar("5m", [0], 5));
+  assert.equal(quality(), "conflict");
+  assert.deepEqual(five(), []);
+});

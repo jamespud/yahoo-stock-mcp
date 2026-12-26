@@ -1,4 +1,6 @@
-import { z } from "zod";
+// The SDK calls the schema's safeParseAsync hook for v3 objects. Alpha
+// needs omitted training and walk-forward arguments to reach rejection audit.
+import { z } from "zod/v3";
 
 export const alphaHash = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 export const alphaPeriod = z.object({

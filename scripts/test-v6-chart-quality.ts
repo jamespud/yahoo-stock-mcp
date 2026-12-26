@@ -5,6 +5,7 @@ import { getIndicators } from "../src/services/indicator.service.js";
 import { getIntradayBars } from "../src/services/query.service.js";
 import { execute } from "../src/services/yahoo-command.js";
 import { project } from "../src/services/yahoo-project.js";
+import { verifyV6 } from "./verify-yahoo-v6.js";
 import { executionFixture } from "./yahoo-execution-fixture.js";
 
 const now = () => Date.parse("2026-12-25T12:00:00Z");
@@ -71,6 +72,8 @@ for (const mixed of [true, false]) {
     assert.deepEqual(bars(), mixed ? ["2026-12-21", "2026-12-23"] : []);
     if (!mixed) return;
     assert.match(JSON.stringify(result), /2026-12-22/);
+    const audit = await verifyV6(["--db", process.env.YAHOO_STOCK_MCP_SQLITE_PATH!]);
+    assert.equal(audit.results.projectedBars, "complete", audit.gaps.join());
     const { run_id } = db.prepare("SELECT run_id FROM yahoo_captures").get()!;
     const replay = await project(db, String(run_id), String(run_id));
     assert.equal(replay.status, "limited");
@@ -79,3 +82,34 @@ for (const mixed of [true, false]) {
     assert.equal(db.prepare("SELECT last_bar_date FROM sync_state").get()?.last_bar_date, "2026-12-23");
   });
 }
+
+test("budget resume reports a 5m disagreement to price and indicator readers without extra requests", async t => {
+  const { db } = await executionFixture(t);
+  const from = "2026-12-23", to = "2026-12-24", symbol = "AAPL";
+  const start = Date.parse(from + "T14:30:00Z") / 1000;
+  const transport = new YahooCaptureTransport({ now, fetcher: async raw => {
+    const interval = new URL(raw).searchParams.get("interval");
+    const timestamp = interval === "1m" ? [0, 60, 120, 180, 240].map(n => start + n) : [start];
+    const prices = timestamp.map(() => 12);
+    const meta = { symbol, currency: "USD", exchangeName: "NMS", dataGranularity: interval,
+      currentTradingPeriod: { regular: { start, end: start + 23400 } } };
+    const quote = { open: prices, high: prices, low: prices, close: prices, volume: timestamp.map(() => 1) };
+    return Response.json({ chart: { result: [{ meta, timestamp, indicators: { quote: [quote] } }] } });
+  } });
+  const first = await execute({ ...manifest, symbols: [symbol], from, to, maxRequests: 1 }, { now, transport });
+  assert.equal(first.exitCode, 2);
+  assert.equal(transport.requestsUsed, 1);
+  const resumed = await execute({ resume: first.id }, { now, transport, maxRequests: 50 });
+  assert.equal(resumed.exitCode, 2, JSON.stringify(resumed.parts));
+  assert.match(JSON.stringify(resumed.parts), /withheld 1 Yahoo intraday bars/);
+  assert.equal(transport.requestsUsed, db.prepare("SELECT count(*) n FROM yahoo_captures").get()?.n);
+  const result = await getIntradayBars(symbol, "5m", from, from);
+  assert.deepEqual(result?.bars, []);
+  assert.equal(result?.qualityGapCount, 1);
+  assert.deepEqual(result?.qualityGaps[0].differenceFields, ["volume"]);
+  const indicators = await getIndicators({ symbol, intraday: "5m", indicators: ["SMA(5)"], from, to, limit: 1 });
+  assert.match(indicators.warnings.join(), /1 disputed 5m/);
+  assert.deepEqual(indicators.series, []);
+  const audit = await verifyV6(["--db", process.env.YAHOO_STOCK_MCP_SQLITE_PATH!]);
+  assert.equal(audit.results.projectedBars, "complete", audit.gaps.join());
+});

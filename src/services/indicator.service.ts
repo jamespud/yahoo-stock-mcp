@@ -68,12 +68,16 @@ async function loadIntradayBars(
   barInterval: "1m" | "5m" | "15m" | "30m" | "60m",
   from: string | undefined,
   to: string | undefined,
-  limit: number
+  limit: number,
+  warnings: string[]
 ): Promise<IndicatorBar[] | null> {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
   // "desc" takes the last `limit` bars; the array is still returned ascending
   const rows = await getIntradayBars(symbol, barInterval, from, to, Math.max(1, Math.min(limit, 20000)), "desc");
+  if (rows?.qualityGapCount) {
+    warnings.push(`${rows.qualityGapCount} disputed ${barInterval} bars withheld in the requested date range`);
+  }
   // getIntradayBars returns a { symbol, interval, bars } wrapper; intraday prices are DECIMAL strings too
   return (rows?.bars ?? []).map((r: any) => ({
     date: typeof r.ts === "string" ? r.ts : new Date(r.ts).toISOString().slice(0, 19).replace("T", " "),
@@ -96,9 +100,10 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
   const resolved = request.indicators.map(resolveSelection);
   const maxLookback = Math.max(...resolved.map((r) => r.spec.lookback(r.params)), 0);
 
+  const warnings: string[] = [];
   const needed = limit + maxLookback;
   const rows = request.intraday
-    ? await loadIntradayBars(request.symbol, request.intraday, request.from, request.to, needed)
+    ? await loadIntradayBars(request.symbol, request.intraday, request.from, request.to, needed, warnings)
     : await getIndicatorBars(
         request.symbol,
         interval as "1d" | "1wk" | "1mo",
@@ -111,7 +116,6 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
   const basis: "adjusted" | "raw" = request.intraday ? "raw" : request.basis ?? "adjusted";
   const bars: IndicatorBar[] = applyBasis(rows, basis);
 
-  const warnings: string[] = [];
   if (bars.length < needed) {
     warnings.push(
       `only ${bars.length} bars available; ${needed} were needed for full warm-up (leading values may be null)`

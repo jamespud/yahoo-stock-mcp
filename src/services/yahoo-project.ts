@@ -9,6 +9,7 @@ import { isDiagnostic, YAHOO_CHART_INTERVALS } from "../providers/yahoo-catalog.
 import { makeTask, type Capture } from "../providers/yahoo-contracts.js";
 import { matchesDataId, seriesIdentity } from "../providers/yahoo-observations.js";
 import { isValidIsoDate } from "../validation.js";
+import { closingPrint, intradayCheck, IntradayGaps, regularPeriods } from "./yahoo-intraday.js";
 import { businessError, isClosedDailyBar } from "./yahoo-validation.js";
 import { parseSeriesBody, seriesEntityKey, seriesValueText } from "./yahoo-backfill.js";
 import { captureSource, isTrustedVersion, readVersions, recordVersion, statementAmount, statementWinner, statementVersions } from "./yahoo-quality.js";
@@ -607,7 +608,8 @@ function clearExtendedBars(
 }
 
 function projectChart(
-  db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter, skipped?: ReadonlySet<number>
+  db: SqliteConnection["db"], data: any, capture: Capture, instrument: InstrumentWriter,
+  runId: string, gaps: IntradayGaps, skipped?: ReadonlySet<number>
 ): boolean | null {
   const { interval } = capture.query;
   if (!YAHOO_CHART_INTERVALS.some(value => value === interval)) return false;
@@ -622,6 +624,8 @@ function projectChart(
   if (!Array.isArray(quotes.close)) return false;
   const adj = result.indicators.adjclose?.[0]?.adjclose;
   const observedAt = Date.parse(capture.fetchedAt);
+  const periods = daily ? [] : regularPeriods(result.meta);
+  const check = interval === "1m" || interval === "5m" ? intradayCheck(db, runId, capture, result, periods, gaps) : null;
   const insert = db.prepare(daily
     ? `INSERT INTO daily_bars(instrument_id,trade_date,open,high,low,close,adj_close,volume,source,yahoo_observed_at_ms)
        VALUES (?,?,?,?,?,?,?,?, 'yahoo',?)
@@ -652,12 +656,23 @@ function projectChart(
       instrumentId = instrument(result.meta.symbol);
       if (!daily) clearExtendedBars(db, instrumentId, interval, start, end);
     }
+    const timestamp = iso.slice(0, 19).replace("T", " ");
+    if (closingPrint(periods, ts)) {
+      // Repair only a previous projection of this closing print on replay.
+      db.prepare(`DELETE FROM intraday_bars WHERE instrument_id=? AND bar_interval=? AND ts=?
+        AND source='yahoo' AND yahoo_observed_at_ms=?`).run(instrumentId, interval, timestamp, observedAt);
+      continue;
+    }
+    check?.record(instrumentId, timestamp, ts, [quotes.open?.[i] ?? null, quotes.high?.[i] ?? null,
+      quotes.low?.[i] ?? null, quotes.close[i], volume]);
+    if (interval === "5m") continue;
     const saved = daily
       ? insert.run(instrumentId, iso.slice(0, 10), open, high, low, close, numericText(adj?.[i]), volume, observedAt)
-      : insert.run(instrumentId, iso.slice(0, 19).replace("T", " "), interval, open, high, low, close, volume, observedAt);
+      : insert.run(instrumentId, timestamp, interval, open, high, low, close, volume, observedAt);
     if (saved.changes) latestBar = Math.max(latestBar ?? ts, ts);
   }
   if (instrumentId == null) return false;
+  latestBar = check?.finish(instrumentId, insert) ?? latestBar;
   if (latestBar == null) return true;
   updateCurrency(db, instrumentId, result.meta.currency, observedAt, latestBar);
   if (daily) {
@@ -760,7 +775,7 @@ function isPartialChart(row: any): boolean {
 // A null result means this archive item has no representation in the standard tables.
 async function projectCapture(
   db: SqliteConnection["db"], runId: string, row: any, ambiguous: ReadonlySet<string>,
-  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean, gaps: string[]
+  groups: StatementGroups, instrument: InstrumentWriter, reuseProjected: boolean, gaps: string[], intradayGaps: IntradayGaps
 ): Promise<boolean | null> {
   if (row.error || row.http_status !== 200 || (row.task_status && row.task_status !== "complete" && !isPartialChart(row))) return false;
   const bodyText = (await readCaptureBody(db, runId, row.id)).toString("utf8");
@@ -796,7 +811,7 @@ async function projectCapture(
     switch (capture.dataset) {
       case "quote": return projectQuote(db, data, capture, runId, instrument);
       case "summary": return projectSummary(db, data, capture, instrument, runId);
-      case "chart": return projectChart(db, data, capture, instrument, skipped);
+      case "chart": return projectChart(db, data, capture, instrument, runId, intradayGaps, skipped);
       case "options": return projectOptions(db, data, Date.parse(capture.fetchedAt), instrument);
       case "search": return projectNews(db, data, capture, instrument);
       default: return null;
@@ -809,7 +824,9 @@ async function projectCapture(
     const digest = captureSource(db, runId, capture.id).digest;
     const receipt = reuseProjected && db.prepare(`SELECT instrument_id FROM yahoo_projection_receipts
       WHERE run_id=? AND capture_id=? AND digest=?`).get(runId, capture.id, digest);
-    if (receipt && receipt.instrument_id === instrument(symbol)) return true;
+    // A later minute capture can change an earlier verdict without changing its digest.
+    const recheck = capture.dataset === "chart" && ["1m", "5m"].includes(capture.query.interval);
+    if (receipt && !recheck && receipt.instrument_id === instrument(symbol)) return true;
     const result = write();
     if (result === true) {
       db.prepare(`INSERT OR REPLACE INTO yahoo_projection_receipts(run_id,capture_id,digest,instrument_id)
@@ -891,6 +908,7 @@ export async function project(
   const failures: string[] = [];
   const manifest = JSON.parse(String(db.prepare("SELECT manifest_json FROM yahoo_runs WHERE id=?").get(runId)?.manifest_json ?? "{}"));
   const gaps: string[] = [];
+  const intradayGaps = new IntradayGaps();
   const groups: StatementGroups = new Map();
   let projected = false;
   for (const capture of captures) {
@@ -901,7 +919,7 @@ export async function project(
       continue;
     }
     try {
-      const result = await projectCapture(db, runId, capture, ambiguous, groups, instrument, reuseProjected, gaps);
+      const result = await projectCapture(db, runId, capture, ambiguous, groups, instrument, reuseProjected, gaps, intradayGaps);
       if (result === false) failures.push(`invalid ${label}`);
       if (result === true) projected = true;
     } catch (error: any) {
@@ -915,6 +933,7 @@ export async function project(
       failures.push("financial projection: " + (error?.message ?? error));
     }
   }
+  gaps.push(...intradayGaps.report());
   if (!projected && !failures.length && !gaps.length) gaps.push("no standard business data to project");
   return {
     id: scopeId, required: true,

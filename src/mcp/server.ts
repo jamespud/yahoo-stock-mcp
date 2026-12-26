@@ -343,7 +343,7 @@ server.tool(
 
 server.tool(
   "get_intraday_bars",
-  "Get intraday OHLCV bars (1m/5m/15m/30m/60m) stored in the database. Run sync_stock with mode=intraday_15m etc. to populate.",
+  "Get stored intraday OHLCV bars. Disputed bars are withheld and reported in qualityGaps. A 5m bar is consistent with five 1m bars or unconfirmed.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     interval: z.enum(["1m", "5m", "15m", "30m", "60m"]).default("15m"),
@@ -370,7 +370,7 @@ server.tool(
           z.string().describe('Indicator shorthand, e.g. "RSI" or "MACD(12,26,9)"'),
           z.object({
             name: z.string().describe('Indicator name, e.g. "MACD"'),
-            params: z.record(z.number()).optional().describe("Named parameters; see list_indicators"),
+            params: z.record(z.string(), z.number()).optional().describe("Named parameters; see list_indicators"),
             outputs: z.array(z.string()).optional().describe("Subset of output channels to return"),
           }),
         ])
@@ -619,13 +619,13 @@ server.tool(
 
 server.tool(
   "get_yahoo_analytics",
-  "Inspect, build or query the optional versioned Yahoo analytics warehouse.",
+  "Inspect, build or query the optional versioned Yahoo analytics warehouse. For intraday OHLCV use request.view=bars to count each interval and timestamp once. The default observations view retains revisions. Set requireCorroboration=true in bars to exclude unconfirmed 5m bars.",
   {
     operation: z.enum(["check", "build", "query"]),
     inputId: z.string().trim().min(1).optional(),
     jobId: z.string().trim().min(1).optional(),
     generationId: z.string().trim().min(1).optional(),
-    request: z.record(z.unknown()).optional(),
+    request: z.record(z.string(), z.unknown()).optional(),
   },
   async ({ operation, inputId, jobId, generationId, request }) => guard(async () => {
     if (operation === "check") return { available: await checkWarehouse(AbortSignal.timeout(20_000)) };
