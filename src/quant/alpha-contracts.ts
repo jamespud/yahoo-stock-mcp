@@ -6,8 +6,8 @@ export const alphaPeriod = z.object({
   end: z.string().datetime({ offset: true }),
 }).strict();
 
-export const factorSpec = z.record(z.unknown());
-export const pricingConfig = z.record(z.unknown());
+export const factorSpec = z.record(z.string(), z.unknown());
+export const pricingConfig = z.record(z.string(), z.unknown());
 export const portfolioConfig = z.object({
   top_k: z.number().int().min(1).max(500).optional(),
   weighting: z.literal("equal").optional(),
@@ -136,7 +136,7 @@ const baselineFactorNode = z.object({
   id: z.string().min(1).max(64).regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
   operator: z.string().min(1).max(64),
   inputs: z.array(z.string().min(1).max(64)).min(1).max(2),
-  params: z.record(z.number().finite()).optional(),
+  params: z.record(z.string(), z.number().finite()).optional(),
 }).strict();
 export const baselineFactorSpec = z.object({
   schema_version: z.literal("1.0"),
@@ -375,8 +375,8 @@ export const predictAlphaInput = z.object({
 export const backtestAlphaPortfolioInput = z.object({
   prediction_set_id: alphaHash,
   dataset_id: alphaHash,
-  price_attestation: z.record(z.unknown()).optional(),
-  corporate_action_dataset: z.record(z.unknown()).optional(),
+  price_attestation: z.record(z.string(), z.unknown()).optional(),
+  corporate_action_dataset: z.record(z.string(), z.unknown()).optional(),
   stress_cost_multiplier: z.number().positive().optional(),
   portfolio_config: portfolioConfig.optional(),
 }).strict();
@@ -405,11 +405,11 @@ const researchTrialBudgetInput = z.object({
 export const researchCampaignInput = z.object({
   campaign_name: z.string().min(1).max(160),
   research_objective: z.string().min(1).max(4096),
-  research_scope: z.record(z.unknown()).optional(),
+  research_scope: z.record(z.string(), z.unknown()).optional(),
   development_data_scope: z.object({
     asset_class: z.string().min(1).max(64),
     market: z.string().min(1).max(64),
-    universe_definition: z.record(z.unknown()).optional(),
+    universe_definition: z.record(z.string(), z.unknown()).optional(),
     development_start: instant.optional(),
     development_end: instant.optional(),
     data_provider: z.string().min(1).max(128).optional(),
@@ -418,7 +418,7 @@ export const researchCampaignInput = z.object({
     feature_dataset_ids: z.array(alphaHash).optional(),
     parent_dataset_ids: z.array(alphaHash).optional(),
     price_basis: z.string().min(1).max(64).optional(),
-    label_definitions: z.array(z.record(z.unknown())).optional(),
+    label_definitions: z.array(z.record(z.string(), z.unknown())).optional(),
     calendar_version: z.string().min(1).max(128).optional(),
   }).strict(),
   related_campaign_ids: z.array(alphaHash).optional(),
@@ -435,7 +435,7 @@ const researchHypothesisInput = z.object({
   primary_metric: z.string().min(1).max(128),
   null_hypothesis: z.string().min(1).max(2048),
   comparison_family: z.array(z.string().min(1).max(128)).optional(),
-  candidate_constraints: z.record(z.unknown()).optional(),
+  candidate_constraints: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 const researchSelectionPolicyInput = z.object({
@@ -447,7 +447,7 @@ const researchSelectionPolicyInput = z.object({
   minimum_model_execution_coverage: z.number().min(0).max(1).optional(),
   minimum_end_to_end_coverage: z.number().min(0).max(1).optional(),
   allowed_research_status: z.array(z.string().min(1).max(128)).optional(),
-  stability_constraints: z.record(z.unknown()).optional(),
+  stability_constraints: z.record(z.string(), z.unknown()).optional(),
   tie_break_rule: z.enum(["highest_primary_metric_then_earliest_trial", "earliest_trial"]).optional(),
 }).strict();
 
@@ -456,18 +456,18 @@ export const researchProtocolInput = z.object({
   parent_protocol_hash: alphaHash.optional(),
   modification_reason: z.string().min(1).max(4096).optional(),
   hypothesis_definitions: z.array(researchHypothesisInput).min(1).max(512),
-  candidate_definitions: z.array(z.record(z.unknown())).max(512).optional(),
+  candidate_definitions: z.array(z.record(z.string(), z.unknown())).max(512).optional(),
   allowed_job_kinds: z.array(z.enum(["train_alpha_model", "walk_forward_alpha"])).min(1),
-  data_constraints: z.record(z.unknown()).optional(),
-  development_windows: z.array(z.record(z.unknown())).optional(),
-  label_specifications: z.array(z.record(z.unknown())).optional(),
-  factor_specifications: z.array(z.record(z.unknown())).optional(),
-  hyperparameter_constraints: z.record(z.unknown()).optional(),
-  seed_policy: z.record(z.unknown()).optional(),
-  evaluation_policy: z.record(z.unknown()).optional(),
+  data_constraints: z.record(z.string(), z.unknown()).optional(),
+  development_windows: z.array(z.record(z.string(), z.unknown())).optional(),
+  label_specifications: z.array(z.record(z.string(), z.unknown())).optional(),
+  factor_specifications: z.array(z.record(z.string(), z.unknown())).optional(),
+  hyperparameter_constraints: z.record(z.string(), z.unknown()).optional(),
+  seed_policy: z.record(z.string(), z.unknown()).optional(),
+  evaluation_policy: z.record(z.string(), z.unknown()).optional(),
   selection_policy: researchSelectionPolicyInput.optional(),
-  inference_policy: z.record(z.unknown()).optional(),
-  stopping_policy: z.record(z.unknown()).optional(),
+  inference_policy: z.record(z.string(), z.unknown()).optional(),
+  stopping_policy: z.record(z.string(), z.unknown()).optional(),
   resource_policy: researchTrialBudgetInput.optional(),
   trial_budget: researchTrialBudgetInput.optional(),
 }).strict();
@@ -488,7 +488,7 @@ export const registerAlphaTrialInput = z.object({
   campaign_id: alphaHash,
   protocol_hash: alphaHash,
   hypothesis_id: alphaHash,
-  request: z.record(z.unknown()),
+  request: z.record(z.string(), z.unknown()),
   trial_purpose: z.enum([
     "INITIAL_HYPOTHESIS_TEST", "PARAMETER_VARIATION", "DATA_VARIATION", "FACTOR_VARIATION",
     "ROBUSTNESS_CHECK", "REPRODUCIBILITY_CHECK", "FINAL_REFIT", "POST_HOC_EXPLORATION",

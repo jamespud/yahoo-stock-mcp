@@ -370,7 +370,7 @@ server.tool(
           z.string().describe('Indicator shorthand, e.g. "RSI" or "MACD(12,26,9)"'),
           z.object({
             name: z.string().describe('Indicator name, e.g. "MACD"'),
-            params: z.record(z.number()).optional().describe("Named parameters; see list_indicators"),
+            params: z.record(z.string(), z.number()).optional().describe("Named parameters; see list_indicators"),
             outputs: z.array(z.string()).optional().describe("Subset of output channels to return"),
           }),
         ])
@@ -625,7 +625,7 @@ server.tool(
     inputId: z.string().trim().min(1).optional(),
     jobId: z.string().trim().min(1).optional(),
     generationId: z.string().trim().min(1).optional(),
-    request: z.record(z.unknown()).optional(),
+    request: z.record(z.string(), z.unknown()).optional(),
   },
   async ({ operation, inputId, jobId, generationId, request }) => guard(async () => {
     if (operation === "check") return { available: await checkWarehouse(AbortSignal.timeout(20_000)) };

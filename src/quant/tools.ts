@@ -17,9 +17,9 @@ export function registerQuantTools(server: McpServer): void {
       return { isError: true, content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }] };
     }
   }
-  const strategy = z.record(z.unknown()).describe("Strict DSL definition or Python artifact (mode=python); obtain schemas and isolation status via quant_get_capabilities");
+  const strategy = z.record(z.string(), z.unknown()).describe("Strict DSL definition or Python artifact (mode=python); obtain schemas and isolation status via quant_get_capabilities");
   const executionConfig = z.object({signal_backend: z.enum(["pit", "vector"]).optional().describe("PIT supports explicit multi-timeframe decision grids; vector uses NumPy for one monotone symbol/timeframe with the shared event broker"), initial_cash: z.number().positive().optional(), quantity: z.number().positive().optional(), commission_bps: z.number().min(0).max(10000).optional(), slippage_bps: z.number().min(0).lt(10000).optional(), fill_policy: z.literal("next_bar_open").optional(), currency: z.string().regex(/^[A-Z]{3}$/).optional(), max_positions: z.number().int().min(1).max(500).optional(), max_position_weight: z.number().positive().max(1).optional(), max_gross_exposure: z.number().positive().max(1).optional(), max_order_notional: z.number().positive().optional(), volume_participation: z.number().positive().max(1).optional()}).strict();
-  const parameterValues = z.record(z.number()).optional();
+  const parameterValues = z.record(z.string(), z.number()).optional();
   server.tool("quant_get_capabilities", "Discover deployed quant and Alpha capabilities, dependency availability, stable errors and provider data coverage. Does not imply unavailable provider coverage.", {}, async () => invoke({ method: "capabilities" }));
   server.tool("quant_validate_strategy", "Validate DSL types/time semantics or Python artifact syntax without executing source. Python lifecycle is checked only in an isolated backtest.", { strategy, parameters: parameterValues, symbol: z.string().min(1).max(64).optional() }, async (args) => invoke({ method: "validate", ...args }));
   function registryPath() {
@@ -41,7 +41,7 @@ export function registerQuantTools(server: McpServer): void {
   registerAlphaTools(server, { invoke, stored, registryPath });
 
   server.tool("quant_import_snapshot", "Import immutable explicit market observations with timezone-aware start_time/end_time/available_at. Does not infer provider timestamps or fill missing data.", {
-    bars: z.array(z.record(z.unknown())).min(1).max(10000), calendar_version: z.string().min(1).max(128), actions: z.array(z.record(z.unknown())).max(5000).optional(), calendars: z.array(z.record(z.unknown())).max(50).optional().describe("Explicit exchange schedules; obtain calendar_schema via capabilities. Sessions and timezone participate in snapshot identity."),
+    bars: z.array(z.record(z.string(), z.unknown())).min(1).max(10000), calendar_version: z.string().min(1).max(128), actions: z.array(z.record(z.string(), z.unknown())).max(5000).optional(), calendars: z.array(z.record(z.string(), z.unknown())).max(50).optional().describe("Explicit exchange schedules; obtain calendar_schema via capabilities. Sessions and timezone participate in snapshot identity."),
   }, async (args) => stored({ method: "import_snapshot", ...args }));
   const quantTimeframe = z.enum(["1m", "5m", "15m", "1h", "1d", "1w"]);
   server.tool("quant_get_calendar", "Generate a versioned exchange schedule from the installed calendar library, including holidays, early closes, DST and trading breaks. Returns actual intervals and provenance to save in a snapshot; does not claim historical announcement times or ad hoc future closures.", {
@@ -74,7 +74,7 @@ export function registerQuantTools(server: McpServer): void {
     as_of: z.string().datetime({offset: true}).optional(),
   }, async (args) => stored({method: "resample", ...args}));
   server.tool("quant_run_backtest", "Submit a durable long-only backtest against immutable plan/snapshot. A Python portfolio uses one artifact and isolation policy across symbol bindings and one isolated lifecycle actor; DSL uses bound per-symbol plans.", {
-    plan_id: z.string().min(1).max(128).optional(), portfolio: z.record(z.string().min(1).max(128)).optional().describe("Map execution symbol to immutable plan_id; use this OR plan_id/symbol/timeframe"), data_snapshot_id: z.string().min(1).max(128),
+    plan_id: z.string().min(1).max(128).optional(), portfolio: z.record(z.string(), z.string().min(1).max(128)).optional().describe("Map execution symbol to immutable plan_id; use this OR plan_id/symbol/timeframe"), data_snapshot_id: z.string().min(1).max(128),
     symbol: z.string().min(1).max(64).optional(), timeframe: z.enum(["1m", "5m", "15m", "1h", "1d", "1w"]).optional(),
     config: executionConfig.optional(),
     start: z.string().datetime({ offset: true }).optional(), end: z.string().datetime({ offset: true }).optional(), random_seed: z.number().int().optional().describe("Python seeds standard-library random before module/class loading and exposes ctx.random_seed for custom generators. DSL execution is deterministic."), idempotency_key: z.string().min(1).max(128).optional(),
@@ -87,9 +87,9 @@ export function registerQuantTools(server: McpServer): void {
 
   server.tool("quant_snapshot_from_local", "Snapshot local Yahoo vendor OHLC using a versioned calendar or session schedule. Price basis defaults to unverified and is refused by the broker unless the caller explicitly attests raw historical prices. Availability is modeled as bar end plus declared delay; historical publication/revision timestamps are not known. Missing timeframes fail.", {
     symbol: z.string().min(1).max(64), timeframe: z.enum(["1m", "5m", "15m", "1h", "1d"]),
-    calendar_version: z.string().min(1).max(128).optional(), calendar: z.record(z.unknown()).optional().describe("Schedule from quant_get_calendar; use this OR sessions. Calendar exchange must match the instrument."), publication_delay_seconds: z.number().int().min(0).max(86400),
+    calendar_version: z.string().min(1).max(128).optional(), calendar: z.record(z.string(), z.unknown()).optional().describe("Schedule from quant_get_calendar; use this OR sessions. Calendar exchange must match the instrument."), publication_delay_seconds: z.number().int().min(0).max(86400),
     price_basis: z.enum(["vendor_ohlc_unverified", "raw_attested"]).default("vendor_ohlc_unverified").describe("raw_attested asserts verified executable historical prices, not merely the absence of a separate adj_close field. Supply applicable action terms explicitly."),
-    actions: z.array(z.record(z.unknown())).max(5000).optional(),
+    actions: z.array(z.record(z.string(), z.unknown())).max(5000).optional(),
     sessions: z.array(z.object({date: z.string().refine(isValidIsoDate), open: z.string().datetime({offset: true}), close: z.string().datetime({offset: true})}).strict()).min(1).max(5000).optional(),
   }, async (args) => {
     try {
@@ -120,7 +120,7 @@ export function registerQuantTools(server: McpServer): void {
   const window = z.object({train_start: instant, train_end: instant, validation_start: instant, validation_end: instant, test_start: instant, test_end: instant}).strict();
   server.tool("quant_optimize", "Submit bounded grid search/walk-forward. Train chooses finalists, validation selects one, then only the frozen winner reads test performance. Every interval, candidate, cost scenario and budget is recorded.", {
     strategy_id: z.string().min(1).max(128), data_snapshot_id: z.string().min(1).max(128), symbol: z.string().min(1).max(64),
-    search_space: z.record(z.array(z.number()).min(1).max(100)), windows: z.array(window).min(1).max(10),
+    search_space: z.record(z.string(), z.array(z.number()).min(1).max(100)), windows: z.array(window).min(1).max(10),
     objective: z.enum(["total_return", "max_drawdown"]).optional(), train_top_k: z.number().int().min(1).max(10).optional(), max_trials: z.number().int().min(1).max(100).optional(), max_evaluations: z.number().int().min(1).max(1000).optional(),
     cost_multipliers: z.array(z.number().nonnegative()).min(1).max(5).optional(), config: executionConfig.optional(), random_seed: z.number().int().optional(), idempotency_key: z.string().min(1).max(128).optional(),
   }, async (research) => stored({method: "optimize", research}));
