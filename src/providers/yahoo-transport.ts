@@ -1,4 +1,4 @@
-import { fetch, ProxyAgent, type RequestInit, type Response } from "undici";
+import { Agent, fetch, ProxyAgent, type RequestInit, type Response } from "undici";
 import { createHash, randomUUID } from "node:crypto";
 import { unescape as decodeQueryComponent } from "node:querystring";
 import { setTimeout as delay } from "node:timers/promises";
@@ -389,7 +389,11 @@ function validateTarget(task: YahooTask, url: URL, source: "catalog" | "dynamic"
 }
 
 export const MIN_YAHOO_RETRY_MS = 1000;
-const dispatcher = config.proxyUrl ? new ProxyAgent({ uri: config.proxyUrl, maxHeaderSize: 64 * 1024 }) : undefined;
+// Yahoo financial pages can return ~38 KiB of headers. Keep the larger
+// direct parser limit scoped to that host and retain the configured proxy.
+const maxHeaderSize = 64 * 1024;
+const proxy = config.proxyUrl ? new ProxyAgent({ uri: config.proxyUrl, maxHeaderSize }) : undefined;
+const pageAgent = proxy ?? new Agent({ maxHeaderSize });
 
 function retryDelay(header: string | null, now: number, minimum: number): number {
   if (!header) return MIN_YAHOO_RETRY_MS;
@@ -488,6 +492,7 @@ export class YahooCaptureTransport {
     let response: Response;
     try {
       const request: RequestInit = { ...init, signal, redirect: "manual" };
+      const dispatcher = host === "finance.yahoo.com" ? pageAgent : proxy;
       response = await interruptible(this.fetcher ? this.fetcher(url, request) : fetch(url, { ...request, dispatcher }), signal);
     } catch (error) {
       this.networkError(error);

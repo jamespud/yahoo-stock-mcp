@@ -282,3 +282,42 @@ test("full business audit checks the known-valued field set, even if all names r
   audit.finish();
   assert.ok(issues.some((i) => i.includes("missing valued core")));
 });
+
+test("direct Yahoo template pages accept 38 KiB response headers and reject oversized ones", () => {
+  // Exercise Undici's actual parser without sending credentials or using the public network.
+  const script = `
+    import { createServer } from "node:http";
+    import { createRequire } from "node:module";
+    import assert from "node:assert/strict";
+    const undici = createRequire(process.cwd() + "/package.json")("undici");
+    const original = undici.fetch;
+    let size = 38;
+    const server = createServer((_, res) => {
+      res.setHeader("x-fixture", "x".repeat(size * 1024));
+      res.end("fixture");
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      undici.fetch = (_, init) => original("http://127.0.0.1:" + server.address().port, init);
+      const { YahooCaptureTransport, YahooTransportDiagnostic } = await import("./src/providers/yahoo-transport.ts");
+      const { makeTask } = await import("./src/providers/yahoo-contracts.ts");
+      const path = "/quote/AAPL/financials/";
+      const task = makeTask({ dataset: "discovery-page", scopeKey: "templates:shared", variant: path,
+        request: { host: "finance.yahoo.com", path, method: "GET", purpose: "discovery-page", persistBody: false } });
+      const transport = new YahooCaptureTransport({ maxRetries: 0 });
+      assert.equal((await transport.capture(task)).status, 200);
+      size = 70;
+      const diagnostic = new YahooTransportDiagnostic();
+      assert.equal((await transport.capture(task, { diagnostic })).status, 0);
+      assert.equal(diagnostic.causeCode, "UND_ERR_HEADERS_OVERFLOW");
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+  `;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    encoding: "utf8", timeout: 10000,
+    env: { ...process.env, YAHOO_STOCK_MCP_PROXY_URL: "", YAHOO_STOCK_MCP_REQUEST_DELAY_MS: "0" },
+  });
+  assert.equal(child.status, 0, child.stderr);
+});
