@@ -2,7 +2,8 @@ import { applyBasis } from "../indicators/basis.js";
 import { lastNonNull } from "../indicators/math.js";
 import { normalizeParams, parseIndicatorToken, resolveIndicator, suggestNames } from "../indicators/registry.js";
 import type { IndicatorBar, IndicatorSpec, Params, Series } from "../indicators/types.js";
-import { getIndicatorBars, getInstrument, getIntradayBars, toNumOrNull } from "./query.service.js";
+import type { MinuteRisk } from "./minute-risk.js";
+import { getIndicatorBars, getIntradayBars, toNumOrNull } from "./query.service.js";
 
 export interface IndicatorSelection {
   name: string;
@@ -31,6 +32,7 @@ export interface IndicatorResult {
   series: Array<Record<string, number | string | null>>;
   latest: Record<string, number | null>;
   warnings: string[];
+  minuteRisk?: MinuteRisk;
 }
 
 interface Resolved {
@@ -70,24 +72,32 @@ async function loadIntradayBars(
   to: string | undefined,
   limit: number,
   warnings: string[]
-): Promise<IndicatorBar[] | null> {
-  const inst = await getInstrument(symbol);
-  if (!inst) return null;
-  // "desc" takes the last `limit` bars; the array is still returned ascending
-  const rows = await getIntradayBars(symbol, barInterval, from, to, Math.max(1, Math.min(limit, 20000)), "desc");
-  if (rows?.qualityGapCount) {
+) {
+  // Include warm-up but do not attribute earlier disputes to these inputs.
+  const rows = await getIntradayBars(symbol, barInterval, from, to, limit, "desc", "input");
+  if (!rows) return null;
+  if (rows.qualityGapCount) {
     warnings.push(`${rows.qualityGapCount} disputed ${barInterval} bars withheld in the requested date range`);
   }
-  // getIntradayBars returns a { symbol, interval, bars } wrapper; intraday prices are DECIMAL strings too
-  return (rows?.bars ?? []).map((r: any) => ({
-    date: typeof r.ts === "string" ? r.ts : new Date(r.ts).toISOString().slice(0, 19).replace("T", " "),
+  const { minuteRisk } = rows;
+  if (minuteRisk?.affectedCount) {
+    const { affectedCount, windowCount } = minuteRisk;
+    warnings.push(
+      `Calculation used ${affectedCount} 1m bar${affectedCount === 1 ? "" : "s"} from ` +
+      `${windowCount} disputed 5m window${windowCount === 1 ? "" : "s"}, counting any warm-up inputs.`
+    );
+  }
+  const bars: IndicatorBar[] = rows.bars.map(r => ({
+    date: typeof r.ts === "string" ? r.ts : r.ts.toISOString().slice(0, 19).replace("T", " "),
     open: toNumOrNull(r.open),
     high: toNumOrNull(r.high),
     low: toNumOrNull(r.low),
     close: toNumOrNull(r.close),
     adjClose: null,
     volume: toNumOrNull(r.volume),
+    ...(r.disputedWindowStartMs != null && { disputedWindowStartMs: r.disputedWindowStartMs }),
   }));
+  return { bars, minuteRisk };
 }
 
 /** Main entry point: fetch → basis → compute → tail `limit` points → assemble. */
@@ -102,15 +112,12 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
 
   const warnings: string[] = [];
   const needed = limit + maxLookback;
-  const rows = request.intraday
+  const intraday = request.intraday
     ? await loadIntradayBars(request.symbol, request.intraday, request.from, request.to, needed, warnings)
-    : await getIndicatorBars(
-        request.symbol,
-        interval as "1d" | "1wk" | "1mo",
-        request.from,
-        request.to,
-        needed
-      );
+    : undefined;
+  const rows = intraday === undefined
+    ? await getIndicatorBars(request.symbol, request.interval ?? "1d", request.from, request.to, needed)
+    : intraday?.bars;
   if (!rows) throw new Error(`instrument not found in DB: ${request.symbol} (run sync_stock first)`);
 
   const basis: "adjusted" | "raw" = request.intraday ? "raw" : request.basis ?? "adjusted";
@@ -137,6 +144,7 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
   const startIdx = bars.length - tail;
   const series = bars.slice(-tail).map((bar, i) => {
     const row: Record<string, number | string | null> = { date: bar.date };
+    if (bar.disputedWindowStartMs != null) row.disputedWindowStartMs = bar.disputedWindowStartMs;
     for (const ch of channels) row[ch.key] = ch.series[startIdx + i] ?? null;
     return row;
   });
@@ -158,5 +166,6 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
     series,
     latest,
     warnings,
+    ...(intraday?.minuteRisk && { minuteRisk: intraday.minuteRisk }),
   };
 }

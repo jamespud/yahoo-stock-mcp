@@ -13,6 +13,7 @@ export type IndicatorGroup =
 
 export interface IndicatorBar {
   date: string;
+  disputedWindowStartMs?: number;
   open: number | null;
   high: number | null;
   low: number | null;

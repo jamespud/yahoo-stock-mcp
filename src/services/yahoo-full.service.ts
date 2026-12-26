@@ -592,7 +592,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
   const drain = options.drainDepth || (["partial","success"].includes(run.status) && run.manifest.universe?.length);
   const db = await sqliteDatabase();
   const calendar = db.prepare("SELECT calendar_json FROM yahoo_runs WHERE id=?").get(runId);
-  const {refresh, stock}: {refresh?: Refresh; stock?: StockPlan} = JSON.parse(calendar?.calendar_json ?? "{}");
+  const {refresh, stock, recheck}: {refresh?: Refresh; stock?: StockPlan; recheck?: unknown} = JSON.parse(calendar?.calendar_json ?? "{}");
   const light = stock?.compact;
   const pendingWork = turn?.continuing || await recoverYahooQueue(runId);
   if (!drain && !pendingWork && ["success", "partial", "failed"].includes(run.status)) return reportFor(runId, run.startedAt);
@@ -1063,7 +1063,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
         issue = reason;
       }
     } else {
-      const narrowed = narrowerChart(task,capture,now());
+      const narrowed = recheck ? null : narrowerChart(task,capture,now());
       if (narrowed) {
         children.push(narrowed);
         status = "complete";

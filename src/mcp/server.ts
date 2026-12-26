@@ -1,3 +1,4 @@
+import { readRevisions } from "../services/yahoo-recheck.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -343,7 +344,7 @@ server.tool(
 
 server.tool(
   "get_intraday_bars",
-  "Get stored intraday OHLCV bars. Disputed bars are withheld and reported in qualityGaps. A 5m bar is consistent with five 1m bars or unconfirmed.",
+  "Get stored intraday OHLCV bars. Disputed 5m bars are withheld and reported in qualityGaps. Affected 1m bars remain available with disputedWindowStartMs and a minuteRisk summary.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     interval: z.enum(["1m", "5m", "15m", "30m", "60m"]).default("15m"),
@@ -361,7 +362,7 @@ server.tool(
 
 server.tool(
   "get_indicators",
-  "Compute technical indicators from stored bars (SMA/EMA/RSI/MACD/KDJ/ATR/ADX/OBV/BBANDS/... call list_indicators for the full catalog). Returns a date-aligned series plus the latest value per channel.",
+  "Compute technical indicators from stored bars (SMA/EMA/RSI/MACD/KDJ/ATR/ADX/OBV/BBANDS/... call list_indicators for the full catalog). Returns a date-aligned series plus the latest value per channel. For 1m, check minuteRisk before using values derived from disputed windows, including warm-up inputs.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
     indicators: z
@@ -546,8 +547,9 @@ server.tool(
 
 server.tool(
   "get_yahoo_coverage",
-  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset.",
+  "Inspect persistent Yahoo run coverage: task/capture/leaf counts, status, byte ranges and issues per dataset. For completed paired rechecks, pass runId and view=revisions to page the changed native bars.",
   {
+    view: z.enum(["coverage", "revisions"]).optional(),
     runId: z.string().optional(),
     dataset: z.string().optional(),
     scopeKey: z.string().optional(),
@@ -555,7 +557,12 @@ server.tool(
     limit: z.number().int().min(1).max(500).optional().default(100),
     offset: z.number().int().min(0).optional().default(0),
   },
-  async (filters) => guard(() => readYahooCoverage(filters))
+  async ({view, ...filters}) => guard(async () => {
+    if (view !== "revisions") return readYahooCoverage(filters);
+    if (!filters.runId || filters.dataset || filters.scopeKey || filters.status)
+      throw new Error("view=revisions requires runId and accepts only limit and offset");
+    return readRevisions(filters.runId, filters.offset, filters.limit);
+  })
 );
 
 server.tool(
@@ -619,7 +626,7 @@ server.tool(
 
 server.tool(
   "get_yahoo_analytics",
-  "Inspect, build or query the optional versioned Yahoo analytics warehouse. For intraday OHLCV use request.view=bars to count each interval and timestamp once. The default observations view retains revisions. Set requireCorroboration=true in bars to exclude unconfirmed 5m bars.",
+  "Inspect, build or query the optional versioned Yahoo analytics warehouse. For intraday OHLCV use request.view=bars to count each interval and timestamp once. The default observations view retains revisions. In bars, requireCorroboration=true excludes unconfirmed 5m bars. Set excludeDisputedMinutes=true to also omit 1m inputs from disputed 5m windows. Check minuteRisk for affected counts.",
   {
     operation: z.enum(["check", "build", "query"]),
     inputId: z.string().trim().min(1).optional(),

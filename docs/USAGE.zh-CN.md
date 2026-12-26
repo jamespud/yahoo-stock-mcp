@@ -129,6 +129,18 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 
 `get_intraday_bars` 将一致的 5m 标为 `consistent`，证据不足标为 `unconfirmed`。同源一致性无法证明交易所真值。若有分歧，同步返回 `limited`，标准行情和指标排除争议值。查询返回日期范围内的 `qualityGapCount` 和最多 20 个 `qualityGaps`，指标返回警告。再次同步受影响的周期后会复核，恢复时保留 Yahoo 原始行情和观测时间。
 
+`1m` 保留原值。受影响的行带 `disputedWindowStartMs`（UTC 毫秒）。分歧只能定位到五分钟窗口，无法确定其中哪根有误。`minuteRisk` 对请求范围内符合条件的分钟和窗口分别去重计数。例如 `{"affectedCount":95,"windowCount":19,"excludedCount":0}` 表示保留了 95 根受影响的分钟线，缺口数不变。`windows` 最多列 20 个示例，更多时 `truncated` 为真。`get_indicators` 按实际计算输入统计风险，含预热行，使用了争议分钟时另附警告。
+
+用双周期复核刷新单个标的的争议窗口。预演不联网、不写库。执行须指定正整数请求上限，可用 `--max-bytes` 限制抓取字节数。恢复时的限额按同一任务累计计算。
+
+```bash
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --dry-run
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
+yahoo-stock-mcp sync --resume <runId> --max-requests 8
+```
+
+两个周期的证据都完整且更新时才一起发布。成功退出码为 0，暂停或受限为 2，失败为 1。`recheck` 显示未解决窗口和各周期修订数，包含原争议窗口外可比行情的修订。用 `get_yahoo_coverage` 传入 `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}`，按 `nextOffset` 翻页。新建分析版本后可查询已提交的修订。
+
 日线响应里若部分高低开收价格矛盾，其他有效且已收盘的行情仍会入库，状态为 `limited`，并列出跳过的数量和最多五个日期。异常行情不进入标准表和分析库。全部行情异常时仍会失败。期权标的匹配且确实没有到期日时也会返回 `limited`。
 
 离线导入接受从 0001 开始、连续且校验和正确、最后版本在 0001 至 0007 之间的迁移记录。升级只在独立副本上执行。导入会跟随符号链接读取实际数据库和 WAL。主文件有多个硬链接时，预演和导入均会拒绝，避免漏读其他文件名对应的 WAL。请使用独立的一致性 SQLite 快照。
@@ -160,12 +172,14 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <可选续跑ID>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
-yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true,"excludeDisputedMinutes":true}'
 ```
 
 开启 `requireLatest` 后，若请求代次落后或仍有待发布数据，查询会返回 `state: "not_ready"` 和空结果。即使尚未冻结输入，已提交且未被发布代覆盖的相关采集也会计入 `pendingCommits`。其他市场的同一财报出现冲突时，已发布且仍被视为可信的受影响记录也会计入待处理数。关闭该选项可继续读取固定旧代。按 `asOfMs` 查询成员时，先选取当时可见的最新成员版本，再检查有效期。
 
 `intraday` 默认视图 `observations` 保留历次观测，直接相加会重复计算成交量。统计行情时用 `view: "bars"`，再按周期分别汇总。每个市场、标的、周期和起始时刻只选截止 `asOfMs` 可见的最新合格观测，同刻冲突报错。先选取版本并排除已知分歧，再计数和分页。`requireCorroboration: true` 还会排除缺少完整对照的 5m。分析只使用该代中当时可见的证据。旧分区缺少时段信息时需新建分析版本。升级或更换视图后从第一页重新查询。
+
+`intraday` 的 `bars` 视图支持 `excludeDisputedMinutes: true`，在分页前排除争议窗口内的 1m 行，和 `requireCorroboration` 独立生效。默认保留这些行并标记。每页的 `minuteRisk` 都统计整个查询范围，只有被排除的行才增加 `qualityGapCount`。起止时间切在窗口内部时仍使用相邻证据。切换任一开关后需重新分页。
 
 重复使用已提交的 `--job-id` 会直接返回原结果，无需启动 Python。新作业可在中断后续跑。
 
@@ -180,6 +194,14 @@ node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-
 ```
 
 导入验收以源库主文件大小核对 25% 存储目标。使用 `--db` 验收时通过 `--baseline-bytes` 传入原始大小，未提供基准则空间结果为未验证。验收器核对捕获和对象的关联，并按写入回执和观测时间比对日线与分钟线收盘价。`--packed` 额外通过本地 npm 包启动 stdio 回放。单独执行 `--live` 只核对三个市场的对照请求，不能证明目录全覆盖。
+
+若要分项离线验收，使用 `--space-policy split`，不能同时传入 `--baseline-bytes` 或 `--live`。以下限额仅作示例。
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./split-import --space-policy split --max-bytes 150000000 --max-total-bytes 500000000
+```
+
+查看 `results.storage` 的三项结果。`fidelity` 要求归档完整，有源快照时还要核对业务列、行值和重复次数。无源快照时业务保真标为未验证。`compression` 用导入后的 Yahoo 表和索引页加去重压缩对象字节，除以原 Yahoo 表及索引页字节。这个诊断比例和原 `space` 结果均不决定分项模式的退出码。`capacity` 执行已配置的容量限制。`--max-bytes` 覆盖主库、WAL 和对象，`--max-total-bytes` 另含分析仓库，暂存区只计一次。无法测量或超过指定限额均失败，未设置的限额显示为未配置。
 
 ### 模板目录与历史回填
 

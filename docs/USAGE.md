@@ -129,6 +129,18 @@ Migration 0034 records the latest Yahoo 1m and 5m evidence. Refresh both interva
 
 `get_intraday_bars` marks a matching 5m bar `consistent` and one without enough evidence `unconfirmed`. Agreement within Yahoo does not establish exchange accuracy. A disagreement makes sync `limited` and withholds the bar from standard reads and indicators. Reads report `qualityGapCount` and up to 20 `qualityGaps` for the date range. Indicators include a warning. Refreshing the affected interval rechecks the bar and can restore the native value with its original observation time.
 
+For `1m`, the original values stay in the result. Each affected bar carries `disputedWindowStartMs` (UTC milliseconds). A dispute identifies a five-minute window, without identifying which input changed. `minuteRisk` counts the eligible minutes and distinct windows across the requested range. For example, `{"affectedCount":95,"windowCount":19,"excludedCount":0}` leaves the gap count unchanged. `windows` shows up to 20 examples and `truncated` signals more. `get_indicators` reports the risk of the inputs it used, including warm-up rows, and warns when affected minutes contributed.
+
+Use a paired recheck to refresh disputed windows for one symbol. Preview is offline and does not write to the database. Execution requires a positive request ceiling. An optional `--max-bytes` caps captured bytes. Resume uses cumulative limits for the same run.
+
+```bash
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --dry-run
+yahoo-stock-mcp sync --symbol AAPL --recheck-disputes --max-requests 4
+yahoo-stock-mcp sync --resume <runId> --max-requests 8
+```
+
+Only complete, newer pairs publish together. Exit 0 means success, 2 means paused or limited, and 1 means failure. Inspect `recheck` for unresolved windows and changes per interval. Changes include comparable bars outside the original disputes. Page them via `get_yahoo_coverage` with `{"view":"revisions","runId":"<runId>","limit":20,"offset":0}` and follow `nextOffset`. Build a new analytics generation to see committed changes.
+
 A daily response with inconsistent OHLC ranges and other valid closed bars is `limited`. The sync reports the number skipped and up to five dates. Invalid ranges are excluded from bars and analytics. An entirely invalid response still fails. A matching options root with no listed expiries is also `limited`.
 
 Offline import accepts a consecutive, checksum-verified migration history starting at 0001 and ending at any version through 0007. Only the separate copy is upgraded. Import follows symlinks to locate the database and its WAL. Preview and import both reject databases with multiple hard links because a different filename may have its own WAL. Use an independent, consistent SQLite snapshot.
@@ -160,12 +172,14 @@ yahoo-stock-mcp analytics check
 yahoo-stock-mcp analytics build --input-id <inputId> --job-id <optional-resume-id>
 yahoo-stock-mcp analytics query --generation-id <generationId> --request '{"query":"daily","market":"US","asOfMs":1700000000000}'
 yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"members","requireLatest":true,"asOfMs":1700000000000}'
-yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true}'
+yahoo-stock-mcp analytics query --generation-id latest --request '{"query":"intraday","symbols":["AAPL"],"view":"bars","requireCorroboration":true,"excludeDisputedMinutes":true}'
 ```
 
 With `requireLatest` enabled, a query returns `state: "not_ready"` and no rows if the requested generation is behind or publication is pending. The `pendingCommits` count includes relevant committed captures missing from the published generations, even before an input is frozen. The count also includes published financial evidence invalidated by a conflict in another market while the current generation still trusts it. Disable this option to read a pinned older generation. Member queries with `asOfMs` check expiry after selecting the newest version visible at that time.
 
 The default `intraday` view, `observations`, preserves revisions. Summing it can count volume repeatedly. For totals, use `view: "bars"` and sum each interval separately. Each market, symbol, interval and start time has one latest eligible observation visible at `asOfMs`. Conflicting ties fail the query. Selection and dispute filtering precede counting and pagination. Set `requireCorroboration: true` to also exclude unconfirmed 5m bars. Checks use only evidence visible in the pinned generation at the cutoff. Build a new generation for older partitions missing session evidence. Restart pagination after upgrading or switching views.
+
+In `intraday` bars, `excludeDisputedMinutes: true` removes 1m rows belonging to disputed windows before pagination. It works independently of `requireCorroboration`. By default these rows retain their marker. Each page repeats the same `minuteRisk` summary for the whole query. Only excluded rows increase `qualityGapCount`. A range starting or ending inside a window still uses adjacent evidence. Restart pagination when changing either flag.
 
 Reusing a committed `--job-id` returns the original result without starting Python. A new job can resume after an interrupted build.
 
@@ -180,6 +194,14 @@ node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./audit-
 ```
 
 Import verification uses the source database size for the 25% storage target. With `--db`, pass the original size as `--baseline-bytes` to evaluate this target. Without a baseline the space result is unverified. The verifier checks capture bindings and compares receipted daily and intraday closes at matching observation times. `--packed` adds local npm package replay over stdio. The separate `--live` controls sample three markets and do not certify full directory coverage.
+
+For separate offline checks, use `--space-policy split` without `--baseline-bytes` or `--live`. The following limits are examples.
+
+```bash
+node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./split-import --space-policy split --max-bytes 150000000 --max-total-bytes 500000000
+```
+
+Read `results.storage` for the three outcomes. `fidelity` requires archive integrity and, with a source snapshot, the same business columns and rows including duplicates. Without a source, business fidelity is unverified. `compression` reports the Yahoo table and index pages plus unique compressed objects relative to the original Yahoo pages. This diagnostic and the legacy `space` result do not decide the split exit code. `capacity` enforces configured limits. `--max-bytes` covers the database, WAL and objects. `--max-total-bytes` includes the warehouse, counting staging once. An unmeasurable or exceeded limit fails verification. Unset limits are reported as unconfigured.
 
 ### Template catalog and backfill
 
