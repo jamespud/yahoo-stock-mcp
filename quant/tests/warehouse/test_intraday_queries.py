@@ -473,3 +473,15 @@ def test_ineligible_hidden_five_cannot_pull_a_hidden_minute_conflict(read):
     rows = [bar(comparisonEligible=False), *minutes(), bar("1m", 1, 910_000, volume=1)]
     result = read(rows, view="bars", fromMs=4 * MINUTE)
     assert result["minuteRisk"] == NO_RISK and result["rows"] == [rows[5]]
+
+
+def test_same_market_without_venue_preserves_native_dispute(read):
+    # Some Yahoo charts resolve their market from the region and currency only.
+    rows = [dict(row, exchange="") for row in [bar(volume=1), *minutes()]]
+    result = read(rows, view="bars")
+    assert result["qualityGapCount"] == 1
+    assert result["minuteRisk"]["affectedCount"] == 5
+    assert all(row["interval"] == "1m" for row in result["rows"])
+    strict = read(view="bars", excludeDisputedMinutes=True)
+    assert strict["rows"] == []
+    assert strict["qualityGapCount"] == 6

@@ -64,7 +64,7 @@ def _latest(history, as_of):
 
 def _comparable(row):
     volume = row.get("volume")
-    return (row["comparisonEligible"] is True and bool(row["currency"]) and bool(row["exchange"])
+    return (row["comparisonEligible"] is True and bool(row["currency"]) and row["exchange"] is not None
             and row.get("source", "yahoo") == "yahoo"
             and row.get("adjustment", "price_return_unadjusted") == "price_return_unadjusted"
             and all(type(row.get(k)) in (float, int) and 0 < row[k] <= _MAX_FLOAT32
