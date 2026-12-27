@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDatabase } from "../src/storage/database.js";
-import { initSqliteSchema } from "../src/storage/migrations.js";
+import { applySqliteMigrations, initSqliteSchema, loadSqliteMigrations } from "../src/storage/migrations.js";
 import { closeStorageBackend } from "../src/storage/sqlite.js";
 import { getBars, getFinancials, getQuote } from "../src/services/query.service.js";
 import { fileURLToPath } from "node:url";
@@ -230,7 +230,63 @@ async function testYahooSync() {
   }
 }
 
+async function testUpgradeGuidance() {
+  const tmp = mkdtempSync(resolve(tmpdir(), "yahoo-upgrade-"));
+  const path = resolve(tmp, "old stocks.db");
+  const env = { YAHOO_STOCK_MCP_SQLITE_PATH: path };
+  const migrations = loadSqliteMigrations();
+  try {
+    const old = openDatabase(path);
+    try {
+      applySqliteMigrations(old, migrations.slice(0, 1));
+      old.db.exec("INSERT INTO instruments (symbol, name) VALUES ('AAPL', 'Apple')");
+    } finally {
+      old.close();
+    }
+    const before = readFileSync(path);
+    for (const args of [["server"], ["sync", "--symbol", "AAPL", "--dry-run"], ["db:migrate"]]) {
+      const result = spawnSync(process.execPath, ["--import", "tsx", cliEntry, ...args], {
+        cwd: root, env: { ...process.env, ...env }, input: "", encoding: "utf8", timeout: 10000,
+      });
+      assert.equal(result.status, 1, args.join(" "));
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /db:import-yahoo --source .* --target .* --dry-run/);
+      assert.match(result.stderr, /YAHOO_STOCK_MCP_SQLITE_PATH/);
+      assert.doesNotMatch(result.stderr, /no such (table|column)/);
+    }
+    const target = resolve(tmp, "v6");
+    const args = ["db:import-yahoo", "--source", path, "--target", target];
+    const preview = await runCli([...args, "--dry-run"], env);
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).sealed, false);
+    assert.equal(existsSync(target), false);
+    const imported = await runCli(args, env);
+    assert.equal(imported.code, 0, imported.stderr);
+    assert.equal(JSON.parse(imported.stdout).sealed, true);
+    assert.deepEqual(readFileSync(path), before);
+    const current = resolve(target, "old stocks.db");
+    const ready = await runCli(["sync", "--all", "--dry-run", "--sqlite", current], env);
+    assert.equal(ready.code, 0, ready.stderr);
+    assert.match(ready.stdout, /AAPL/);
+
+    const pending = resolve(tmp, "pending.db");
+    const v6 = openDatabase(pending);
+    try {
+      applySqliteMigrations(v6, migrations.slice(0, -1));
+    } finally {
+      v6.close();
+    }
+    const result = await runCli(["sync", "--all", "--dry-run", "--sqlite", pending], env);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /db:migrate/);
+    assert.doesNotMatch(result.stderr, /db:import-yahoo/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
+  await testUpgradeGuidance();
   await testYahooSync();
   const validReleaseTag = spawnSync(process.execPath, [releaseTagScript, `v${pkg.version}`], {
     cwd: root,
@@ -360,11 +416,15 @@ async function main() {
   }
 
   // command-specific help.
-  for (const topic of ["sync", "server", "db:init", "db:migrate"]) {
+  for (const topic of ["sync", "server", "db:init", "db:migrate", "db:import-yahoo"]) {
     const r = await runCli(["help", topic]);
     assert.equal(r.code, 0, `help ${topic} exit code`);
     assert.match(r.stdout, /Usage:/, `help ${topic} shows usage`);
   }
+  const importHelp = await runCli(["db:import-yahoo", "--help"]);
+  assert.equal(importHelp.code, 0);
+  assert.match(importHelp.stdout, /--source .* --target .* --dry-run/);
+  assert.match(importHelp.stdout, /YAHOO_STOCK_MCP_SQLITE_PATH/);
   const syncHelp = await runCli(["sync", "--help"]);
   assert.equal(syncHelp.code, 0, "sync --help exit code");
   assert.match(syncHelp.stdout, /--symbol/, "sync --help mentions --symbol");

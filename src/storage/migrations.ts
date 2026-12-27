@@ -10,7 +10,7 @@ import { constants, copyFileSync, existsSync, readFileSync, readdirSync } from "
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SqliteConnection } from "./database.js";
-import { openDatabase, withTransaction } from "./database.js";
+import { openDatabase, openReadOnlyDatabase, withTransaction } from "./database.js";
 import { migrateYahooFinancialEvidence } from "../services/yahoo-quality.js";
 
 /** Package root when compiled to dist/storage/migrations.js (``../..``) or run from src/storage. */
@@ -70,6 +70,36 @@ export function appliedMigrations(conn: SqliteConnection): Map<string, { name: s
   );
 }
 
+export class SchemaUpgradeRequired extends Error {}
+
+function legacyUpgradeError(reason: string) {
+  return new SchemaUpgradeRequired(
+    reason + ". Stop writers and use the offline importer on a consistent snapshot.\n" +
+    "Example preview: yahoo-stock-mcp db:import-yahoo --source old.db --target ./v6-import --dry-run\n" +
+    "Repeat without --dry-run, then set YAHOO_STOCK_MCP_SQLITE_PATH to the imported file before restarting."
+  );
+}
+
+/** Check existing installations before starting MCP or planning a sync. Never migrate implicitly. */
+export function checkRuntimeSchema(path: string | undefined): void {
+  if (!path || !existsSync(path)) return;
+  const db = openReadOnlyDatabase(path);
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations'").get()) return;
+    const version = db.prepare("SELECT max(version) AS version FROM schema_migrations").get()?.version;
+    if (typeof version !== "string") return;
+    if (version < "0008") throw legacyUpgradeError(`SQLite schema ${version} predates v6`);
+    const pending = readdirSync(SQLITE_MIGRATIONS_DIR).some(
+      file => MIGRATION_FILE_RE.test(file) && file.slice(0, -4) > version
+    );
+    if (pending) {
+      throw new SchemaUpgradeRequired(`SQLite schema ${version} has pending migrations. Run yahoo-stock-mcp db:migrate before restarting.`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Apply every pending migration in order, then return the versions that were newly applied.
  *
@@ -92,7 +122,7 @@ export function applySqliteMigrations(
       for (const { name } of tables) {
         const table = String(name).replaceAll('"', '""');
         if (conn.db.prepare(`SELECT 1 FROM main."${table}" LIMIT 1`).get()) {
-          throw new Error(`migration ${crossing.version} cannot upgrade a v5 database in place; use the offline importer`);
+          throw legacyUpgradeError(`migration ${crossing.version} cannot upgrade a v5 database in place`);
         }
       }
       return runMigrations(conn, migrations, true);

@@ -16,6 +16,14 @@
 
 这是一个股票市场数据 MCP server，通过 Yahoo Finance 与 Investing.com 的非官方集成获取数据，写入本地 SQLite，并通过 MCP tools 查询。
 
+## v0.6.0 发布说明
+
+**从 0.5.x 升级时**，先停止写入，按[离线导入步骤](docs/USAGE.zh-CN.md#从-05x-升级)将 SQLite 快照导入新目录，再切换 MCP 配置并重启。已有数据的旧库无法通过 `db:migrate` 原地升级。请保留原库以便回退。
+
+**请检查定时同步脚本。** `sync --full` 现在默认使用 Yahoo `all`，批量同步也一样，请求量和存储开销可能大幅增加。仅需核心数据时使用 `--full --yahoo compact`，扩大采集范围前可用 `--dry-run` 预估请求量。
+
+本版新增 Yahoo 断点续采、分钟线修订复核和可选的时点分析仓库。Alpha 研究支持实验登记和滚动验证，解读结果前请查看[研究限制](docs/QUANT_ALPHA_STATUS.md)。
+
 ## 核心能力
 
 - 同步行情、基本面、比率、分红、盈利、持有人、新闻、期权、事件和板块数据；
@@ -36,7 +44,7 @@
 
 ## Codex Plugin
 
-仓库同时提供 portable Agent Plugin，把 7 个 Skills 与 MCP server 配置打包在一起。先把仓库添加为
+仓库同时提供 portable Agent Plugin，把 10 个 Skills 与 MCP server 配置打包在一起。先把仓库添加为
 Codex marketplace source：
 
 ```bash
@@ -45,7 +53,7 @@ codex plugin marketplace add jamespud/yahoo-stock-mcp
 
 然后在支持的 Plugins Directory 中安装 **Yahoo Stock MCP**。插件内的 stdio server 会启动与
 plugin manifest 版本一致的 npm 包。需要 Node.js >= 22.13 以及本地 `YAHOO_STOCK_MCP_*` 配置；
-SQLite 数据库会在用户数据目录中自动创建，无需任何外部数据库服务。数据库和代理凭据不会写入
+新库先执行 `db:init`，再将客户端的 `YAHOO_STOCK_MCP_SQLITE_PATH` 指向同一文件。数据库和代理凭据不会写入
 插件文件。若只安装 Skills，请查看
 [skills/README.md](./skills/README.md)。
 
@@ -83,7 +91,7 @@ scheduled live-provider canary 会 hard-gate Yahoo 以及 Investing 的数据契
 ## 运行要求
 
 - Node.js >= 22.13
-- 无需数据库服务：首次使用时自动创建本地 SQLite 文件
+- 使用本地 SQLite 文件，无需外部数据库服务
 - provider 访问受上方提示及上游条款约束
 
 安装和命令请继续阅读 **[docs/USAGE.zh-CN.md](./docs/USAGE.zh-CN.md)**。

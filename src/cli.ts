@@ -10,7 +10,7 @@ import { summarizeBatchSyncStatus, syncSectors, type IntradayInterval } from "./
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
 import { openDatabase } from "./storage/database.js";
-import { initSqliteSchema } from "./storage/migrations.js";
+import { checkRuntimeSchema, initSqliteSchema, SchemaUpgradeRequired } from "./storage/migrations.js";
 
 const INTRADAY_INTERVALS = ["1m", "5m", "15m", "30m", "60m"] as const;
 
@@ -27,7 +27,8 @@ Usage:
 Commands:
   server                 Start the MCP server over stdio (default with no arguments)
   db:init                Create the database if missing, then bootstrap schema + migrations
-  db:migrate             Apply pending schema migrations to an existing database
+  db:migrate             Apply pending migrations to a v6 database
+  db:import-yahoo        Upgrade a 0.5.x SQLite snapshot into a separate directory
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
   schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics without business writes
@@ -43,8 +44,8 @@ Run '${NAME} help <command>' for command-specific help.
 
 Examples:
   ${NAME} --version
-  ${NAME} sync --symbol NVDA --full
-  ${NAME} sync --all --full
+  ${NAME} sync --symbol NVDA --full --yahoo compact
+  ${NAME} sync --all --full --yahoo compact
   ${NAME} sync --sectors
   ${NAME} server`;
 
@@ -117,24 +118,34 @@ Usage:
 
 const DBINIT_HELP = `Initialise the local SQLite database.
 
-SQLite is the only backend in v0.5.0. The database file defaults to a per-user data directory
+The SQLite database file defaults to a per-user data directory
 ($XDG_DATA_HOME/yahoo-stock-mcp/stocks.db on Linux, ~/Library/Application Support on macOS,
 %APPDATA% on Windows); override it with YAHOO_STOCK_MCP_SQLITE_PATH or --sqlite.
 
-Existing data is never overwritten: db:init applies pending migrations and reports "already up to
-date" when there is nothing to do.
+For a populated 0.5.x database, see ${NAME} help db:import-yahoo.
 
 Usage:
   ${NAME} db:init
   ${NAME} db:init --sqlite /path/to/stocks.db`;
 
-const DBMIGRATE_HELP = `Apply pending versioned migrations to an existing database.
+const DBMIGRATE_HELP = `Apply pending versioned migrations to a v6 database.
 
-Use db:init for a new/empty database. Migration files are loaded from db/migrations
-and verified against the checksums stored in schema_migrations.
+Use db:init for a new database. For 0.5.x data, see ${NAME} help db:import-yahoo.
+Migration files in db/sqlite/migrations are verified against schema_migrations.
 
 Usage:
-  ${NAME} db:migrate`;
+  ${NAME} db:migrate [--sqlite <path>]`;
+
+const DBIMPORT_HELP = `Upgrade a SQLite snapshot with migrations 0001 through 0007 into a new directory.
+Stop writers and keep a consistent backup. The source remains unchanged.
+
+Usage:
+  ${NAME} db:import-yahoo --source old.db --target ./v6-import --dry-run
+  ${NAME} db:import-yahoo --source old.db --target ./v6-import
+
+The preview estimates space. The actual import keeps the source filename.
+After verifying sealed=true, set YAHOO_STOCK_MCP_SQLITE_PATH in the shell and MCP client
+to the absolute path of ./v6-import/old.db and restart the server.`;
 
 const HELP_TOPICS: Record<string, string> = {
   "": GENERAL_HELP,
@@ -146,6 +157,7 @@ const HELP_TOPICS: Record<string, string> = {
   server: SERVER_HELP,
   "db:init": DBINIT_HELP,
   "db:migrate": DBMIGRATE_HELP,
+  "db:import-yahoo": DBIMPORT_HELP,
 };
 
 function printHelp(topic = ""): void {
@@ -332,6 +344,14 @@ async function main() {
     streamSeconds, cycles, sectors, sectorMembers, intraday, sqlite, help, recheckDisputes: recheck,
   } = parseArgs(args);
 
+  if (!help && (cmd === "sync" || cmd === "schedule" || cmd === "server" ||
+      (cmd === "analytics" && ["build", "query"].includes(args[1])))) {
+    if ((cmd === "sync" || cmd === "schedule") && sqlite && sqlite !== ":default:") {
+      process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
+    }
+    checkRuntimeSchema(process.env.YAHOO_STOCK_MCP_SQLITE_PATH);
+  }
+
   const valueAfter = (flag: string) => {
     const index = args.indexOf(flag);
     if (index < 0) return undefined;
@@ -397,7 +417,6 @@ async function main() {
         process.exitCode = 1;
         return;
       }
-      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
       const raw = validateManifest(JSON.parse(readFileSync(manifest, "utf8")));
       if (!raw.regions?.length && !raw.universe?.length) {
         console.error("schedule requires an explicit market or universe scope");
@@ -534,7 +553,6 @@ async function main() {
         printHelp("sync");
         return;
       }
-      if (sqlite && sqlite !== ":default:") process.env.YAHOO_STOCK_MCP_SQLITE_PATH = sqlite;
       if (recheck) {
         const result = await recheckDisputes(symbol!, { dryRun, maxRequests, maxBytes });
         console.log(JSON.stringify(result, null, 2));
@@ -632,6 +650,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error(e);
+  console.error(e instanceof SchemaUpgradeRequired ? e.message : e);
   process.exit(1);
 });

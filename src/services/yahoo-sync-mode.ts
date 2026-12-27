@@ -1,6 +1,5 @@
-import { existsSync, statSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
+import { statSync } from "node:fs";
+import { openReadOnlyDatabase } from "../storage/database.js";
 import type { RunReport } from "../providers/yahoo-contracts.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
 import { getYahooRun, acquireYahooRun, hasRetryableYahooFailure, releaseYahooRun } from "../storage/yahoo-full.js";
@@ -16,16 +15,14 @@ interface Target {
   incrementalFrom?: string;
 }
 
-// Never bootstrap a DB for a plan. A closed WAL database needs no new -wal/-shm
-// files, but an active writer's WAL must remain visible to readers.
+// Never bootstrap a DB for a plan.
 export function resolveTargets(path: string | undefined, symbols: string[] | undefined, mode?: Mode): Target[] {
   if (symbols?.length === 0) return [];
   if (!path || !statSync(path, { throwIfNoEntry: false })?.size) {
     if (!symbols) throw new Error("--all requires an existing SQLite database");
     return symbols.map(symbol => ({ id: null, symbol, yahooSymbol: symbol, mode: mode ?? "compact" }));
   }
-  const file = existsSync(path + "-wal") ? path : pathToFileURL(path).href + "?immutable=1";
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = openReadOnlyDatabase(path);
   try {
     const selection = mode ? undefined : db.prepare("SELECT mode FROM yahoo_sync_modes WHERE symbol=?");
     const columns = "SELECT id, symbol, COALESCE(NULLIF(yahoo_symbol,''), symbol) AS yahooSymbol FROM instruments";
