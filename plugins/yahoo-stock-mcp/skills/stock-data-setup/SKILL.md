@@ -26,16 +26,16 @@ on partial syncs and on provider access denial, which govern how failures are re
 ## CLI surface
 
 The same operations exist as CLI commands for setting up a host that has no MCP client yet. Run
-these where the agent has shell access; the package requires Node.js 20 or newer. Use
+these where the agent has shell access; the package requires Node.js 22.13 or newer. Use
 `npx yahoo-stock-mcp <command>` if the binary is not installed globally.
 
 | Command | Purpose |
 | --- | --- |
 | `yahoo-stock-mcp db:init` | create the database if missing, then install the bootstrap schema and all migrations |
-| `yahoo-stock-mcp db:migrate` | apply pending migrations to an existing database |
-| `yahoo-stock-mcp sync --symbol NVDA --full` | full history for one symbol |
+| `yahoo-stock-mcp db:migrate` | apply pending migrations to a v6 database |
+| `yahoo-stock-mcp sync --symbol NVDA --full --yahoo compact` | full history for one symbol |
 | `yahoo-stock-mcp sync --symbol NVDA --intraday 15m` | also pull minute bars |
-| `yahoo-stock-mcp sync --all --full` | every symbol already stored |
+| `yahoo-stock-mcp sync --all --full --yahoo compact` | every symbol already stored |
 | `yahoo-stock-mcp sync --sectors` | sector ETFs and constituents (`--no-members` skips constituents) |
 | `yahoo-stock-mcp sync --yahoo all --market US --max-requests 300` | bounded market-scope archive with resume ID |
 | `yahoo-stock-mcp probe --market US` | read-only market diagnostics without business writes |
@@ -45,11 +45,16 @@ these where the agent has shell access; the package requires Node.js 20 or newer
 | `yahoo-stock-mcp analytics check` | preflight optional Python/PyArrow/DuckDB warehouse support |
 | `yahoo-stock-mcp server` | start the MCP server over stdio |
 
-Configuration is read from `YAHOO_STOCK_MCP_DATABASE_URL`, or from the discrete
-`YAHOO_STOCK_MCP_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME` variables when the URL is not
-set. Provider behaviour is controlled by `YAHOO_STOCK_MCP_PRIMARY_PROVIDER` (`yahoo` by default),
-`YAHOO_STOCK_MCP_BARS_START_DATE`, and `YAHOO_STOCK_MCP_PROXY_URL`. `db:init` needs
-`CREATE DATABASE` privileges only when the database does not exist yet.
+Set `YAHOO_STOCK_MCP_SQLITE_PATH` to the same absolute path for the CLI and MCP client.
+For 0.5.x databases (0001–0007), stop writers and keep a consistent SQLite backup. Preview
+`db:import-yahoo` as above, then repeat without `--dry-run` into a new directory. Verify
+`sealed: true`, switch both paths to the imported file (here `./v6/old.db`) and restart MCP.
+Keep the original for rollback. Use `db:migrate` only for existing v6 databases.
+
+CLI `--full` defaults to Yahoo `all`, which can greatly increase requests and storage.
+Specify `--yahoo compact` for core data. Preview broad runs with `--dry-run`.
+Provider settings include `YAHOO_STOCK_MCP_PRIMARY_PROVIDER`, `YAHOO_STOCK_MCP_BARS_START_DATE`
+and `YAHOO_STOCK_MCP_PROXY_URL`.
 
 ## Workflow
 

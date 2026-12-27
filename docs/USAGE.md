@@ -10,7 +10,7 @@ This guide covers installation, database setup, sync commands, MCP client config
 npm install -g yahoo-stock-mcp
 ```
 
-Requires Node.js >= 22.13. No database service is needed: a local SQLite file is created on first use.
+Requires Node.js >= 22.13. Use `db:init` to create a local SQLite database. No external database service is required.
 
 ### Codex repository plugin
 
@@ -23,6 +23,19 @@ codex plugin marketplace add jamespud/yahoo-stock-mcp
 Then install **Yahoo Stock MCP** from that marketplace in a supported Plugins Directory. The plugin bundles all repository skills and a portable stdio MCP declaration pinned to the same version as `package.json`. Database and proxy secrets remain local configuration; the plugin does not contain credentials.
 
 For skills without the bundled MCP server, use Codex's built-in `$skill-installer` as documented in [`skills/README.md`](../skills/README.md).
+
+## Upgrading from 0.5.x
+
+Stop the server and sync jobs. Back up the original database and use a consistent SQLite snapshot, including any uncheckpointed WAL data. The importer accepts schemas 0001–0007 and upgrades only a copy. The examples use a snapshot called `stocks.db` and a new target directory. Check the space estimate before running the second command.
+
+```bash
+yahoo-stock-mcp db:import-yahoo --source ./stocks.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source ./stocks.db --target ./v6-import
+```
+
+After the import returns `"sealed": true`, set `YAHOO_STOCK_MCP_SQLITE_PATH` in **both** the shell and the MCP client to the absolute path of `./v6-import/stocks.db`. The importer keeps the source filename. Restart MCP and check a known symbol with `get_bars` and `get_financials`. To roll back, stop the new version and use the previous package with the original database. Writes to the copy will stay there.
+
+Review batch jobs before restarting them. `--full` now selects Yahoo `all` by default. Add `--yahoo compact` for core data or `--dry-run` to inspect the plan.
 
 ## Quick start (npm global install)
 
@@ -44,10 +57,7 @@ export YAHOO_STOCK_MCP_SQLITE_PATH="$HOME/stocks.db"
 # 2. Initialise the database (creates the file and applies every migration).
 yahoo-stock-mcp db:init
 
-# Existing installation: apply only pending migrations
-yahoo-stock-mcp db:migrate
-
-# 3. Full sync of one stock (pull history from 2000-01-01 + all fundamentals)
+# 3. Fetch historical bars and core fundamentals for one stock
 yahoo-stock-mcp sync --symbol NVDA --full --yahoo compact
 
 # Incremental sync afterwards (only new data)
@@ -207,7 +217,7 @@ Read `results.storage` for the three outcomes. `fidelity` requires archive integ
 
 ### Template catalog and backfill
 
-Run `yahoo-stock-mcp db:migrate` on existing databases. Migration 0006 adds registry and observation tables. Earlier compact syncs labelled supplemental disclosure as total revenue. For existing Yahoo restated Total Revenue only, migration copies the original text to unverified_yahoo_revenue on the same row and clears value. Standard queries omit quarantined values until a verified sync repopulates the period. Reported, unknown, other providers and old raw captures remain unchanged.
+During offline import, migration 0006 adds registry and observation tables. Earlier compact syncs labelled supplemental disclosure as total revenue. For existing Yahoo restated Total Revenue only, migration copies the original text to unverified_yahoo_revenue on the same row and clears value. Standard queries omit quarantined values until a verified sync repopulates the period. Reported, unknown, other providers and old raw captures remain unchanged.
 
 Migration 0007 saves the initial list of eligible extension keys for each symbol independently of request batches. Catalog `2026-12-24.v5` requires a new capture. Older archives remain readable, but their runs cannot be resumed or verified with the v5 verifier.
 
@@ -239,7 +249,8 @@ Usage: yahoo-stock-mcp <command> [options]
 Commands:
   server                 Start the MCP server over stdio (default with no arguments)
   db:init                Create the database if missing, then bootstrap schema + migrations
-  db:migrate             Apply pending migrations to an existing database
+  db:migrate             Apply pending migrations to a v6 database
+  db:import-yahoo        Upgrade a 0.5.x SQLite snapshot into a separate directory
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
   schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics
@@ -260,16 +271,16 @@ Run `yahoo-stock-mcp help sync` (or `yahoo-stock-mcp sync --help`) for sync opti
 ```bash
 npm install
 npm run build       # TypeScript
-npm run server      # stdio; use npm run sync -- ... or npm run dev for other commands
-npm run db:migrate  # apply pending database migrations
+npm run db:init     # for an existing v6 database use npm run db:migrate instead
+npm run server      # stdio
 ```
 
 ## Database migrations
 
 `db/sqlite/migrations/0001_initial.sql` is the canonical baseline. Released schema changes are
 immutable, ordered files under `db/sqlite/migrations/`; applied versions and SHA-256 checksums are
-stored in `schema_migrations`. Use `db:init` for a new database and `db:migrate` when upgrading an
-existing installation.
+stored in `schema_migrations`. Use `db:init` for a new database and `db:migrate` for an existing v6 database.
+For older SQLite databases follow [Upgrading from 0.5.x](#upgrading-from-05x).
 
 SQLite DDL is transactional, so a migration either applies completely or not at all. Editing a
 released migration is rejected on the next run because its checksum no longer matches.
@@ -326,7 +337,7 @@ The proxy is a connectivity option, not a challenge solver. If the upstream prov
 
 | Var | Default | Description |
 |---|---|---|
-| `YAHOO_STOCK_MCP_SQLITE_PATH` | per-user data directory | Path to the SQLite database file; the directory is created if needed |
+| `YAHOO_STOCK_MCP_SQLITE_PATH` | per-user data directory for `db:init` | Set the same absolute SQLite path for sync and server |
 | `YAHOO_STOCK_MCP_USER_AGENT` | Chrome 148 UA | Request fingerprint |
 | `YAHOO_STOCK_MCP_REQUEST_DELAY_MS` | 300 | Per-request rate limit |
 | `YAHOO_STOCK_MCP_PROXY_URL` | none | HTTP(S) proxy for all Node fetch requests, e.g. `http://127.0.0.1:17890`; Yahoo needs it from mainland China |

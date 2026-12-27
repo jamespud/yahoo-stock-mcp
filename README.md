@@ -16,6 +16,14 @@
 
 An MCP server for stock-market data with unofficial Yahoo Finance and Investing.com integrations, backed by a local SQLite database.
 
+## v0.6.0 release notes
+
+**Upgrading from 0.5.x?** Stop writers and [import the SQLite snapshot into a new directory](docs/USAGE.md#upgrading-from-05x) before restarting MCP. A populated legacy database cannot be upgraded in place with `db:migrate`. Keep the original for rollback.
+
+**Review scheduled syncs.** `sync --full` now defaults to Yahoo `all`, including batch runs. Request counts and storage can grow substantially. Use `--full --yahoo compact` for core data or preview broader coverage with `--dry-run`.
+
+This release adds resumable Yahoo capture, minute-bar revision checks, and an optional as-of analytics warehouse. Alpha research adds experiment tracking and walk-forward validation. See [research limits](docs/QUANT_ALPHA_STATUS.md) before interpreting results.
+
 ## What it does
 
 - syncs quotes, fundamentals, ratios, dividends, earnings, holders, news, options, events, and sector data;
@@ -45,8 +53,8 @@ codex plugin marketplace add jamespud/yahoo-stock-mcp
 
 Then install **Yahoo Stock MCP** from that marketplace in a supported Plugins Directory. The bundled
 stdio server runs the npm package version matching the plugin manifest. Node.js >= 22.13 and local
-`YAHOO_STOCK_MCP_*` configuration are required; the SQLite database is created automatically in a
-per-user data directory, and no external database service is needed. Credentials are never stored
+`YAHOO_STOCK_MCP_*` configuration are required. Initialise a new database with `db:init` and set
+`YAHOO_STOCK_MCP_SQLITE_PATH` in the client to the same file. Credentials are never stored
 in the plugin files. For skill-only installation, see [skills/README.md](./skills/README.md).
 
 ## Data sources
@@ -86,7 +94,7 @@ to start and tells you so rather than silently creating an empty database.
 ## Requirements
 
 - Node.js >= 22.13
-- No database service: a local SQLite file is created automatically on first use
+- A local SQLite file, with no external database service required
 - Provider access subject to the notices and upstream terms above
 
 For setup and commands, continue with **[docs/USAGE.md](./docs/USAGE.md)**.

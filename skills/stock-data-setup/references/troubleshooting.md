@@ -22,9 +22,8 @@ sync produced them. Do not retry a failure before identifying its layer.
 | --- | --- | --- |
 | Server refuses to start, mentioning MySQL | a leftover v0.4.x MySQL configuration | unset `YAHOO_STOCK_MCP_DATABASE_URL` and `YAHOO_STOCK_MCP_DB_*`; v0.5.0 is SQLite-only |
 | Database file is missing | never initialised | run `yahoo-stock-mcp db:init` |
-| `ER_ACCESS_DENIED_ERROR` | wrong credentials or missing grants | fix credentials; `db:init` additionally needs `CREATE DATABASE` when the database is absent |
-| `ER_BAD_DB_ERROR` / `Unknown database` | database never created | `db:init` |
-| `Table '...' doesn't exist` | schema never bootstrapped, or migrations pending | `db:init` for a new database, `db:migrate` for an existing one |
+| Schema predates v6 | 0.5.x SQLite database | follow `yahoo-stock-mcp help db:import-yahoo`, then point the client at the copy |
+| Pending migrations | older v6 schema | run `yahoo-stock-mcp db:migrate` on the configured v6 file |
 | migration checksum mismatch | a migration file was edited after being applied | do not edit applied migrations; treat it as a repository problem and report it |
 
 ## 3. Sync results

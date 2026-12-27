@@ -79,9 +79,10 @@ The plugin bundles all repository skills and launches the matching published npm
 
 \`npx -y yahoo-stock-mcp@${pkg.version} server\`
 
-Runtime requirements are Node.js >= 22.13 and a local SQLite database, which is created
-automatically in a per-user data directory. Keep proxy credentials in the local environment or host
-configuration; they are intentionally not stored in this plugin package.
+Use Node.js >= 22.13 and set \`YAHOO_STOCK_MCP_SQLITE_PATH\` to the same absolute path for CLI and MCP.
+Run \`db:init\` for a new database or \`db:migrate\` for an existing v6 database.
+For 0.5.x data, follow \`npx -y yahoo-stock-mcp@${pkg.version} help db:import-yahoo\` and
+switch the client to the imported copy before restarting. Keep proxy credentials local.
 
 The bundle contains ten independently installable skills, including
 \`quant-strategy-research\`, \`quant-research-reliability\`, and \`quant-alpha-research\`. The default MCP command

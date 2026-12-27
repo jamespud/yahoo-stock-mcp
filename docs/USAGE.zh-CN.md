@@ -10,7 +10,7 @@
 npm install -g yahoo-stock-mcp
 ```
 
-需要 Node.js >= 22.13。无需任何数据库服务：首次使用时自动创建本地 SQLite 文件。
+需要 Node.js >= 22.13。用 `db:init` 创建本地 SQLite 文件，无需外部数据库服务。
 
 ### Codex 仓库插件
 
@@ -23,6 +23,19 @@ codex plugin marketplace add jamespud/yahoo-stock-mcp
 然后在支持的 Plugins Directory 中安装 **Yahoo Stock MCP**。Plugin 会包含全部 Skills，并通过 portable stdio MCP 配置启动与 `package.json` 相同版本的 npm 包。数据库与代理凭据仍由本地环境配置，插件文件不会保存 secrets。
 
 如果只需要 Skills、不需要随插件加载 MCP server，请按 [`skills/README.md`](../skills/README.md) 使用 Codex 内置 `$skill-installer`。
+
+## 从 0.5.x 升级
+
+停止服务和同步任务，备份原库，准备包含未写回 WAL 数据的一致性 SQLite 快照。离线导入支持迁移版本 0001 至 0007，仅升级副本。下例使用名为 `stocks.db` 的快照和全新目标目录。先检查预演估算的空间，再执行第二条命令。
+
+```bash
+yahoo-stock-mcp db:import-yahoo --source ./stocks.db --target ./v6-import --dry-run
+yahoo-stock-mcp db:import-yahoo --source ./stocks.db --target ./v6-import
+```
+
+导入返回 `"sealed": true` 后，将**终端和 MCP 客户端**中的 `YAHOO_STOCK_MCP_SQLITE_PATH` 都设为 `./v6-import/stocks.db` 的绝对路径。导入后保留源文件名。重启 MCP，用 `get_bars` 和 `get_financials` 抽查已有标的。如需回退，先停止新版，再用旧版软件连接原库。切换后产生的新数据仅保存在副本中。
+
+恢复批量任务前请检查脚本。`--full` 现在默认选择 Yahoo `all`。只需核心数据时加上 `--yahoo compact`，预览采集计划时加上 `--dry-run`。
 
 ## 快速开始（npm 全局安装）
 
@@ -44,10 +57,7 @@ export YAHOO_STOCK_MCP_SQLITE_PATH="$HOME/stocks.db"
 # 2. 初始化数据库（创建文件并应用全部迁移）。
 yahoo-stock-mcp db:init
 
-# 已有数据库升级：只执行尚未应用的迁移
-yahoo-stock-mcp db:migrate
-
-# 3. 全量同步一只股票（从 2000-01-01 开始拉历史 + 全部基本面）
+# 3. 同步一只股票的历史行情和核心基本面
 yahoo-stock-mcp sync --symbol NVDA --full --yahoo compact
 
 # 之后增量同步（只拉新增数据）
@@ -207,7 +217,7 @@ node --import tsx scripts/verify-yahoo-v6.ts --source ./old.db --target ./split-
 
 ### 模板目录与历史回填
 
-升级已有数据库先运行 `yahoo-stock-mcp db:migrate`。迁移 0006 新增模板与观测表。旧版 compact 将 Yahoo 的补充披露误作总营收。迁移仅把来源为 Yahoo、口径为 restated 的旧 Total Revenue 原值转存到同一行的 unverified_yahoo_revenue，清空该行的 value 并从标准查询隐藏。重新同步可取期间后，标准查询恢复显示已验证值。旧版 reported、unknown 和其他来源不受影响，历史原始归档不变。
+离线导入期间，迁移 0006 新增模板与观测表。旧版 compact 将 Yahoo 的补充披露误作总营收。迁移仅把来源为 Yahoo、口径为 restated 的旧 Total Revenue 原值转存到同一行的 unverified_yahoo_revenue，清空该行的 value 并从标准查询隐藏。重新同步可取期间后，标准查询恢复显示已验证值。旧版 reported、unknown 和其他来源不受影响，历史原始归档不变。
 
 迁移 0007 为每个标的单独保存初始扩展字段清单，用于独立核对请求批次。升级到目录 `2026-12-24.v5` 后需要新建采集任务。旧归档仍可读取，旧任务无法续跑，也无法通过 v5 验收器回放。
 
@@ -239,7 +249,8 @@ Usage: yahoo-stock-mcp <command> [options]
 Commands:
   server                启动 MCP server（stdio，无参数时默认执行）
   db:init               创建本地 SQLite 数据库并应用全部迁移
-  db:migrate            对已有数据库执行尚未应用的迁移
+  db:migrate            对已有 v6 数据库执行尚未应用的迁移
+  db:import-yahoo       将 0.5.x SQLite 快照升级到独立目录
   sync                  从 Yahoo Finance / Investing.com 拉取股票数据到 SQLite
   schedule              运行显式预算的前台 Yahoo 调度切片
   probe                 运行只读 Yahoo 市场诊断
@@ -260,15 +271,15 @@ Options:
 ```bash
 npm install
 npm run build       # TypeScript
-npm run server      # stdio；其余命令用 npm run sync -- ... 或 npm run dev
-npm run db:migrate  # 执行尚未应用的数据库迁移
+npm run db:init     # 已有 v6 库改用 npm run db:migrate
+npm run server      # stdio
 ```
 
 ## 数据库迁移
 
 `db/sqlite/migrations/0001_initial.sql` 是唯一 canonical baseline。之后发布的结构变更放在
 `db/sqlite/migrations/` 下，按编号顺序执行且发布后不可修改；已应用版本和 SHA-256 checksum 记录在
-`schema_migrations`。新数据库使用 `db:init`，已有安装升级使用 `db:migrate`。
+`schema_migrations`。新数据库使用 `db:init`，已有 v6 库使用 `db:migrate`。旧版 SQLite 数据库请按[从 0.5.x 升级](#从-05x-升级)操作。
 
 SQLite 的 DDL 是事务性的：迁移要么整体生效，要么完全不生效。修改已发布的迁移文件会在下次运行时
 因 checksum 不匹配而被拒绝。
@@ -325,7 +336,7 @@ Investing GraphQL transport 对 HTTP / HTTPS 正向代理都使用 CONNECT 隧�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `YAHOO_STOCK_MCP_SQLITE_PATH` | 用户数据目录 | SQLite 数据库文件路径；目录不存在时自动创建 |
+| `YAHOO_STOCK_MCP_SQLITE_PATH` | `db:init` 默认使用用户数据目录 | 为 sync 和 server 指定相同的 SQLite 文件绝对路径 |
 | `YAHOO_STOCK_MCP_USER_AGENT` | Chrome 148 UA | 请求指纹 |
 | `YAHOO_STOCK_MCP_REQUEST_DELAY_MS` | 300 | 请求间隔限流 |
 | `YAHOO_STOCK_MCP_PROXY_URL` | 无 | 所有 Node fetch 请求使用的 HTTP(S) 代理，例如 `http://127.0.0.1:17890`；Yahoo 在大陆需配置 |
