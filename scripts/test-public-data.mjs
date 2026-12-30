@@ -31,7 +31,21 @@ sync(Path(sys.argv[1]), dict(datasets=["alfred"], vintages=["2020-06-15"], serie
   const catalog = JSON.parse(run("public-data", "catalog", root));
   assert.equal(catalog.rows[0].rows, 2);
   run("db:init");
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "server"], env }));
+  const defaults = new Client({ name: "default-tools-test", version: "1" });
+  try {
+    await defaults.connect(new StdioClientTransport({
+      command: process.execPath, args: [cli, "server"], env: { ...env, YAHOO_STOCK_MCP_PUBLIC_DATA_DIR: "" },
+    }));
+    const before = (await defaults.listTools()).tools.map(t => t.name);
+    for (const name of ["sync_provider", "get_provider_data", "get_yahoo_details", "compare_providers"]) {
+      assert(before.includes(name), name);
+    }
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "server"], env }));
+    const after = (await client.listTools()).tools.map(t => t.name);
+    assert.deepEqual(after.sort(), [...before, "list_public_data", "get_public_data"].sort());
+  } finally {
+    await defaults.close();
+  }
   const list = await client.callTool({ name: "list_public_data", arguments: {} });
   assert.deepEqual(JSON.parse(list.content[0].text), catalog);
   const request = { snapshot: "example", dataset: "alfred", asOf: "2020-06-15", limit: 1 };

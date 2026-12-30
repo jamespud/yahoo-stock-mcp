@@ -44,9 +44,9 @@ def catalog(directory, *, snapshot=None, dataset=None, offset=0, limit=50):
     for path in sorted(Path(directory).iterdir()):
         if snapshot is not None and path.name != snapshot:
             continue
-        if not published(path):
-            continue
         try:
+            if not published(path):
+                continue
             manifest = manifest_at(path)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             if snapshot is not None:
@@ -109,6 +109,9 @@ def select_page(files, dataset, cutoff, start, end, filters, offset, limit):
         fields.add("available_date")
         if dataset == "alfred":
             fields.update(("series", "vintage"))
+    keep = ["_part", "_row", "_matches", "date"]
+    if cutoff and dataset == "alfred":
+        keep.extend(("series", "vintage"))
     frames = []
     for index, file in enumerate(files):
         projection = sorted(fields.intersection(file.schema_arrow.names))
@@ -118,7 +121,15 @@ def select_page(files, dataset, cutoff, start, end, filters, offset, limit):
         if cutoff:
             frame = frame.loc[frame.available_date.notna() & (frame.available_date <= cutoff)
                               & (frame.date <= cutoff)]
-        frames.append(frame)
+        # Compare before concat can coerce numeric fields to object in all-null partitions.
+        # Apply the mask after vintage selection so filters cannot revive an older vintage.
+        frame["_matches"] = True
+        for field, value in filters.items():
+            if field not in frame or frame[field].isna().all():
+                frame["_matches"] = False
+                break
+            frame["_matches"] &= match(frame[field], value).fillna(False)
+        frames.append(frame[keep])
     frame = pd.concat(frames, ignore_index=True)
     if cutoff and dataset == "alfred" and not frame.empty:
         frame = frame.loc[frame.vintage == frame.groupby("series").vintage.transform("max")]
@@ -126,8 +137,7 @@ def select_page(files, dataset, cutoff, start, end, filters, offset, limit):
         frame = frame.loc[frame.date >= start]
     if end:
         frame = frame.loc[frame.date <= end]
-    for field, value in filters.items():
-        frame = frame.loc[match(frame[field], value)]
+    frame = frame.loc[frame["_matches"]]
     info = page(frame, offset, limit)
     selected = frame.sort_values("date", ascending=False, kind="stable").iloc[offset:offset + limit]
     return info, selected[["_part", "_row"]].reset_index(drop=True)

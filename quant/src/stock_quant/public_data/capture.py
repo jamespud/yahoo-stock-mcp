@@ -43,9 +43,11 @@ class Capture:
         self.root = root
         self.path = root / "requests.json"
         self.records = json.loads(self.path.read_bytes()) if self.path.exists() else {}
+        self.requested = set()
         self.last = 0
 
     def fetch(self, name, url, payload=None):
+        self.requested.add(name)
         path = self.root / name
         request = {"url": url, "payload": payload}
         # Re-fetch legacy FINRA pages once to obtain totals for safe resumption.

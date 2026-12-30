@@ -150,3 +150,52 @@ def test_batch_selection_preserves_page_order(tmp_path, monkeypatch):
     sync(tmp_path / "big", plan("alfred", vintages=["2021-06-15"], series=["UNRATE"]))
     result = access.query(tmp_path, snapshot="big", dataset="alfred", offset=4, limit=4)
     assert [r["value"] for r in result["rows"]] == [1025, 1024, 1023, 1022]
+
+
+@pytest.mark.parametrize("missing_plan", [True, False])
+def test_resume_rejects_unrelated_requests(sample, missing_plan):
+    stage = copytree(sample, sample.parent / ".retry.partial")
+    plan_file = stage / "plan.json"
+    original = json.loads(plan_file.read_bytes())
+    if missing_plan:
+        plan_file.unlink()
+    requests = stage / "requests.json"
+    records = json.loads(requests.read_bytes())
+    name = next(iter(records))
+    records["obsolete"] = records[name]
+    (stage / "obsolete").write_bytes((stage / name).read_bytes())
+    requests.write_text(json.dumps(records))
+    with pytest.raises(ValueError, match="missing plan" if missing_plan else "request inventory"):
+        sync(sample.parent / "retry", original, resume=True)
+    assert stage.exists()
+
+
+def test_numeric_filter_with_null_partition(tmp_path, monkeypatch):
+    days = ["2021-05-14", "2021-06-15"]
+
+    def get(url, payload, response_info, **kwargs):
+        day = payload["compareFilters"][0]["fieldValue"]
+        response_info["record_total"] = 1
+        return json.dumps([dict(symbolCode="ABC", currentShortPositionQuantity=1,
+                                settlementDate=day, changePercent=None if day == days[0] else 14.0)]).encode()
+
+    monkeypatch.setattr(capture, "get", get)
+    sync(tmp_path / "finra", plan("short_interest", settlements=days))
+    result = access.query(tmp_path, snapshot="finra", dataset="short_interest", filters={"changePercent": "14"})
+    assert [row["date"] for row in result["rows"]] == [days[1]]
+
+
+def test_catalog_survives_unreadable_directory(sample, monkeypatch):
+    blocked = sample.parent / "unreadable"
+    blocked.mkdir()
+    original = access.published
+
+    def check(path):
+        if path == blocked:
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(access, "published", check)
+    result = access.catalog(sample.parent)
+    assert result["invalidSnapshots"] == ["unreadable"]
+    assert result["rows"][0]["snapshot"] == "sample"

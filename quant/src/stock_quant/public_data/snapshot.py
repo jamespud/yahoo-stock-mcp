@@ -56,9 +56,11 @@ def sync(root, plan, resume=False):
     if plan_file.exists():
         require(json.loads(plan_file.read_bytes()) == plan, "resume requires identical plan")
     else:
+        require(not any(stage.iterdir()), "missing plan in nonempty staging directory")
         atomic(plan_file, encoded(plan))
     client = Capture(stage)
     pages = capture(client, plan)
+    require(client.requested == client.records.keys(), "request inventory mismatch")
     observed = observation_day(client.records)
 
     def load(name):
