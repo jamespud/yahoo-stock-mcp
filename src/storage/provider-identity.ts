@@ -1,3 +1,4 @@
+import { venue } from "../providers/venue.js";
 import type { SqliteConnection } from "./database.js";
 
 export function yahooIdentityResolver(db: SqliteConnection["db"]) {
@@ -32,11 +33,16 @@ export function assertProviderIdentity(
   scope: string,
   ticker: string,
   investingId?: number,
+  exchange?: string | null,
 ) {
-  const local = db.prepare("SELECT id,yahoo_symbol,investing_id FROM instruments WHERE symbol=?").get(scope);
+  const local = db.prepare("SELECT id,yahoo_symbol,investing_id,exchange FROM instruments WHERE symbol=?").get(scope);
   const expected = String(local?.yahoo_symbol || scope).toUpperCase();
   if (expected !== ticker.toUpperCase() || yahooIdentityResolver(db)(expected) !== local?.id)
     throw Error("Provider identities changed or ticker already bound: " + scope);
+  if (investingId != null) {
+    if (typeof exchange !== "string" || !venue(exchange) || (local?.exchange && venue(String(local.exchange)) !== venue(exchange)))
+      throw Error("Provider identities changed or exchange missing/mismatched: " + scope);
+  }
   if (investingId == null) return;
   if (
     (local?.investing_id != null && local.investing_id !== investingId) ||

@@ -1,5 +1,5 @@
 import { assertProviderIdentity } from "../storage/provider-identity.js";
-import { investingSeries } from "../storage/provider-snapshots.js";
+import { investingSeries, latestDailySnapshotId } from "../storage/provider-snapshots.js";
 import { query, sqliteDatabase } from "../storage/sqlite.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { markDisputedMinutes } from "./minute-risk.js";
@@ -53,7 +53,7 @@ async function latestRatios(instrumentId: number) {
 export async function getQuote(symbol: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
-  const [state] = await query<any[]>("SELECT yahoo_quote_json FROM sync_state WHERE instrument_id=?", [inst.id]);
+  const [state] = await query<any[]>("SELECT yahoo_quote_json,last_quote_at FROM sync_state WHERE instrument_id=?", [inst.id]);
   const quote = state?.yahoo_quote_json ? JSON.parse(state.yahoo_quote_json) : null;
   const barSource = await getBarSource(inst.id);
   const [bar] = barSource
@@ -79,7 +79,7 @@ export async function getQuote(symbol: string) {
     latestBar: bar ?? null,
     dividendSummary: divSummary ?? null,
     ratios: ratioMap,
-    syncedAt: inst.updated_at,
+    syncedAt: quote?.observedAt ?? state?.last_quote_at ?? null,
   };
 }
 
@@ -216,16 +216,16 @@ export async function investingBars(
 ) {
   const db = await sqliteDatabase();
   const scope = symbol.trim().toUpperCase();
+  const cutoff = snapshotId ?? latestDailySnapshotId(db, scope);
   const anchor = db.prepare(`SELECT s.id,
       json_extract(s.request_json,'$.symbol') AS ticker,
+      json_extract(s.normalized_json,'$.identity.exchange') AS exchange,
       json_extract(s.normalized_json,'$.url') AS url, json_extract(s.normalized_json,'$.source') AS origin,
       json_extract(s.normalized_json,'$.identity.investingId') AS provider_id
     FROM provider_snapshots s
-    WHERE s.scope=? AND s.provider='investing' AND s.dataset='daily' AND (? IS NULL OR s.id=?)
-    ORDER BY s.observed_at DESC,s.id DESC LIMIT 1`).get(scope, snapshotId ?? null, snapshotId ?? null);
+    WHERE s.scope=? AND s.provider='investing' AND s.dataset='daily' AND s.id=?`).get(scope, cutoff);
   if (!anchor) throw Error("No matching Investing daily snapshot for " + scope);
-  assertProviderIdentity(db,scope,anchor.ticker,anchor.provider_id);
-  const cutoff = Number(anchor.id);
+  assertProviderIdentity(db, scope, anchor.ticker, anchor.provider_id, anchor.exchange);
   const rows = investingSeries(db, scope, cutoff, Number(anchor.provider_id), String(anchor.url), limit, 0, from, to);
   return { cutoff, origin: String(anchor.origin), rows: rows.reverse() };
 }
@@ -432,7 +432,13 @@ export async function getEarnings(symbol: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
   const rows = await query<any[]>(
-    "SELECT period_type, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source FROM earnings WHERE instrument_id = ? ORDER BY report_year DESC, report_month DESC, period_type LIMIT 20",
+    `SELECT period_type, report_year, report_month, report_date, eps_actual, eps_forecast,
+            revenue_actual, revenue_forecast, source
+       FROM earnings e WHERE instrument_id = ?
+         AND NOT (e.period_type='UNKNOWN' AND EXISTS (
+           SELECT 1 FROM earnings q WHERE q.instrument_id=e.instrument_id AND q.report_year=e.report_year
+             AND q.report_month=e.report_month AND q.source=e.source AND q.period_type='QUARTERLY'))
+       ORDER BY report_year DESC, report_month DESC, period_type LIMIT 20`,
     [inst.id]
   );
   return { symbol: inst.symbol, earnings: rows };

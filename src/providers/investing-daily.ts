@@ -1,3 +1,4 @@
+import { venue } from "./venue.js";
 import { httpFetch } from "./http.js";
 import { isValidIsoDate } from "../validation.js";
 
@@ -149,7 +150,9 @@ export function checkDailyQuote(
   bars: ReturnType<typeof parseInvestingDaily>["bars"],
   quote: { latestPriceAt: string; latestPrice: number; identity: { exchange?: string | null } },
 ) {
-  const us = /^(NASDAQ(?:GS|GM|CM)?|NYSE|NYSEARCA|NMS|NGM|NCM|NYQ)$/i.test(quote.identity.exchange ?? "");
+  const exchange = quote.identity.exchange?.trim();
+  if (!exchange) return "unconfirmed";
+  const us = ["NASDAQ", "NYSE", "NYSEARCA", "AMEX"].includes(venue(exchange));
   const at = new Date(quote.latestPriceAt);
   const session = us
     ? new Intl.DateTimeFormat("sv-SE", {
@@ -163,7 +166,10 @@ export function checkDailyQuote(
         hourCycle: "h23",
       }).format(at)
     : quote.latestPriceAt;
-  const bar = bars.find((row) => row.date === session.slice(0, 10));
+  const date = session.slice(0, 10);
+  // An older matching close cannot validate later sessions in the same batch.
+  if (bars.some((row) => row.date > date)) return "unconfirmed";
+  const bar = bars.find((row) => row.date === date);
   if (!bar) return "no_common_date";
   const time = session.slice(11, 19);
   if (us && (time < "15:59:59" || time > "16:00:00")) return "unconfirmed";

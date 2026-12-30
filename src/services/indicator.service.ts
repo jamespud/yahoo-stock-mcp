@@ -167,7 +167,8 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
   });
 
   const latest: Record<string, number | null> = {};
-  for (const ch of channels) latest[ch.key] = lastNonNull(ch.series);
+  // latest describes asOf, including gaps such as a missing final volume.
+  for (const ch of channels) latest[ch.key] = ch.series[bars.length - 1] ?? null;
 
   if (channels.every((ch) => lastNonNull(ch.series) === null)) {
     warnings.push("no indicator value could be computed from the available bars");

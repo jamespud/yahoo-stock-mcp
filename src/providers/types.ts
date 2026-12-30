@@ -22,6 +22,8 @@ export type FinancialValueBasis = "reported" | "restated" | "unknown";
 
 export interface FinancialField {
   providerKey?: string;
+  /** Exact normalized decimal for persistence and comparison when captured from provider tokens. */
+  valueText?: string;
   statementType: "INCOME" | "BALANCE" | "CASHFLOW";
   periodType: "ANNUAL" | "QUARTERLY" | "LTM";
   periodEnd: string; // YYYY-MM-DD

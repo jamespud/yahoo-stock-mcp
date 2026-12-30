@@ -34,6 +34,9 @@ for (const other of [
   }
 }
 assert.deepEqual(trustedInvestingFinancials([base, { ...base, providerKey: "other" }]), []);
+assert.deepEqual(trustedInvestingFinancials([{ ...base, valueText: "1" }]), []);
+assert.deepEqual(trustedInvestingFinancials([{ ...base, valueText: "N/A" }]), []);
+assert.deepEqual(trustedInvestingFinancials([base, { ...base, valueText: "0.000" }]), [base]);
 const bad = { ...base, periodEnd: "2024-02-30", currency: "UNKNOWN" };
 assert.deepEqual(assessInvestingFinancials([bad, { ...bad, value: 1 }])[0].flags, [
   "conflict",

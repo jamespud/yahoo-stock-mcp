@@ -3,7 +3,7 @@ import { config } from "../config.js";
 import { query, sqliteDatabase, sqlitePath, withSqliteTransaction } from "../storage/sqlite.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { assertProviderIdentity } from "../storage/provider-identity.js";
-import { trustedInvestingFinancials } from "../providers/investing-quality.js";
+import { trustedInvestingFinancials, validateInvestingSnapshot } from "../providers/investing-quality.js";
 import { executeSync, executeBatchSync, executeBatch, upsertUpdates, type Statement } from "../storage/write.js";
 import { financialReplacement, priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
 import { archiveSnapshot } from "../storage/provider-snapshots.js";
@@ -109,7 +109,8 @@ function applyInvestingProfile(
   db: Db,
   instrumentId: number,
   { identity, profile }: InvestingSnapshot,
-  primary: Provider
+  primary: Provider,
+  observedAt: string
 ): void {
   // Resolve provider priority against the current row in the write itself.
   const fields = {
@@ -123,8 +124,8 @@ function applyInvestingProfile(
   );
   executeSync(db, {
     sql: `UPDATE instruments SET investing_id=COALESCE(?,investing_id), ${updates.join(", ")},
-            updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-    params: [identity.investingId, ...Object.values(fields).map(value => value ?? null), instrumentId],
+            updated_at=MAX(updated_at,datetime(?)) WHERE id=?`,
+    params: [identity.investingId, ...Object.values(fields).map(value => value ?? null), observedAt, instrumentId],
   }, "Investing profile update");
 }
 
@@ -161,7 +162,7 @@ function financialsStatements(
       ` ON CONFLICT (instrument_id, statement_type, period_type, period_end, field_name)` +
       ` DO UPDATE SET ${keep.sql}`,
     params: [
-      instrumentId, f.statementType, f.periodType, f.periodEnd, f.fieldName, f.value, f.currency, f.source,
+      instrumentId, f.statementType, f.periodType, f.periodEnd, f.fieldName, f.valueText ?? f.value, f.currency, f.source,
       f.valueBasis ?? "unknown",
       ...keep.params,
     ],
@@ -363,7 +364,8 @@ async function investingSnapshot(symbol: string, evidence: InvestingEvidence, si
   }
 }
 
-function writeInvestingSnapshot(db: Db, instrument: InstrumentRow, snapshot: InvestingSnapshot, today: string) {
+function writeInvestingSnapshot(db: Db, instrument: InstrumentRow, snapshot: InvestingSnapshot, observedAt: string) {
+  const today = observedAt.slice(0, 10);
   const trusted = trustedInvestingFinancials(snapshot.financials);
   executeBatchSync(db, financialsStatements(instrument.id, trusted), "financial_statements");
   executeBatchSync(db, ratiosStatements(instrument.id, snapshot.ratios), "ratios");
@@ -424,7 +426,9 @@ function writeInvestingSnapshot(db: Db, instrument: InstrumentRow, snapshot: Inv
     }]), "ratios");
   }
 
-  const earnUpd = upsertUpdates(["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]);
+  // A partial report cannot withdraw previously observed earnings.
+  const earnUpd = ["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]
+    .map(column => `${column}=COALESCE(excluded.${column},earnings.${column})`).join(", ");
   const earnCols =
     "instrument_id, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source, period_type";
   const earnStmts = snapshot.earnings.map((e) => ({
@@ -441,7 +445,7 @@ function writeInvestingSnapshot(db: Db, instrument: InstrumentRow, snapshot: Inv
 
   // forward calendar: next earnings date from investing
   syncInvestingCalendar(db, instrument, snapshot.nextEarningsDate);
-  applyInvestingProfile(db, instrument.id, snapshot, config.primaryProvider);
+  applyInvestingProfile(db, instrument.id, snapshot, config.primaryProvider, observedAt);
   return { observations: snapshot.financials.length, eligible: trusted.length };
 }
 
@@ -455,7 +459,7 @@ function checkIdentity(db: Db, symbol: string, ticker: string, { identity }: Inv
   if (!identity.ticker || normalize(identity.ticker) !== normalize(ticker) ||
       !Number.isSafeInteger(identity.investingId) || identity.investingId <= 0)
     throw new Error("Investing snapshot identity mismatch for " + symbol);
-  assertProviderIdentity(db, symbol, ticker, identity.investingId);
+  assertProviderIdentity(db, symbol, ticker, identity.investingId, identity.exchange ?? null);
 }
 
 // Read the same durable input for initial projection and recovery. Hold the write
@@ -472,15 +476,22 @@ function projectInvestingSnapshot(db: Db, symbol: string, snapshotId: number) {
       for (const field of snapshot.financials) field.currency = "UNKNOWN";
     }
     checkIdentity(db, symbol, request.symbol, snapshot);
+    validateInvestingSnapshot(snapshot);
+    const binding = db.prepare("SELECT instrument_id FROM provider_snapshot_bindings WHERE snapshot_id=?").get(snapshotId);
     let current = lookupInstrument(db, symbol);
-    if (!current && request.register === true) {
+    if (!binding && !current && request.register === true) {
       db.prepare("INSERT INTO instruments(symbol) VALUES (?)").run(symbol);
       current = lookupInstrument(db, symbol);
-      assertProviderIdentity(db, symbol, request.symbol, snapshot.identity.investingId);
+      if (!current) throw Error("Missing registered instrument: " + symbol);
+      assertProviderIdentity(db, symbol, request.symbol, snapshot.identity.investingId, snapshot.identity.exchange);
+      db.prepare("INSERT INTO provider_snapshot_bindings(snapshot_id,instrument_id) VALUES (?,?)")
+        .run(snapshotId, current.id);
+    } else if (!binding || binding.instrument_id == null || binding.instrument_id !== current?.id) {
+      throw new Error("Investing snapshot no longer bound to this instrument: " + symbol);
     }
     if (!current || (request.instrumentId != null && current.id !== request.instrumentId))
       throw new Error("Investing instrument ID changed for " + symbol);
-    const financialQuality = writeInvestingSnapshot(db, current, snapshot, new Date(Number(row.observed_at)).toISOString().slice(0, 10));
+    const financialQuality = writeInvestingSnapshot(db, current, snapshot, new Date(Number(row.observed_at)).toISOString());
     return {
       symbol, snapshotId, financialQuality, status: "success" as const,
       components: { investingSnapshot: { status: "ok" }, profile: { status: "ok" } } satisfies Record<string, SyncComponentResult>,

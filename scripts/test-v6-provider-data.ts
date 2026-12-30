@@ -211,14 +211,14 @@ test("Investing GraphQL quotes isolate identities, retain revisions and page by 
   const { db } = await executionFixture(t);
   const input = { dataset: "quote", symbol: "FIX" };
   let calls = 0;
-  function capture(value: number, date: string, ticker = "FIX", investingID = "77") {
+  function capture(value: number, date: string, ticker = "FIX", investingID = "77", exchange: string | null = "NYSE") {
     return runWithInvestingRequestHandler(
       async (_method, _url, _headers, body) => {
         calls++;
         const q = JSON.parse(body!).query;
         assert.match(q, /latestPrice \{ value date \}/);
         assert.doesNotMatch(q, /reportsNum/);
-        const investingAsset = { ticker, investingID, marketData: { latestPrice: { value, date } } };
+        const investingAsset = { ticker, investingID, exchange, marketData: { latestPrice: { value, date } } };
         return { status: 200, text: JSON.stringify({ data: { investingAsset } }) };
       },
       () => syncProvider(input),
@@ -231,6 +231,10 @@ test("Investing GraphQL quotes isolate identities, retain revisions and page by 
   await assert.rejects(capture(10, "2026-02-30T12:00:00Z"), /timestamped/);
   const first = await capture(10, at);
   assert.equal(calls, 3);
+  await assert.rejects(capture(10, at, "FIX", "77", null), /exchange/i);
+  db.exec("INSERT INTO instruments(symbol,exchange) VALUES ('FIX','LSE')");
+  await assert.rejects(capture(10, at), /exchange/i);
+  db.exec("DELETE FROM instruments WHERE symbol='FIX'");
   await capture(11, "2026-01-01T16:30:00+01:00");
   await capture(12, "2026-01-02T15:30:00Z");
   const prices = { ...input, view: "prices" };
@@ -257,19 +261,21 @@ test("Investing daily tables preserve source precision, revisions and identity b
   const line = "Jan 05, 2026 | 12 | 11 | 10 | 13 | 9 | 1.23M | +1%";
   const text =
     header + line + "\nJan 02, 2026 | 0.2 Dividend |||||||\nJan 02, 2026 | 11 | 10 | 11 | 12 | 9 | - | 0%";
-  const capture = (text: string, source = url) =>
+  const capture = (text: string, source = url, exchange: string | null = "NYSE") =>
     runWithInvestingRequestHandler(
       async () => {
         const investingAsset = {
           ticker: "FIX",
           investingID: "77",
-          marketData: { latestPrice: { value: 12, date: "2026-01-05T20:00:00Z" } },
+          exchange,
+          marketData: { latestPrice: { value: 12, date: "2026-01-05T21:00:00Z" } },
         };
         return { status: 200, text: JSON.stringify({ data: { investingAsset } }) };
       },
       () => syncProvider({ ...base, page: { url: source, text } }),
     );
   await assert.rejects(syncProvider(base), /requires page/);
+  await assert.rejects(capture(text, url, null), /exchange/i);
   await assert.rejects(capture(text, "https://example.org/"));
   for (const invalid of [
     text.replace("(FIX)", "(BAD)"),
@@ -282,6 +288,10 @@ test("Investing daily tables preserve source precision, revisions and identity b
   ])
     await assert.rejects(capture(invalid));
   assert.equal(db.prepare("SELECT COUNT(*) n FROM provider_snapshots").get().n, 0);
+  const future = line.replace("Jan 05", "Jan 06");
+  assert.equal((await capture(header + future)).status, "partial");
+  await assert.rejects(readProvider({ ...base, view: "series" }), /No matching/);
+  await assert.rejects(getBars("FIX", "1d", undefined, undefined, 1, "investing"), /No matching/);
   const first = await capture(text);
   const original = await readProvider(base);
   assert.equal(original.quoteCheck, "match");
@@ -302,6 +312,21 @@ test("Investing daily tables preserve source precision, revisions and identity b
   const series = { ...base, view: "series" };
   assert.equal((await readProvider(series)).rows[0].close, 12);
   assert.equal((await getBars("FIX", "1d", undefined, undefined, 1, "investing"))?.[0].close, 12);
+  const other = url.replace("fix-", "other-");
+  for (const rows of [future, future + "\n" + line]) {
+    const result = await capture(header + rows, other);
+    assert.equal(result.status, "partial");
+    const audit = await readProvider(base);
+    assert.equal(audit.quarantined, true);
+    assert.equal(audit.snapshotId, result.snapshotId);
+    assert.equal((await readProvider({ ...series, snapshotId: result.snapshotId })).rows.length, 0);
+    const accepted = await readProvider(series);
+    assert.equal(accepted.snapshotId, first.snapshotId);
+    assert.equal(accepted.url, url);
+    const bars = await getBars("FIX", "1d", undefined, undefined, 1, "investing");
+    assert.equal(bars?.[0].snapshotId, first.snapshotId);
+    assert.equal(bars?.[0].trade_date, "2026-01-05");
+  }
   const second = await capture(header.replace("Close | Adj. Close", "Price") + line.replace("12 | 11", "12"));
 
   const page = await readProvider({ ...series, limit: 1 });
@@ -340,7 +365,12 @@ test("Investing daily tables preserve source precision, revisions and identity b
   assert.equal(raw.latest["SMA.sma"], 11.5);
   assert.equal(raw.snapshotId, second.snapshotId);
   assert.equal((await getIndicators({ ...indicators, snapshotId: first.snapshotId })).latest["SMA.sma"], 10.5);
-  await capture(header + line, url.replace("fix-", "other-"));
+  await capture(text.replace("1.23M", "-").replace("| - | 0%", "| 100 | 0%"));
+  const volume = await getIndicators({ ...indicators, basis: "raw", indicators: ["OBV", "SMA(2)"] });
+  assert.deepEqual(volume.series.map(row => row["OBV.obv"]), [0, null]);
+  assert.equal(volume.latest["OBV.obv"], null);
+  assert.equal(volume.latest["SMA.sma"], 11.5);
+  await capture(header + line, other);
   assert.equal((await readProvider(series)).rows.length, 1);
   db.exec("INSERT INTO instruments(symbol,investing_id) VALUES ('FIX',88)");
   await assert.rejects(readProvider(series), /identities changed/);
@@ -367,7 +397,8 @@ test("direct daily requests use the GraphQL ID, exclusive end and never archive 
         const investingAsset = {
           ticker: "FIX",
           investingID: "77",
-          marketData: { latestPrice: { value: 12, date: "2026-01-05T20:00:00Z" } },
+          exchange: "NYSE",
+          marketData: { latestPrice: { value: 12, date: "2026-01-05T21:00:00Z" } },
         };
         return { status: 200, text: JSON.stringify({ data: { investingAsset } }) };
       },
@@ -448,7 +479,25 @@ test("exact arithmetic and exchange-local quote checks", () => {
   };
   const check = (latestPriceAt: string) =>
     checkDailyQuote([bar], { latestPriceAt, latestPrice: 15, identity: { exchange: "NYSE" } });
+  for (const exchange of [null, "  ", "NYSE Arca", "XNAS", "NASDAQ Global Select Market"]) {
+    const quote = { latestPriceAt: "2026-01-05T15:00:00Z", latestPrice: 12, identity: { exchange } };
+    assert.equal(checkDailyQuote([bar], quote), "unconfirmed");
+  }
+  assert.equal(check("2026-01-06T21:00:00.000Z"), "no_common_date");
+  assert.equal(check("2026-01-05T00:10:00.000Z"), "unconfirmed");
   assert.equal(check("2026-01-05T15:00:00.000Z"), "unconfirmed");
   assert.equal(check("2026-01-05T20:59:59.999Z"), "different");
   assert.equal(check("2026-01-06T00:10:00.000Z"), "unconfirmed");
+});
+
+test("previously accepted daily snapshots must still pass current session checks", async (t) => {
+  const { db } = await executionFixture(t);
+  const snapshotId = archiveSnapshot(db, "investing", "daily", "FIX", { symbol: "FIX" }, "{}", {
+    identity: { investingId: 77, exchange: "NYSE" }, url: "legacy", quoteCheck: "no_common_date",
+    latestPriceAt: "2026-01-06T00:10:00Z", latestPrice: 11, bars: [{ date: "2026-01-06", close: 12 }],
+  });
+  const args = { dataset: "daily", symbol: "FIX", view: "series" };
+  await assert.rejects(readProvider(args), /No matching/);
+  assert.deepEqual((await readProvider({ ...args, snapshotId })).rows, []);
+  assert.equal((await readProvider({ ...args, view: "data" })).rows.length, 1);
 });

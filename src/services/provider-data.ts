@@ -11,7 +11,7 @@ import { z } from "zod";
 import { isValidIsoDate } from "../validation.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
-import { archiveSnapshot, investingSeries } from "../storage/provider-snapshots.js";
+import { archiveSnapshot, investingSeries, latestDailySnapshotId } from "../storage/provider-snapshots.js";
 import {
   calendars,
   calendarRowsInWindow,
@@ -136,7 +136,10 @@ export async function syncProvider(args: unknown) {
     const pageDaily = input.page && parseInvestingDaily(input.page.text, ticker);
     const evidence: InvestingEvidence = { queries: [], responses: [] };
     const quote = await fetchInvestingQuote(ticker, evidence);
-    const verifyIdentity = () => assertProviderIdentity(db, scope, ticker, quote.identity.investingId);
+    if (typeof quote.identity.exchange !== "string" || !quote.identity.exchange.trim())
+      throw Error("Missing Investing exchange for " + ticker);
+    const verifyIdentity = () =>
+      assertProviderIdentity(db, scope, ticker, quote.identity.investingId, quote.identity.exchange);
     if (window) verifyIdentity();
     const direct = window && (await fetchInvestingDaily(quote.identity.investingId, window));
     return withSqliteTransaction(db, () => {
@@ -218,6 +221,15 @@ function getSnapshot(db: SqliteConnection["db"], dataset: string, scope: string,
     | undefined;
 }
 
+// A deleted owner leaves a tombstone. Raw/history remain accessible for audit.
+function assertSnapshotOwner(db: SqliteConnection["db"], scope: string, snapshotId: number) {
+  const binding = db.prepare(`SELECT b.instrument_id, i.id AS current_id
+    FROM provider_snapshot_bindings b LEFT JOIN instruments i ON i.symbol=?
+    WHERE b.snapshot_id=?`).get(scope, snapshotId);
+  if (binding && (binding.instrument_id == null || binding.instrument_id !== binding.current_id))
+    throw Error("Investing snapshot no longer bound to this instrument: " + scope);
+}
+
 function slice<T>(rows: T[], start: number, limit: number) {
   return {
     total: rows.length,
@@ -242,7 +254,10 @@ export async function readProvider(args: unknown) {
       .all(providerFor(dataset), dataset, scope, limit + 1, offset);
     return { scope, dataset, rows: rows.slice(0, limit), nextOffset: rows.length > limit ? offset + limit : null };
   }
-  const record = getSnapshot(db, dataset, scope, snapshotId);
+  const anchor = view === "series" && dataset === "daily" && snapshotId == null
+    ? latestDailySnapshotId(db, scope)
+    : snapshotId;
+  const record = getSnapshot(db, dataset, scope, anchor);
   if (!record) throw Error("No matching provider snapshot");
   const meta = {
     snapshotId: record.id,
@@ -265,8 +280,9 @@ export async function readProvider(args: unknown) {
   const data = JSON.parse(record.normalized_json);
   if (record.provider === "investing") {
     const request = JSON.parse(record.request_json);
-    assertProviderIdentity(db, scope, request.symbol, data.identity.investingId);
+    assertProviderIdentity(db, scope, request.symbol, data.identity.investingId, data.identity.exchange);
     if (dataset === "snapshot") {
+      assertSnapshotOwner(db, scope, record.id);
       if (request.currencyPolicy !== "reported-only")
         for (const item of data.financials) item.currency = "UNKNOWN";
       for (const item of data.earnings) if (item.periodType === "ANNUAL") item.reportMonth = null;
@@ -374,9 +390,10 @@ export async function compareProviders(args: unknown) {
   const ticker = (instrument.yahoo_symbol || symbol).toUpperCase();
   const record = getSnapshot(db, "snapshot", symbol, snapshotId);
   if (!record && snapshotId) throw Error("No matching provider snapshot");
+  if (record) assertSnapshotOwner(db, symbol, record.id);
   const snapshot = record ? (JSON.parse(record.normalized_json) as InvestingSnapshot) : null;
   const request = record && JSON.parse(record.request_json);
-  assertProviderIdentity(db, symbol, ticker, snapshot?.identity.investingId);
+  assertProviderIdentity(db, symbol, ticker, snapshot?.identity.investingId, snapshot?.identity.exchange);
   if (
     snapshot &&
     (request.symbol.toUpperCase() !== ticker || snapshot.identity.investingId !== instrument.investing_id)
@@ -410,14 +427,14 @@ export async function compareProviders(args: unknown) {
       return [date, statementWinner(versions)];
     }),
   );
-  const trustedDates = [...dates].filter((date) => winners.get(date)?.value != null);
+  const trustedDates = [...dates].filter((date) => isValidIsoDate(date) && winners.get(date)?.value != null);
   // Only allow a unique month-end pair within one week. Never slide across months.
   const paired = new Map<string, string>();
   if (alignment === "monthEnd") {
     for (const end of trustedDates) {
       const month = end.slice(0, 7);
       if (investing.has(end) || new Date(Date.parse(end) + 86400000).getUTCDate() !== 1) continue;
-      const candidates = [...investing.keys()].filter((d) => d.startsWith(month));
+      const candidates = [...investing.keys()].filter((d) => isValidIsoDate(d) && d.startsWith(month));
       if (
         candidates.length === 1 &&
         trustedDates.filter((d) => d.startsWith(month)).length === 1 &&
@@ -452,7 +469,7 @@ export async function compareProviders(args: unknown) {
         other.value != null &&
         yahoo?.value != null &&
         yahoo.currency === other.currency;
-      const difference = comparable ? decimalDifference(String(other.value), yahoo.value!) : null;
+      const difference = comparable ? decimalDifference(other.valueText ?? String(other.value), yahoo.value!) : null;
       const status =
         other?.flags.includes("conflict") || other?.flags.includes("invalid")
           ? "untrustedInvesting"

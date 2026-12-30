@@ -1,7 +1,8 @@
 import { isValidIsoDate } from "../validation.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { canonicalizeRatio } from "./ratios.js";
-import { normalizeInvestingStatementValue } from "./financial-units.js";
+import { scaleProviderDecimal } from "../storage/values.js";
+import { investingStatementUnit } from "./financial-units.js";
 import { investingFetch, isCloudflareBlock } from "./investing-transport.js";
 import type { AnalystForecast, Dividend, EarningsRecord, FinancialField, Holder, RatioValue } from "./types.js";
 
@@ -94,12 +95,37 @@ interface GqlResponse {
   errors?: Array<{ message: string }>;
 }
 
+// Capture the JSON spelling before the rounded Number can become the source of truth.
+const numericTokens = new WeakMap<object, string>();
+
+function decimalToken(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const token = value.trim();
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(token)) return null;
+  return token.replace(/^\+/, "").replace(/^(-?)\./, (match) => match === "." ? "0." : "-0.").replace(/\.(?=e|$)/i, "");
+}
+
+function statementDecimal(item: any, key: string): string | undefined {
+  const token = typeof item?.value === "number" ? numericTokens.get(item) : decimalToken(item?.value);
+  if (!token) return undefined;
+  const unit = investingStatementUnit(key, item.name);
+  try {
+    const text = scaleProviderDecimal(token, unit === "money" || unit === "shares" ? 6 : 0);
+    return Number.isFinite(Number(text)) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Turn a raw GraphQL HTTP response into data, surfacing transport and GraphQL-level errors. */
 export function parseGqlResponse(status: number, text: string): any {
   if (status !== 200) throw new Error(formatInvestingHttpError("gql", status, text));
   let resp: GqlResponse;
   try {
-    resp = JSON.parse(text) as GqlResponse;
+    resp = JSON.parse(text, function (this: object, key, value, context?: { source?: string }) {
+      if (key === "value" && typeof value === "number" && context?.source) numericTokens.set(this, context.source);
+      return value;
+    }) as GqlResponse;
   } catch {
     throw new Error(`investing gql: response was not JSON (${text.slice(0, 120)})`);
   }
@@ -235,6 +261,8 @@ const RATIO_FIELDS = [
 const stmtSel = (fields: string[]) => fields.map((f) => `${f} { value name }`).join(" ");
 
 export interface InvestingSnapshot {
+  /** Survives JSON serialization, where NaN/Infinity would otherwise become legitimate nulls. */
+  invalidNumericFields?: string[];
   identity: InvestingIdentity;
   latestPrice: number | null;
   latestPriceAt?: string | null;
@@ -305,7 +333,14 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
   if (a.ticker !== identity.ticker || (identity.exchange && a.exchange !== identity.exchange))
     throw new Error("investing: snapshot identity mismatch for " + symbol);
   const md = a.marketData ?? {};
-  const num = (x: any) => (x?.value != null && x.value !== null ? Number(x.value) : null);
+  const invalidNumericFields: string[] = [];
+  function numeric(value: unknown, field: string): number | null {
+    if (value == null) return null;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (decimalToken(value) && Number.isFinite(Number(value))) return Number(value);
+    invalidNumericFields.push(field);
+    return null;
+  }
 
   const financials: FinancialField[] = [];
   const stmt = (sec: any, type: "INCOME" | "BALANCE" | "CASHFLOW", periodType: "ANNUAL" | "QUARTERLY") => {
@@ -315,16 +350,10 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
       const periodEnd = quoteTime(date) ? date.slice(0, 10) : date;
       for (const [k, v] of Object.entries(rep.indicators ?? {})) {
         const item = v as any;
-        const value = item?.value;
-        const raw = typeof value === "number" ? value
-          : typeof value === "string" && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())
-            ? Number(value) : null;
-        // Investing reports money and share series in millions while Yahoo reports absolute
-        // values, and financial_statements is shared. Normalise per field, never in bulk.
-        const val = normalizeInvestingStatementValue(k, raw, item?.name);
+        const valueText = statementDecimal(item, k);
         financials.push({
           statementType: type, periodType, periodEnd,
-          fieldName: item?.name ?? k, providerKey: k, value: val,
+          fieldName: item?.name ?? k, providerKey: k, valueText, value: valueText === undefined ? null : Number(valueText),
           // The query supplies no reporting currency. Listing venue cannot establish it.
           currency: "UNKNOWN", source: "investing",
         });
@@ -342,20 +371,22 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
   const asOf = new Date().toISOString().slice(0, 10);
   for (const [metric, v] of Object.entries(a.financials?.ratios?.indicators ?? {})) {
     const item = v as any;
-    const normalized = canonicalizeRatio(metric, item?.value != null ? Number(item.value) : null);
-    ratios.push({ metric: normalized.metric, value: normalized.value, asOf, source: "investing" });
+    const normalized = canonicalizeRatio(metric, numeric(item?.value, metric));
+    ratios.push({ metric: normalized.metric, value: numeric(normalized.value, metric), asOf, source: "investing" });
   }
 
   const dividends: Dividend[] = [];
   for (const item of a.dividends?.dividends?.data ?? []) {
-    if (!item.div_date || item.div_amount == null || !Number.isFinite(Number(item.div_amount))) continue;
+    const amount = numeric(item.div_amount, "div_amount");
+    if (!item.div_date || amount == null) continue;
+    const yieldFraction = numeric(item.yield, "yield");
     dividends.push({
       exDate: String(item.div_date ?? "").slice(0, 10),
-      amount: Number(item.div_amount),
-      splitAdjustedAmount: item.split_adj_div_amount == null ? null : Number(item.split_adj_div_amount),
+      amount,
+      splitAdjustedAmount: numeric(item.split_adj_div_amount, "split_adj_div_amount"),
       payDate: item.pay_date ? String(item.pay_date).slice(0, 10) : null,
-      ttmDividend: item.ttm_dividend != null ? Number(item.ttm_dividend) : null,
-      yieldPct: item.yield != null ? Number(item.yield) * 100 : null,
+      ttmDividend: numeric(item.ttm_dividend, "ttm_dividend"),
+      yieldPct: yieldFraction == null ? null : numeric(yieldFraction * 100, "yieldPct"),
       source: "investing",
     });
   }
@@ -368,13 +399,13 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
     ? {
         asOf: new Date().toISOString().slice(0, 19).replace("T", " "),
         consensus: fc.consensus_recommendation ?? null,
-        nBuy: fc.number_of_analysts_buy ?? null,
-        nHold: fc.number_of_analysts_hold ?? null,
-        nSell: fc.number_of_analysts_sell ?? null,
-        nEstimates: fc.number_of_estimates ?? null,
-        targetHigh: at.high?.value != null ? Number(at.high.value) : fc.target_price_consensus_high ?? null,
-        targetLow: at.low?.value != null ? Number(at.low.value) : fc.target_price_consensus_low ?? null,
-        targetMean: at.mean?.value != null ? Number(at.mean.value) : fc.target_price_consensus_mean ?? null,
+        nBuy: numeric(fc.number_of_analysts_buy, "number_of_analysts_buy"),
+        nHold: numeric(fc.number_of_analysts_hold, "number_of_analysts_hold"),
+        nSell: numeric(fc.number_of_analysts_sell, "number_of_analysts_sell"),
+        nEstimates: numeric(fc.number_of_estimates, "number_of_estimates"),
+        targetHigh: numeric(at.high?.value ?? fc.target_price_consensus_high, "target_price_consensus_high"),
+        targetLow: numeric(at.low?.value ?? fc.target_price_consensus_low, "target_price_consensus_low"),
+        targetMean: numeric(at.mean?.value ?? fc.target_price_consensus_mean, "target_price_consensus_mean"),
         source: "investing",
       }
     : null;
@@ -382,7 +413,7 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
   const cp = a.companies?.companyProfile ?? {};
   const execs: Array<{ name: string; title: string; age: number | null }> = [];
   for (const p of cp.top_executives?.professionals ?? []) {
-    execs.push({ name: p.name ?? "", title: p.title ?? "", age: p.age != null ? Number(p.age) : null });
+    execs.push({ name: p.name ?? "", title: p.title ?? "", age: numeric(p.age, "age") });
   }
 
   const holders: Holder[] = [];
@@ -390,11 +421,11 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
     holders.push({
       holdingDate: String(o.holding_date ?? "").slice(0, 10),
       ownerName: o.owner_name ?? "",
-      sharesHeld: o.shares_held != null ? Number(o.shares_held) : null,
-      percentOfShares: o.percent_of_shares_outstanding != null ? Number(o.percent_of_shares_outstanding) : null,
-      percentOfPortfolio: o.percent_of_portfolio != null ? Number(o.percent_of_portfolio) : null,
-      sharesChanged: o.shares_changed != null ? Number(o.shares_changed) : null,
-      totalValue: o.total_value != null ? Number(o.total_value) : null,
+      sharesHeld: numeric(o.shares_held, "shares_held"),
+      percentOfShares: numeric(o.percent_of_shares_outstanding, "percent_of_shares_outstanding"),
+      percentOfPortfolio: numeric(o.percent_of_portfolio, "percent_of_portfolio"),
+      sharesChanged: numeric(o.shares_changed, "shares_changed"),
+      totalValue: numeric(o.total_value, "total_value"),
       source: "investing",
     });
   }
@@ -405,10 +436,10 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
     earnings.push({
       periodType: "ANNUAL", reportYear: p.report_year, reportMonth: null,
       reportDate: null,
-      epsActual: p.eps_actual != null ? Number(p.eps_actual) : null,
-      epsForecast: p.eps_forecast != null ? Number(p.eps_forecast) : null,
-      revenueActual: p.revenue_actual != null ? Number(p.revenue_actual) : null,
-      revenueForecast: p.revenue_forecast != null ? Number(p.revenue_forecast) : null,
+      epsActual: numeric(p.eps_actual, "eps_actual"),
+      epsForecast: numeric(p.eps_forecast, "eps_forecast"),
+      revenueActual: numeric(p.revenue_actual, "revenue_actual"),
+      revenueForecast: numeric(p.revenue_forecast, "revenue_forecast"),
       source: "investing",
     });
   }
@@ -417,16 +448,16 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
       periodType: "QUARTERLY", reportYear: p.report_year, reportMonth: p.report_month ?? null,
       reportDate: null,
       epsActual: null,
-      epsForecast: p.eps_forecast != null ? Number(p.eps_forecast) : null,
+      epsForecast: numeric(p.eps_forecast, "eps_forecast"),
       revenueActual: null,
-      revenueForecast: p.revenue_forecast != null ? Number(p.revenue_forecast) : null,
+      revenueForecast: numeric(p.revenue_forecast, "revenue_forecast"),
       source: "investing",
     });
   }
 
   const epsHistory = (a.earnings2?.epsForecastHistory?.data ?? []).map((x: any) => ({
     date: String(x.date ?? "").slice(0, 10),
-    eps: x.eps_forecast != null ? Number(x.eps_forecast) : NaN,
+    eps: numeric(x.eps_forecast, "eps_forecast"),
   }));
 
   if (![md.latestPrice, md.high52Week, md.low52Week].some(v => Number.isFinite(v?.value))
@@ -435,25 +466,26 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
     throw new Error("investing: empty business snapshot for " + symbol);
   }
   return {
+    invalidNumericFields,
     identity,
-    latestPrice: num(md.latestPrice),
+    latestPrice: numeric(md.latestPrice?.value, "latestPrice"),
     latestPriceAt: quoteTime(md.latestPrice?.date),
-    high52Week: num(md.high52Week),
-    low52Week: num(md.low52Week),
+    high52Week: numeric(md.high52Week?.value, "high52Week"),
+    low52Week: numeric(md.low52Week?.value, "low52Week"),
     financials,
     ratios,
     dividends,
     dividendSummary: {
-      yield: ds.dividend_yield != null ? Number(ds.dividend_yield) : null,
-      payoutRatio: ds.payout_ratio != null ? Number(ds.payout_ratio) : null,
-      annualizedPayout: ds.annualized_payout != null ? Number(ds.annualized_payout) : null,
-      fiveYearGrowth: ds.five_year_dividend_growth != null ? Number(ds.five_year_dividend_growth) : null,
+      yield: numeric(ds.dividend_yield, "dividend_yield"),
+      payoutRatio: numeric(ds.payout_ratio, "payout_ratio"),
+      annualizedPayout: numeric(ds.annualized_payout, "annualized_payout"),
+      fiveYearGrowth: numeric(ds.five_year_dividend_growth, "five_year_dividend_growth"),
       nextDividendDate: divDate,
     },
     forecast,
     profile: {
       businessSummary: cp.business_summary ?? null,
-      employees: cp.employees_number != null ? Number(cp.employees_number) : null,
+      employees: numeric(cp.employees_number, "employees_number"),
       sector: cp.sector ?? null,
       industry: cp.industry ?? null,
       equityType: cp.equity_type ?? null,
@@ -467,12 +499,12 @@ export async function fetchInvestingSnapshot(symbol: string, evidence?: Investin
     },
     holders,
     institutionalHoldings: {
-      percent: inst.percent != null ? Number(inst.percent) : null,
-      shares: inst.number_of_shares != null ? Number(inst.number_of_shares) : null,
-      value: inst.market_value != null ? Number(inst.market_value) : null,
+      percent: numeric(inst.percent, "percent"),
+      shares: numeric(inst.number_of_shares, "number_of_shares"),
+      value: numeric(inst.market_value, "market_value"),
     },
     earnings,
-    epsForecastHistory: epsHistory.filter((x: any) => !Number.isNaN(x.eps)),
+    epsForecastHistory: epsHistory.filter((x: any) => x.eps !== null),
     nextEarningsDate: a.earnings2?.epsForecastHistory?.next_release_date
       ? String(a.earnings2.epsForecastHistory.next_release_date).slice(0, 10)
       : null,

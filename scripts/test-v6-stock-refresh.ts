@@ -20,7 +20,7 @@ async function sandbox(t: TestContext) {
 }
 
 const investing = async () => ({
-  status: 200, text: JSON.stringify({ data: { investingAsset: { ticker: "AAPL", marketData:{latestPrice:{value:42}}, investingID: 1 } } }),
+  status: 200, text: JSON.stringify({ data: { investingAsset: { ticker: "AAPL", exchange:"NMS", marketData:{latestPrice:{value:42}}, investingID: 1 } } }),
 });
 const rejected = { capture: async () => { throw new Error("yahoo: no cookie"); } } as any;
 function quoteRefresh(db: Awaited<ReturnType<typeof sqliteDatabase>>, transport: typeof quote, handler = investing) {

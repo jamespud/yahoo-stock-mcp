@@ -3,7 +3,7 @@ import test from "node:test";
 import { runWithInvestingRequestHandler } from "../src/providers/investing.js";
 import { replayInvestingSnapshot, syncInvesting } from "../src/services/sync.service.js";
 import { archiveSnapshot } from "../src/storage/provider-snapshots.js";
-import { syncProvider } from "../src/services/provider-data.js";
+import { syncProvider, readProvider } from "../src/services/provider-data.js";
 import { executionFixture } from "./yahoo-execution-fixture.js";
 
 function collect(onRequest = () => {}) {
@@ -149,4 +149,55 @@ test("provider replay projects only trusted fields and rolls back changes to exi
       .map((row: { period_end: string }) => row.period_end),
     ["2025-12-31"],
   );
+});
+
+test("a registration snapshot cannot be replayed after deletion, even with a recycled local ID", async (t) => {
+  const { db } = await executionFixture(t);
+  const first = await collect();
+  assert.ok(first.snapshotId);
+  const owner = db.prepare("SELECT id FROM instruments").get().id;
+  db.exec("DELETE FROM instruments");
+  await assert.rejects(replay(first.snapshotId), /bound/);
+  for (const id of [501, owner]) {
+    db.prepare("INSERT INTO instruments(id,symbol,exchange) VALUES (?,'FIX','NYSE')").run(id);
+    await assert.rejects(replay(first.snapshotId), /bound/);
+    const input = { symbol: "FIX", dataset: "snapshot", snapshotId: first.snapshotId };
+    await assert.rejects(readProvider(input), /bound/);
+    assert.ok((await readProvider({ ...input, view: "raw" })).text);
+    assert.equal(db.prepare("SELECT investing_id FROM instruments").get().investing_id, null);
+    db.exec("DELETE FROM instruments");
+  }
+});
+
+test("conflicting venues reject a first registration and later replay", async (t) => {
+  const { db } = await executionFixture(t);
+  db.exec("INSERT INTO instruments(symbol,exchange) VALUES ('FIX','LSE')");
+  assert.equal((await collect()).status, "failed");
+  assert.equal(db.prepare("SELECT count(*) n FROM provider_snapshots").get().n, 0);
+  db.exec("UPDATE instruments SET exchange='NYQ'");
+  const first = await collect();
+  assert.ok(first.snapshotId);
+  assert.equal(first.status, "success");
+  db.exec("UPDATE instruments SET exchange='LSE'");
+  await assert.rejects(replay(first.snapshotId), /exchange/);
+});
+
+test("replay keeps original quote freshness and suppresses superseded unknown periods only in reads", async (t) => {
+  const { getQuote, getEarnings } = await import("../src/services/query.service.js");
+  const { db } = await executionFixture(t);
+  const first = await collect();
+  assert.ok(first.snapshotId);
+  assert.equal((await getQuote("FIX"))?.syncedAt, null);
+  db.exec(`INSERT INTO sync_state(instrument_id,yahoo_quote_json,last_quote_at)
+    SELECT id,'{"observedAt":"2025-03-02T10:00:00.000Z"}','2025-03-02 10:00:00' FROM instruments;
+    INSERT INTO earnings(instrument_id,report_year,report_month,eps_forecast)
+    SELECT id,2025,12,'0.1' FROM instruments;
+    INSERT INTO earnings(instrument_id,report_year,report_month,eps_forecast)
+    SELECT id,2025,3,'0.2' FROM instruments;`);
+  await replay(first.snapshotId);
+  assert.equal((await getQuote("FIX"))?.syncedAt, "2025-03-02T10:00:00.000Z");
+  const rows = (await getEarnings("FIX"))!.earnings;
+  assert.equal(rows.length, 3);
+  assert.equal(rows.find(row => row.period_type === "UNKNOWN")?.report_month, 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM earnings").get().n, 4);
 });
