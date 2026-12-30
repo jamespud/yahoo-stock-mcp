@@ -59,7 +59,7 @@ print(macro.sort_values("date").groupby("series").tail(1))
 | nasdaq | 同步两份当前目录，保留文件时间、交易所、ETF、测试证券等标志。每日另存可比较变化，无法从当前文件恢复历史成分或推断退市收益。 |
 | treasury | 按年抓取名义曲线，按日期和期限存储，单位为百分数。跳过空值和展示用重复列。 |
 | french | FF5 和 RF 日收益，已从百分数除以 100，单位为小数。 |
-| sofr | 自 2018-04-02 到 --through 的官方 SOFR，按生效日记录，利率单位为百分数。--through 仅影响 SOFR。 |
+| sofr | 自 2018-04-02 到 --through 的官方 SOFR，按生效日记录，利率单位为百分数。--through 仅影响 SOFR 和 EFFR。 |
 
 SEC 采用申报日、接受时间对应的纽约日期和事实 filed 日中最晚者的下一自然日作为研究可见日期估计。保留全部可见版本，分析时需按科目、单位、期间和申报版本选择，不能把累计季度值直接相加。该日期无法证明 EDGAR 实际传播时间或当时 XBRL 提取状态。ALFRED 使用版本日。其余数据以本次最后一个响应的纽约采集日为可见日期，尤其不能把 FINRA 结算日、SOFR 生效日、FRED 观察日期当作发布日期。这些限制也适用于修订后的历史序列。该快照不会自动获得 Alpha 模型训练或样本外验证资格。
 
@@ -70,3 +70,47 @@ python scripts/public-data-example.py .cache/public/run01 /path/to/stocks.db .ca
 ```
 
 脚本只读打开 SQLite，以 Yahoo 日线为左表，按日期连接 VIX、VIX3M、VXN、FF5 与 RF，输出复权日收益、VIX/VIX3M 和扣除 RF 的日收益。可用 --symbol 选择已有股票。不会覆盖已有 CSV。这里只演示事后分析，未根据盘中可见时间生成交易信号，也不会填补因子发布滞后造成的空白。
+
+## 第二批数据
+
+默认同步范围仍为第一批。第二批可通过 `--only` 单独选择，或与第一批数据集一起列出。沿用前面的环境配置和真实 SEC 联系信息，以下示例选择 Apple、伯克希尔和 iShares Trust。参数中的 CIK 可省略前导零。
+
+```bash
+read -r -s -p 'SEC User-Agent (project and contact email) ' SEC_USER_AGENT
+export SEC_USER_AGENT
+python -m stock_quant.public_data sync .cache/public/run02 \
+  --only form4 events8k holdings13f nport real_yields momentum effr \
+  --ciks 320193 --managers 1067983 --funds 1100663 \
+  --filed-from 2025-01-01 --filed-to 2026-12-30 --filing-limit 3 \
+  --years 2016 2017 2018 2019 2020 2021 2022 2023 2024 2025 2026 \
+  --through 2026-12-30
+unset SEC_USER_AGENT
+python -m stock_quant.public_data verify .cache/public/run02
+python -m stock_quant.public_data read .cache/public/run02 holdings13f --as-of 2026-06-30 --limit 3
+python scripts/public-data-example.py .cache/public/run01 /path/to/stocks.db \
+  .cache/public/qqq-second.csv --second .cache/public/run02
+```
+
+SEC 选择范围按申报日期闭区间，每个 CIK、每类表单取最近 N 份（默认 1，最多 1,000），含修订申报。需要跨日恢复时固定申报起止日和 --through。优先读取近期目录，必要时继续读取历史分卷。表单按 CIK 和申报编号分区，行键含 line。修订版和原始申报独立保存，不自动汇总或覆盖。无符合条件的申报、缺少必需表格、只有持有记录而无交易的 Form 4、不支持的旧式纯文本、超过单响应 32 MB 上限等情况均会中止发布。建议先用小范围确认目标机构和表单。
+
+| 数据集 | 输入及行含义 |
+|---|---|
+| form4 | --ciks 为发行人。保留普通及衍生证券交易、代码、方向、股数、价格、交易后持股、持有方式和申报层 10b5-1 标志。联合申报人列在 owners_json 中，每笔交易只记一行。原文脚注另见归档。 |
+| events8k | --ciks 为发行人。将 Submissions 的 items 拆成事件条目，空条目保留申报及空值。date 为报告日，缺失时回退到申报日。仅含结构化元数据，不分析公告正文和附件。 |
+| holdings13f | --managers 为管理人。解析 13F-HR 及修订，按封面核对行数和申报金额。按 2023-01-03 申报日期分界转换历史千美元和美元，保留 reported_value、usd_multiplier 和 value_usd。不要合并 CUSIP 相同但类别、期权方向或其他管理人不同的行。 |
+| nport | --funds 为注册人。申报上限按注册人计算，可能覆盖不同基金。按 series_id、报告期、申报编号区分组合。保留币种、数量单位、美元市值、原始百分比权重和方向。净资产在各行重复，不能求和，权重不强制归一。 |
+| real_yields | --years 指定年份，保留财政部 TC 实际收益率曲线的可用期限，单位为百分数。 |
+| momentum | Kenneth French 日频 Mom，输出小数收益，缺失标记转为空。 |
+| effr | 纽约联储 EFFR，自 2000 年查询至 --through。利率和目标区间以百分数表示。早期缺少成交额或分位数时留空。 |
+
+Form 4、8-K 和 13F 采用与第一批申报相同的下一自然日可见性估计。N-PORT 可能在申报后延迟公开，保守使用本地采集日。其余三类宏观和因子数据同样按采集日处理。示例 CSV 增加 mom、effr_percent、real_10y_percent 三列，仅供事后分析。
+
+```python
+from stock_quant.public_data.snapshot import read
+
+root = ".cache/public/run02"
+holdings = read(root, "holdings13f", as_of="2026-06-30")
+print(holdings.groupby(["cik", "date", "accessionNumber"]).value_usd.sum())
+funds = read(root, "nport")
+print(funds.groupby(["series_id", "date", "accessionNumber"]).size())
+```

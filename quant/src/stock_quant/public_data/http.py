@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 
+SEC_ORIGINS = ("https://data.sec.gov/", "https://www.sec.gov/Archives/edgar/data/")
 AGENT = "yahoo-stock-mcp/0.6.0 (+https://github.com/jamespud/yahoo-stock-mcp/issues)"
 FRED = "FEDFUNDS DGS3MO DGS2 DGS10 T10Y2Y T10Y3M CPIAUCSL CPILFESL PCEPI UNRATE PAYEMS ICSA M2SL WALCL BAMLH0A0HYM2 NFCI"
 CBOE = "VIX VIX9D VIX3M VIX6M VIX1Y VVIX SKEW VXN RVX GVZ OVX"
@@ -14,7 +15,7 @@ def require(condition, message):
 
 
 def get(url, *, payload=None, sec=False):
-    require(not sec or url.startswith("https://data.sec.gov/"), "unexpected SEC origin")
+    require(not sec or url.startswith(SEC_ORIGINS), "unexpected SEC origin")
     agent = os.getenv("SEC_USER_AGENT", "") if sec else AGENT
     require(agent and agent.isascii() and agent.isprintable(), "missing or invalid SEC_USER_AGENT")
     env = dict(os.environ, https_proxy=os.getenv("YAHOO_STOCK_MCP_PROXY_URL", ""),

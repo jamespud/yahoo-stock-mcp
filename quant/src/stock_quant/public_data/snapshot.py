@@ -2,6 +2,7 @@
 import json
 import re
 from datetime import UTC, date, datetime
+from itertools import chain
 from pathlib import Path
 
 import pandas as pd
@@ -9,8 +10,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .capture import DATASETS, Capture, atomic, capture, digest, encoded, read_checked
+from .disclosures import partitions
+from .edgar import FORMS, NY, SCOPES
 from .http import FRED, require
-from .normalize import NY, normalize
+from .normalize import normalize
 
 
 def validate(plan):
@@ -18,13 +21,20 @@ def validate(plan):
     require(selected and selected <= set(DATASETS), "invalid datasets")
     for dataset, param in (("submissions", "ciks"), ("short_interest", "settlements"),
                            ("short_volume", "volumes"), ("treasury", "years"),
-                           ("alfred", "vintages"), ("alfred", "series")):
+                           ("alfred", "vintages"), ("alfred", "series"), ("real_yields", "years"),
+                           *SCOPES.items()):
         require(dataset not in selected or plan[param], f"{dataset} requires {param}")
     require("companyfacts" not in selected or "submissions" in selected, "include submissions")
-    require(all(re.fullmatch("[0-9]{10}", key) and int(key) for key in plan["ciks"]), "invalid CIK")
+    require(all(re.fullmatch("[0-9]{10}", key) and int(key) for scope in set(SCOPES.values())
+                for key in plan.get(scope, [])), "invalid CIK")
     require(set(plan["series"]) <= set(FRED.split()), "unsupported ALFRED series")
     today = datetime.now(NY).date()
-    for value in [plan["through"], *plan["settlements"], *plan["volumes"], *plan["vintages"]]:
+    window = []
+    if selected.intersection(FORMS):
+        require(1 <= plan["filing_limit"] <= 1000, "filing limit must be 1..1000")
+        window = [plan["filed_from"], plan["filed_to"]]
+        require(window[0] <= window[1], "invalid filing window")
+    for value in [plan["through"], *window, *plan["settlements"], *plan["volumes"], *plan["vintages"]]:
         day = date.fromisoformat(value)
         require(str(day) == value and day <= today, "expected ISO date no later than today (ET)")
     require(all(1990 <= year <= today.year for year in plan["years"]), "invalid Treasury year")
@@ -55,10 +65,11 @@ def sync(root, plan, resume=False):
         return read_checked(stage / name, client.records[name]["sha256"])
 
     parts = {}
-    for dataset, key, records in normalize(plan, load):
+    for dataset, key, records in chain(normalize(plan, load), partitions(plan, load)):
         rows = list(records)
         require(rows, f"empty dataset {dataset}/{key}")
-        if dataset not in ("submissions", "companyfacts", "alfred"):
+        # A fund filing can become public later than acceptance. Only use it once observed.
+        if dataset not in ("submissions", "companyfacts", "alfred", "form4", "events8k", "holdings13f"):
             for row in rows:
                 row["available_date"] = observed
         # Include optional fields even if absent from the first observation.

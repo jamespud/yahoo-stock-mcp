@@ -6,11 +6,10 @@ import math
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from zipfile import ZipFile
-from zoneinfo import ZoneInfo
 
+from .edgar import available, blocks, unroll
 from .http import CBOE, FRED, require
 
-NY = ZoneInfo("America/New_York")
 iso = date.fromisoformat
 
 
@@ -56,24 +55,9 @@ def prices(body, key):
 
 
 def filings(cik, load):
-    issuer = json.loads(load("submissions-" + cik))
-    require(int(issuer["cik"]) == int(cik), "wrong SEC issuer")
-    blocks = [issuer["filings"]["recent"]]
-    for older in issuer["filings"]["files"]:
-        block = json.loads(load(older["name"]))
-        require(len(block["accessionNumber"]) == older["filingCount"], "short SEC history")
-        blocks.append(block)
-    for block in blocks:
-        for values in zip(*block.values(), strict=True):
-            row = dict(zip(block, values))
-            filed = iso(row["filingDate"])
-            stamp = row["acceptanceDateTime"]
-            visible = None
-            if stamp:
-                accepted = datetime.fromisoformat(stamp)
-                require(accepted.tzinfo is not None, "naive SEC timestamp")
-                visible = max(filed, accepted.astimezone(NY).date()) + timedelta(days=1)
-            yield dict(row, cik=cik, date=filed, available_date=visible)
+    for block in blocks(cik, lambda name, url: load(name)):
+        for row in unroll(block):
+            yield dict(row, cik=cik, date=iso(row["filingDate"]), available_date=available(row))
 
 
 def facts(cik, load, by_accession):
@@ -133,28 +117,41 @@ def directory(load):
                        nasdaq=row.get("NASDAQ Symbol", row[column]), next_shares=row.get("NextShares"))
 
 
-def curves(body, year):
+def curves(body, year, prefix="BC_"):
     for entry in ET.fromstring(body).findall("{*}entry"):
         day = iso(entry.findtext(".//{*}NEW_DATE")[:10])
         require(day.year == year, "wrong Treasury year")
         for element in entry.find(".//{*}properties"):
             field = element.tag.split("}")[-1]
-            if field.startswith("BC_") and field.endswith(("MONTH", "YEAR")) and element.text:
+            if field.startswith(prefix) and field.endswith(("MONTH", "YEAR")) and element.text:
                 yield dict(date=day, tenor=field[3:], percent=number(element.text))
 
 
-def factors(body):
+def factors(body, momentum=False):
     with ZipFile(io.BytesIO(body)) as archive:
         entry, = archive.infolist()
         require(entry.file_size < 10000000, "oversize factor file")
         lines = archive.read(entry).decode().splitlines()
-    header = ",Mkt-RF,SMB,HML,RMW,CMA,RF"
+    header = ",Mom" if momentum else ",Mkt-RF,SMB,HML,RMW,CMA,RF"
+    columns = ("mom",) if momentum else ("mkt_rf", "smb", "hml", "rmw", "cma", "rf")
     for r in csv.reader(lines[lines.index(header) + 1:]):
         if r and r[0].isdigit():
             # The library publishes percentages. Store returns in decimal units.
             vals = [None if number(v) in (-99.99, -999) else number(v) / 100 for v in r[1:]]
             yield dict(date=datetime.strptime(r[0], "%Y%m%d").date(),
-                       **dict(zip(("mkt_rf", "smb", "hml", "rmw", "cma", "rf"), vals, strict=True)))
+                       **dict(zip(columns, vals, strict=True)))
+
+
+def reference_rates(body, kind):
+    for r in json.loads(body)["refRates"]:
+        require(r["type"] == kind, "wrong rate type")
+        # EFFR has no volume in early years. Some percentiles are published as NA.
+        yield dict(date=iso(r["effectiveDate"]), percent=number(r["percentRate"]),
+                   volume_billions=number(r["volumeInBillions"]) if r.get("volumeInBillions") is not None else None,
+                   revision=r["revisionIndicator"],
+                   **{k: None if v in (None, "NA") else number(v)
+                      for k, v in r.items() if k.startswith("percentPercentile") or k in
+                      ("targetRateFrom", "targetRateTo", "intraDayLow", "intraDayHigh", "stdDeviation")})
 
 
 def normalize(plan, load):
@@ -173,20 +170,18 @@ def normalize(plan, load):
             yield "short_volume", day, unique(volume(load("volume-" + day), day), "symbol")
     if "nasdaq" in selected:
         yield "nasdaq", "all", unique(directory(load), "directory", "symbol")
-    if "treasury" in selected:
-        for year in plan["years"]:
-            yield "treasury", str(year), unique(curves(load(f"treasury-{year}"), year), "date", "tenor")
-    if "sofr" in selected:
-        rates = json.loads(load("sofr"))["refRates"]
-        # The Fed sometimes marks percentiles "NA" while publishing the rate.
-        rows = (dict(date=iso(r["effectiveDate"]), percent=number(r["percentRate"]),
-                     volume_billions=number(r["volumeInBillions"]), revision=r["revisionIndicator"],
-                     **{k: None if v in (None, "NA") else number(v)
-                        for k, v in r.items() if k.startswith("percentPercentile")})
-                for r in rates if r["type"] == "SOFR")
-        yield "sofr", "all", unique(rows, "date")
-    if "french" in selected:
-        yield "french", "daily", unique(factors(load("french")), "date")
+    for dataset, key, prefix in (("treasury", "treasury", "BC_"), ("real_yields", "real", "TC_")):
+        if dataset in selected:
+            for year in plan["years"]:
+                rows = curves(load(f"{key}-{year}"), year, prefix)
+                yield dataset, str(year), unique(rows, "date", "tenor")
+    for dataset in ("sofr", "effr"):
+        if dataset in selected:
+            yield dataset, "all", unique(reference_rates(load(dataset), dataset.upper()), "date")
+    for dataset in ("french", "momentum"):
+        if dataset in selected:
+            rows = factors(load(dataset), momentum=dataset == "momentum")
+            yield dataset, "daily", unique(rows, "date")
     if "cboe" in selected:
         for key in CBOE.split():
             yield "cboe", key, unique(prices(load(key), key), "date")

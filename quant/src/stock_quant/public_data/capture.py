@@ -2,15 +2,18 @@
 import hashlib
 import json
 import os
-import re
 import tempfile
 import time
 from datetime import UTC, datetime
 
-from .http import CBOE, FRED, get, require
+from .edgar import FORMS, blocks, documents
+from .http import CBOE, FRED, SEC_ORIGINS, get, require
 
-DATASETS = ("submissions", "companyfacts", "fred", "alfred", "cboe", "short_interest",
-            "short_volume", "nasdaq", "treasury", "french", "sofr")
+FIRST_BATCH = ("submissions", "companyfacts", "fred", "alfred", "cboe", "short_interest",
+               "short_volume", "nasdaq", "treasury", "french", "sofr")
+
+SECOND_BATCH = (*FORMS, "real_yields", "momentum", "effr")
+DATASETS = FIRST_BATCH + SECOND_BATCH
 
 
 def digest(data):
@@ -51,7 +54,7 @@ class Capture:
             return read_checked(path, item["sha256"])
         # Sequential, at most two requests per second even on fast connections.
         time.sleep(max(0, self.last + 0.5 - time.monotonic()))
-        body = get(url, payload=payload, sec=url.startswith("https://data.sec.gov/"))
+        body = get(url, payload=payload, sec=url.startswith(SEC_ORIGINS))
         self.last = time.monotonic()
         require(body and not body.lstrip().startswith((b"<!DOCTYPE html", b"<html")), name)
         atomic(path, body)
@@ -67,12 +70,8 @@ def capture(client, plan):
     selected = plan["datasets"]
     for cik in plan["ciks"]:
         if "submissions" in selected:
-            url = "https://data.sec.gov/submissions/"
-            issuer = json.loads(fetch(f"submissions-{cik}", f"{url}CIK{cik}.json"))
-            for older in issuer["filings"]["files"]:
-                name = older["name"]
-                require(re.fullmatch(fr"CIK{cik}-submissions-[0-9]+\.json", name), "unexpected SEC file")
-                fetch(name, url + name)
+            for _ in blocks(cik, fetch):
+                pass
         if "companyfacts" in selected:
             fetch(f"companyfacts-{cik}", f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
     if "short_interest" in selected:
@@ -116,3 +115,16 @@ def capture(client, plan):
             for key in plan["series"]:
                 fetch(f"{key}-{vintage}", "https://alfred.stlouisfed.org/graph/alfredgraph.csv"
                       f"?id={key}&vintage_date={vintage}")
+
+    for _ in documents(plan, fetch):
+        pass
+    if "real_yields" in selected:
+        for year in plan["years"]:
+            fetch(f"real-{year}", "https://home.treasury.gov/resource-center/data-chart-center/"
+                  f"interest-rates/pages/xml?data=daily_treasury_real_yield_curve&field_tdr_date_value={year}")
+    if "momentum" in selected:
+        fetch("momentum", "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
+              "F-F_Momentum_Factor_daily_CSV.zip")
+    if "effr" in selected:
+        fetch("effr", "https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json"
+              f"?startDate=2000-01-01&endDate={plan['through']}")
