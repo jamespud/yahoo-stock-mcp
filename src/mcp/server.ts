@@ -1,3 +1,4 @@
+import { readPublicData } from "../services/public-data.js";
 import { readRevisions } from "../services/yahoo-recheck.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -52,6 +53,33 @@ async function guard(fn: () => Promise<unknown>): Promise<any> {
   } catch (e: any) {
     return { isError: true, content: [{ type: "text" as const, text: `ERROR: ${e.message}` }] };
   }
+}
+
+const publicDataRoot = process.env.YAHOO_STOCK_MCP_PUBLIC_DATA_DIR;
+if (publicDataRoot) {
+  const snapshot = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
+  const dataset = z.string().min(1).max(64);
+  const page = {
+    offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  };
+  server.tool(
+    "list_public_data",
+    "List published local snapshots and dataset coverage. Supply snapshot and dataset to list partition keys.",
+    { snapshot: snapshot.optional(), dataset: dataset.optional(), ...page },
+    async request => guard(() => readPublicData(publicDataRoot, "catalog", request))
+  );
+  server.tool(
+    "get_public_data",
+    "Read local snapshot rows, newest first. Use list_public_data for names and keys. start/end filter observation dates. asOf filters estimated availability at New York day end. Without asOf all versions are eligible. Filters use exact string equality on returned columns.",
+    {
+      snapshot, dataset, key: z.string().min(1).max(160).optional(),
+      start: isoDateSchema.optional(), end: isoDateSchema.optional(), asOf: isoDateSchema.optional(),
+      filters: z.record(z.string().min(1).max(64), z.string().max(256)).optional(),
+      ...page,
+    },
+    async request => guard(() => readPublicData(publicDataRoot, "query", request))
+  );
 }
 
 server.tool(

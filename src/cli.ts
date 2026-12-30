@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { existsSync, readFileSync } from "node:fs";
+import { publicDataCli } from "./services/public-data.js";
 import { validateManifest } from "./services/yahoo-full.service.js";
 import { execute as executeYahooCommand, recheckDisputes, type CommandResult, schedule, probe as probeYahoo } from "./services/yahoo-command.js";
 import { rememberSelection, resolveTargets, syncCompatibility } from "./services/yahoo-sync-mode.js";
@@ -32,6 +33,7 @@ Commands:
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
   schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics without business writes
+  public-data            Sync, verify and read standalone public data snapshots
   analytics              Check, build or query the optional versioned Yahoo warehouse
   version                Print the version number
   help [command]         Show general help, or help for a specific command
@@ -153,6 +155,11 @@ const HELP_TOPICS: Record<string, string> = {
   sync: SYNC_HELP,
   schedule: SCHEDULE_HELP,
   probe: PROBE_HELP,
+  "public-data": `Usage: ${NAME} public-data <sync|verify|read|catalog|query> --help
+  ${NAME} public-data sync ./snapshots/market --only cboe french
+  ${NAME} public-data verify ./snapshots/market
+  ${NAME} public-data catalog ./snapshots
+  ${NAME} public-data query ./snapshots --request '{"snapshot":"market","dataset":"cboe","key":"VIX"}'`,
   analytics: "Usage: ${NAME} analytics check | build --input-id <id> | query --generation-id <id> --request '<json>'",
   server: SERVER_HELP,
   "db:init": DBINIT_HELP,
@@ -336,6 +343,12 @@ async function main() {
   }
   if (args[0] === "-v" || args[0] === "--version") {
     printVersion();
+    return;
+  }
+
+  if (args[0] === "public-data") {
+    if (!args[1] || args[1] === "--help" || args[1] === "-h") printHelp("public-data");
+    else process.exitCode = await publicDataCli(args.slice(1));
     return;
   }
 

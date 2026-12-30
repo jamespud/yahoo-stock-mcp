@@ -1,9 +1,11 @@
 """Build, verify and inspect standalone public-data snapshots."""
 import argparse
+import json
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from .access import catalog, query as query_snapshot
 from .capture import DATASETS, FIRST_BATCH
 from .http import FRED
 from .edgar import FORMS, NY
@@ -13,6 +15,11 @@ from .snapshot import read, sync, verify
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    readers = {"catalog": catalog, "query": query_snapshot}
+    for action in readers:
+        reader = commands.add_parser(action)
+        reader.add_argument("directory", type=Path)
+        reader.add_argument("--request", type=json.loads, default={}, help="JSON request object")
     build = commands.add_parser("sync")
     build.add_argument("root", type=Path, help="new snapshot directory")
     build.add_argument("--only", choices=DATASETS, nargs="+", default=list(FIRST_BATCH), help="default: first batch only")
@@ -38,6 +45,13 @@ def main():
     query.add_argument("--as-of", help="end of day ET, YYYY-MM-DD")
     query.add_argument("--limit", type=int, default=10)
     args = parser.parse_args()
+    if args.command in readers:
+        try:
+            result = readers[args.command](args.directory, **args.request)
+        except (ValueError, TypeError, KeyError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, allow_nan=False))
+        return
     if args.command == "read":
         if args.limit <= 0:
             parser.error("limit must be positive")

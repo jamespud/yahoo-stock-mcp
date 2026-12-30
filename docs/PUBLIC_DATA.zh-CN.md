@@ -1,6 +1,28 @@
-# 本地研究数据快照
+# 公开数据接入与本地快照
 
 从仓库根目录运行。Python 3.12+、curl 和 quant 已锁定的依赖即可。此工具直接访问官方来源，独立于服务数据库、调度器和 Alpha 注册表。数据仅存本地，开始批量下载前请核对各来源的留存与使用许可。不要提交原始文件、凭据或导出的研究数据。
+
+## 主 CLI 与 MCP
+
+完成项目依赖安装后，在仓库根目录运行以下命令。示例只访问美国财政部，无需 SEC 身份信息。
+
+```bash
+npm run build
+uv sync --project quant --locked --extra warehouse
+node dist/cli.js public-data sync .cache/public/rates01 --only treasury real_yields --years 2025
+node dist/cli.js public-data verify .cache/public/rates01
+node dist/cli.js public-data catalog .cache/public
+node dist/cli.js public-data query .cache/public --request '{"snapshot":"rates01","dataset":"treasury","limit":5}'
+```
+
+主 CLI 支持下文 Python 模块的全部子命令。默认优先使用项目内的 `quant/.venv`，也可以设置 `YAHOO_STOCK_MCP_PYTHON` 指向已安装依赖的解释器。同步和校验可独立于 SQLite 运行。
+
+给已配置好 SQLite 的 MCP 服务设置环境变量 `YAHOO_STOCK_MCP_PUBLIC_DATA_DIR`，值为快照父目录的绝对路径（示例中为 `$PWD/.cache/public` 展开后的路径）。重启后提供以下只读工具，无需设置 `QUANT_ENABLED`。仅指定可向客户端公开的目录，所有符合条件的直接子目录都会可见。快照名称以字母、数字或下划线开头，可包含点和连字符，最长 128 字符。未发布的 `.partial` 目录及链接目录不可查。
+
+- `list_public_data` 空参数列出快照、数据集、日期范围和行数。传入 `{"snapshot":"rates01","dataset":"treasury"}` 列出分区键。
+- `get_public_data` 接受上例 `query` 的 JSON。可加 `key`、观测日闭区间 `start` 和 `end`、可用日截止日期 `asOf`（纽约日末）以及按列精确匹配的字符串对象 `filters`，如 FINRA 的 `{"symbol":"AAPL"}`。日期均为 YYYY-MM-DD。默认按观测日降序返回，省略 `asOf` 时保留所有版本。
+
+两个工具都支持 `limit`（1–100）和 `offset`。下一页使用返回的 `nextOffset`，为空时已读完。查询会读取所选分区后再分页，大数据集建议指定 `key`。MCP 不提供下载或写入操作。使用 `npm run test:public-data` 可通过离线样本验证 CLI 和 MCP。
 
 ## 第一次同步
 

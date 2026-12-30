@@ -98,6 +98,6 @@ scheduled live-provider canary 会 hard-gate Yahoo 以及 Investing 的数据契
 
 ### 量化研究平台
 
-[本地研究数据快照](./docs/PUBLIC_DATA.zh-CN.md)支持独立采集 SEC、FRED/ALFRED、Cboe、FINRA 等公开数据，并与已有 Yahoo 行情按日期对齐。
+通过 `public-data` 同步和校验 [18 个公开数据集](./docs/PUBLIC_DATA.zh-CN.md)，包括 SEC、FRED/ALFRED、Cboe 和 FINRA。设置 `YAHOO_STOCK_MCP_PUBLIC_DATA_DIR` 可启用 MCP 只读查询，无需开启量化工具。
 
 可选 Python 量化运行时提供类型化 DSL/DAG 编译、多周期 Point-in-Time 数据、异步共享资金组合回测、显式企业行动、绩效分析和不可变 Parquet 结果；支持有界网格优化、Walk-forward、横截面筛选及受限 NumPy 计算路径。Python 生命周期策略通过由操作者固定镜像的可选 Docker 沙箱执行。通过 `QUANT_ENABLED=1` 开启量化工具；安装、示例及研究版本边界见 [量化运行时说明](quant/README.md)。本地 Yahoo OHLC 默认标记为价格口径未核实，订单回测前需要调用者明确声明已确认原始历史价格。

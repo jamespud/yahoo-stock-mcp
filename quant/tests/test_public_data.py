@@ -163,3 +163,35 @@ def test_cboe_both_schemas():
     assert row["close"] == 90 and "open" not in row
     row, = prices(b"DATE,OPEN,HIGH,LOW,CLOSE\n01/02/2020,14,15,12,13\n", "VIX")
     assert row["high"] == 15 and row["close"] == 13
+
+
+def test_public_snapshot_access(tmp_path, monkeypatch):
+    from stock_quant.public_data.access import catalog, query
+
+    def get(url, **kwargs):
+        vintage = url.split("=")[-1].replace("-", "")
+        return f"observation_date,UNRATE_{vintage}\n2020-04-01,14.7\n2020-05-01,13.2\n".encode()
+
+    monkeypatch.setattr(capture, "get", get)
+    root = tmp_path / "sample"
+    sync(root, macro_plan())
+    (tmp_path / "link").symlink_to(root, target_is_directory=True)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/manifest.json").write_text("{}")
+    assert catalog(tmp_path)["total"] == 1
+    request = dict(snapshot="sample", dataset="alfred")
+    assert catalog(tmp_path, **request, limit=1)["nextOffset"] == 1
+    result = query(tmp_path, **request, asOf="2020-06-15", filters={"series": "UNRATE"}, limit=1)
+    assert result["total"] == 2 and result["rows"][0]["date"] == "2020-05-01"
+    assert query(tmp_path, **request, offset=2, limit=2)["nextOffset"] is None
+    assert query(tmp_path, **request, start="2020-04-01", end="2020-04-01")["total"] == 2
+    for invalid in (dict(snapshot="../sample"), dict(snapshot="link"), dict(limit=101),
+                    dict(filters={"unknown": "x"}), dict(start="2021-01-01", end="2020-01-01")):
+        with pytest.raises(ValueError):
+            query(tmp_path, **(request | invalid))
+    part = next(root.glob("*.parquet"))
+    part.symlink_to(part.rename(tmp_path / "outside.parquet"))
+    with pytest.raises(ValueError, match="linked partition"):
+        query(tmp_path, **request)
+    root.rename(tmp_path / "sample.partial")
+    assert catalog(tmp_path)["total"] == 0
