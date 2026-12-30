@@ -71,7 +71,7 @@ if (publicDataRoot) {
   );
   server.tool(
     "get_public_data",
-    "Read local snapshot rows, newest first. Use list_public_data for names and keys. start/end filter observation dates. asOf filters estimated availability at New York day end. Without asOf all versions are eligible. Filters use exact string equality on returned columns.",
+    "Read local snapshot rows, newest first. Use list_public_data for names and keys. start/end filter observation dates. asOf filters estimated availability at New York day end. Without asOf all versions are eligible. Filter values are strings. Numbers compare by value, booleans accept true/false, text matches exactly. Select a key for large datasets.",
     {
       snapshot, dataset, key: z.string().min(1).max(160).optional(),
       start: isoDateSchema.optional(), end: isoDateSchema.optional(), asOf: isoDateSchema.optional(),

@@ -79,16 +79,13 @@ def facts(cik, load, by_accession):
                                available_date=visible)
 
 
-def interest(load, day):
-    for offset in range(0, 100000, 5000):
-        rows = json.loads(load(f"interest-{day}-{offset}"))
+def interest(load, day, pages):
+    for name in pages:
+        rows = json.loads(load(name))
         for row in rows:
             require(row["settlementDate"] == day and row["currentShortPositionQuantity"] >= 0,
                     "wrong short interest partition")
             yield dict(row, date=iso(day), symbol=row["symbolCode"])
-        if len(rows) < 5000:
-            return
-    raise ValueError("incomplete FINRA pagination")
 
 
 def volume(body, day):
@@ -142,9 +139,11 @@ def factors(body, momentum=False):
                        **dict(zip(columns, vals, strict=True)))
 
 
-def reference_rates(body, kind):
+def reference_rates(body, kind, through=None):
+    start = "2018-04-02" if kind == "SOFR" else "2000-01-01"
     for r in json.loads(body)["refRates"]:
         require(r["type"] == kind, "wrong rate type")
+        require(start <= r["effectiveDate"] <= (through or "9999-12-31"), "rate outside requested range")
         # EFFR has no volume in early years. Some percentiles are published as NA.
         yield dict(date=iso(r["effectiveDate"]), percent=number(r["percentRate"]),
                    volume_billions=number(r["volumeInBillions"]) if r.get("volumeInBillions") is not None else None,
@@ -154,7 +153,7 @@ def reference_rates(body, kind):
                       ("targetRateFrom", "targetRateTo", "intraDayLow", "intraDayHigh", "stdDeviation")})
 
 
-def normalize(plan, load):
+def normalize(plan, load, pages):
     selected = plan["datasets"]
     for cik in plan["ciks"]:
         if "submissions" in selected:
@@ -164,7 +163,7 @@ def normalize(plan, load):
                 yield "companyfacts", cik, facts(cik, load, {r["accessionNumber"]: r for r in rows})
     if "short_interest" in selected:
         for day in plan["settlements"]:
-            yield "short_interest", day, unique(interest(load, day), "symbol")
+            yield "short_interest", day, unique(interest(load, day, pages[day]), "symbol")
     if "short_volume" in selected:
         for day in plan["volumes"]:
             yield "short_volume", day, unique(volume(load("volume-" + day), day), "symbol")
@@ -177,7 +176,7 @@ def normalize(plan, load):
                 yield dataset, str(year), unique(rows, "date", "tenor")
     for dataset in ("sofr", "effr"):
         if dataset in selected:
-            yield dataset, "all", unique(reference_rates(load(dataset), dataset.upper()), "date")
+            yield dataset, "all", unique(reference_rates(load(dataset), dataset.upper(), plan["through"]), "date")
     for dataset in ("french", "momentum"):
         if dataset in selected:
             rows = factors(load(dataset), momentum=dataset == "momentum")

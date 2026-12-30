@@ -36,6 +36,9 @@ sync(Path(sys.argv[1]), dict(datasets=["alfred"], vintages=["2020-06-15"], serie
   assert.deepEqual(JSON.parse(list.content[0].text), catalog);
   const request = { snapshot: "example", dataset: "alfred", asOf: "2020-06-15", limit: 1 };
   const query = args => client.callTool({ name: "get_public_data", arguments: args });
+  const burst = await Promise.all([query(request), query(request), query(request)]);
+  assert.equal(burst.filter(r => !r.isError).length, 2);
+  assert.match(burst.find(r => r.isError).content[0].text, /busy/);
   const page = JSON.parse((await query(request)).content[0].text);
   assert.equal(page.nextOffset, 1);
   assert.equal(page.rows[0].value, 13.2);

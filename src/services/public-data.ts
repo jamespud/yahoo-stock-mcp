@@ -30,9 +30,12 @@ export async function publicDataCli(args: string[]): Promise<number> {
 }
 
 const run = promisify(execFile);
+let activeReads = 0;
 export async function readPublicData(directory: string, command: "catalog" | "query", request: object) {
   const { python, env } = launch(false);
   const args = [...moduleArgs, command, directory, "--request", JSON.stringify(request)];
+  if (activeReads >= 2) throw new Error("Public data readers busy. Retry later.");
+  activeReads++;
   try {
     const { stdout } = await run(python, args, { env, timeout: 30_000, maxBuffer: 2_000_000 });
     return JSON.parse(stdout);
@@ -43,5 +46,7 @@ export async function readPublicData(directory: string, command: "catalog" | "qu
     if (stderr?.includes(": error: ") && reason) throw new Error(reason.slice(0, 200));
     if (code === "ENOENT") throw new Error("Set YAHOO_STOCK_MCP_PYTHON to a Python executable");
     throw new Error("Public data read failed. Check the snapshot directory, Python dependencies and page size.");
+  } finally {
+    activeReads--;
   }
 }

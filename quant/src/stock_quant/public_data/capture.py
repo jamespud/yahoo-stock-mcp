@@ -48,21 +48,46 @@ class Capture:
     def fetch(self, name, url, payload=None):
         path = self.root / name
         request = {"url": url, "payload": payload}
-        if name in self.records:
+        # Re-fetch legacy FINRA pages once to obtain totals for safe resumption.
+        if name in self.records and (not payload or "record_total" in self.records[name]):
             item = self.records[name]
             require(item["request"] == request, f"changed request: {name}")
             return read_checked(path, item["sha256"])
         # Sequential, at most two requests per second even on fast connections.
         time.sleep(max(0, self.last + 0.5 - time.monotonic()))
-        body = get(url, payload=payload, sec=url.startswith(SEC_ORIGINS))
+        info = {}
+        body = get(url, payload=payload, sec=url.startswith(SEC_ORIGINS),
+                   **({"response_info": info} if payload else {}))
         self.last = time.monotonic()
         require(body and not body.lstrip().startswith((b"<!DOCTYPE html", b"<html")), name)
         atomic(path, body)
-        self.records[name] = dict(request=request, sha256=digest(body),
+        self.records[name] = dict(request=request, sha256=digest(body), **info,
                                   fetched_at=datetime.now(UTC).isoformat())
         atomic(self.path, encoded(self.records))
         print("downloaded", name, len(body), flush=True)
         return body
+
+
+def interest_pages(client, day):
+    url = "https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest"
+    offset = 0
+    total = None
+    for _ in range(100):
+        payload = {"limit": 5000, "offset": offset, "sortFields": ["symbolCode"],
+                   "compareFilters": [{"fieldName": "settlementDate",
+                                       "compareType": "equal", "fieldValue": day}]}
+        name = f"interest-{day}-{offset}"
+        rows = json.loads(client.fetch(name, url, payload))
+        reported = client.records[name]["record_total"]
+        require(0 < reported <= 100000 and total in (None, reported), "invalid or changed FINRA total")
+        total = reported
+        require(isinstance(rows, list) and 0 < len(rows) <= min(5000, total - offset),
+                "incomplete or excess FINRA page")
+        yield name
+        offset += len(rows)
+        if offset == total:
+            return
+    raise ValueError("FINRA page limit reached")
 
 
 def capture(client, plan):
@@ -74,19 +99,10 @@ def capture(client, plan):
                 pass
         if "companyfacts" in selected:
             fetch(f"companyfacts-{cik}", f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
+    pages = {}
     if "short_interest" in selected:
         for day in plan["settlements"]:
-            url = "https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest"
-            for offset in range(0, 100000, 5000):
-                payload = {"limit": 5000, "offset": offset, "sortFields": ["symbolCode"],
-                           "compareFilters": [{"fieldName": "settlementDate",
-                                               "compareType": "equal", "fieldValue": day}]}
-                rows = json.loads(fetch(f"interest-{day}-{offset}", url, payload))
-                require(isinstance(rows, list), "FINRA response is not an array")
-                if len(rows) < 5000:
-                    break
-            else:
-                raise ValueError("FINRA page limit reached")
+            pages[day] = list(interest_pages(client, day))
     if "short_volume" in selected:
         for day in plan["volumes"]:
             fetch("volume-" + day, "https://cdn.finra.org/equity/regsho/daily/CNMSshvol"
@@ -128,3 +144,4 @@ def capture(client, plan):
     if "effr" in selected:
         fetch("effr", "https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json"
               f"?startDate=2000-01-01&endDate={plan['through']}")
+    return pages

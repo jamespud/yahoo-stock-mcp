@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .capture import DATASETS, Capture, atomic, capture, digest, encoded, read_checked
@@ -57,15 +58,14 @@ def sync(root, plan, resume=False):
     else:
         atomic(plan_file, encoded(plan))
     client = Capture(stage)
-    capture(client, plan)
-    fetched = max(r["fetched_at"] for r in client.records.values())
-    observed = datetime.fromisoformat(fetched).astimezone(NY).date()
+    pages = capture(client, plan)
+    observed = observation_day(client.records)
 
     def load(name):
         return read_checked(stage / name, client.records[name]["sha256"])
 
     parts = {}
-    for dataset, key, records in chain(normalize(plan, load), partitions(plan, load)):
+    for dataset, key, records in chain(normalize(plan, load, pages), partitions(plan, load)):
         rows = list(records)
         require(rows, f"empty dataset {dataset}/{key}")
         # A fund filing can become public later than acceptance. Only use it once observed.
@@ -84,6 +84,7 @@ def sync(root, plan, resume=False):
     require({p["dataset"] for p in parts.values()} == set(plan["datasets"]), "incomplete run")
     manifest = dict(schema=1, created=datetime.now(UTC).isoformat(), observed=str(observed),
                     plan=plan, requests=client.records, parts=parts)
+    check_inventory(stage, manifest)
     check_files(stage, manifest)
     atomic(stage / "manifest.json", encoded(manifest))
     stage.rename(root)
@@ -94,12 +95,27 @@ def manifest_at(root):
     root = Path(root)
     require(not root.name.endswith(".partial"), "unpublished snapshot")
     manifest = json.loads((root / "manifest.json").read_bytes())
+    check_inventory(root, manifest)
+    return manifest
+
+
+def observation_day(requests):
+    return max(datetime.fromisoformat(r["fetched_at"]) for r in requests.values()).astimezone(NY).date()
+
+
+def check_inventory(root, manifest):
+    require(manifest["observed"] == str(observation_day(manifest["requests"])), "wrong observation day")
+    for name, part in manifest["parts"].items():
+        require(isinstance(part["key"], str) and type(part["rows"]) is int and part["rows"] > 0,
+                "invalid partition metadata")
+        require(date.fromisoformat(part["first"]) <= date.fromisoformat(part["last"]),
+                "invalid partition dates")
+        require(name == f"{part['dataset']}-{part['key']}.parquet", "wrong partition key")
     require(manifest["schema"] == 1, "unknown snapshot schema")
     require({part["dataset"] for part in manifest["parts"].values()} ==
             set(manifest["plan"]["datasets"]), "missing dataset")
     require({p.name for p in root.glob("*.parquet")} == set(manifest["parts"]),
             "partition inventory mismatch")
-    return manifest
 
 
 def checked_file(root, name, item):
@@ -118,7 +134,11 @@ def check_files(root, manifest):
     for name, item in manifest["requests"].items():
         checked_file(root, name, item)
     for name, item in manifest["parts"].items():
-        require(parquet(root, name, item).num_rows == item["rows"], "wrong row count")
+        table = parquet(root, name, item)
+        require(table.num_rows == item["rows"], "wrong row count")
+        bounds = pc.min_max(table["date"]).as_py()
+        require(str(bounds["min"]) == item["first"] and str(bounds["max"]) == item["last"],
+                "wrong partition date range")
 
 
 def verify(root):

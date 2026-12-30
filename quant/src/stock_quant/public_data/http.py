@@ -14,7 +14,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def get(url, *, payload=None, sec=False):
+def get(url, *, payload=None, sec=False, response_info=None):
     require(not sec or url.startswith(SEC_ORIGINS), "unexpected SEC origin")
     agent = os.getenv("SEC_USER_AGENT", "") if sec else AGENT
     require(agent and agent.isascii() and agent.isprintable(), "missing or invalid SEC_USER_AGENT")
@@ -22,8 +22,9 @@ def get(url, *, payload=None, sec=False):
                all_proxy="", no_proxy="")
     for key in ("HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SEC_USER_AGENT"):
         env.pop(key, None)
+    trailer = "%{http_code}" if response_info is None else "\n%header{record-total}\n%{http_code}"
     args = ["curl", "-qs", "--proto", "=https", "--max-time", "90", "--compressed",
-            "--max-filesize", "32000000", "-w", "%{http_code}", "-H", "@-"]
+            "--max-filesize", "32000000", "-w", trailer, "-H", "@-"]
     if payload:
         args += ["-H", "Accept: application/json", "-H", "Content-Type: application/json",
                  "--data", json.dumps(payload)]
@@ -35,4 +36,8 @@ def get(url, *, payload=None, sec=False):
     if status != "200":
         title = re.search(rb"<title>([^<]{1,120})</title>", body, re.I)
         raise ValueError(f"HTTP {status} " + (title[1].decode(errors="replace") if title else ""))
+    if response_info is not None:
+        body, total, _ = body.rsplit(b"\n", 2)
+        require(total.isdigit(), "missing FINRA record-total (requires curl 7.84+)")
+        response_info["record_total"] = int(total)
     return body

@@ -22,7 +22,9 @@ node dist/cli.js public-data query .cache/public --request '{"snapshot":"rates01
 - `list_public_data` 空参数列出快照、数据集、日期范围和行数。传入 `{"snapshot":"rates01","dataset":"treasury"}` 列出分区键。
 - `get_public_data` 接受上例 `query` 的 JSON。可加 `key`、观测日闭区间 `start` 和 `end`、可用日截止日期 `asOf`（纽约日末）以及按列精确匹配的字符串对象 `filters`，如 FINRA 的 `{"symbol":"AAPL"}`。日期均为 YYYY-MM-DD。默认按观测日降序返回，省略 `asOf` 时保留所有版本。
 
-两个工具都支持 `limit`（1–100）和 `offset`。下一页使用返回的 `nextOffset`，为空时已读完。查询会读取所选分区后再分页，大数据集建议指定 `key`。MCP 不提供下载或写入操作。使用 `npm run test:public-data` 可通过离线样本验证 CLI 和 MCP。
+两个工具都支持 `limit`（1–100）和 `offset`。下一页使用返回的 `nextOffset`，为空时已读完。筛选参数以字符串传入，数值按值匹配，布尔值接受大小写不同的 true 和 false，文本精确匹配并保留前导零。目录查询通过 `invalidSnapshots` 报告清单异常的快照，其余快照仍可发现。
+
+单次 `query` 在筛选前最多选择 128 个分区、25 万行、64 MiB 文件，Parquet 行组未压缩大小合计最多 128 MiB。超出时请指定分区 `key`，单分区超限时可使用本地 Python 读取。查询先读取日期和筛选列，再分批提取目标页。每个 MCP 服务进程最多同时处理两个公开数据读取请求，忙时可稍后重试。MCP 不提供下载或写入操作。使用 `npm run test:public-data` 可通过离线样本验证 CLI 和 MCP。
 
 ## 第一次同步
 
@@ -76,7 +78,7 @@ print(macro.sort_values("date").groupby("series").tail(1))
 | alfred | 每个指定版本日逐项下载，可用 --series 选子集。截止查询仅取各序列不晚于截止日的最近一次已下载版本。离散版本不代表两次采样间的每次修订。 |
 | fred | 16 个当前版本序列，保持原始指标单位。缺失值不填充，不保证与 ALFRED 历史深度一致。 |
 | cboe | 11 个指数，有的只提供收盘值。保留报价单位。 |
-| short_interest | 按结算日全市场分页，保留拆股及修订标志、前期和本期仓位、成交量、回补天数。日期必须为已发布的有效结算日。 |
+| short_interest | 按结算日全市场分页，使用 curl 7.84+ 读取每页 record-total 并核对总数，按实际行数推进，最多 100 页、10 万条。保留拆股及修订标志、前期和本期仓位、成交量、回补天数。日期必须为已发布的有效结算日。 |
 | short_volume | 按交易日下载 CNMS 文件，校验尾行。可包含小数股，报告范围有限，无法据此推算新增空头仓位。 |
 | nasdaq | 同步两份当前目录，保留文件时间、交易所、ETF、测试证券等标志。每日另存可比较变化，无法从当前文件恢复历史成分或推断退市收益。 |
 | treasury | 按年抓取名义曲线，按日期和期限存储，单位为百分数。跳过空值和展示用重复列。 |

@@ -96,9 +96,9 @@ def test_finra_wrong_partition_and_duplicate():
     row = dict(symbolCode="A", currentShortPositionQuantity=1, settlementDate="2020-04-15")
     data = json.dumps([row, row])
     with pytest.raises(ValueError, match="wrong short interest"):
-        list(interest(lambda _: data, "2020-04-30"))
+        list(interest(lambda _: data, "2020-04-30", ["page"]))
     with pytest.raises(ValueError, match="duplicate"):
-        list(unique(interest(lambda _: data, "2020-04-15"), "symbol"))
+        list(unique(interest(lambda _: data, "2020-04-15", ["page"]), "symbol"))
 
 
 def test_curves_skip_missing_and_display_fields():
