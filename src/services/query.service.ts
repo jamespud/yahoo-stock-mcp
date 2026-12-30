@@ -1,3 +1,5 @@
+import { assertProviderIdentity } from "../storage/provider-identity.js";
+import { investingSeries, latestDailySnapshotId } from "../storage/provider-snapshots.js";
 import { query, sqliteDatabase } from "../storage/sqlite.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { markDisputedMinutes } from "./minute-risk.js";
@@ -51,7 +53,7 @@ async function latestRatios(instrumentId: number) {
 export async function getQuote(symbol: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
-  const [state] = await query<any[]>("SELECT yahoo_quote_json FROM sync_state WHERE instrument_id=?", [inst.id]);
+  const [state] = await query<any[]>("SELECT yahoo_quote_json,last_quote_at FROM sync_state WHERE instrument_id=?", [inst.id]);
   const quote = state?.yahoo_quote_json ? JSON.parse(state.yahoo_quote_json) : null;
   const barSource = await getBarSource(inst.id);
   const [bar] = barSource
@@ -77,7 +79,7 @@ export async function getQuote(symbol: string) {
     latestBar: bar ?? null,
     dividendSummary: divSummary ?? null,
     ratios: ratioMap,
-    syncedAt: inst.updated_at,
+    syncedAt: quote?.observedAt ?? state?.last_quote_at ?? null,
   };
 }
 
@@ -209,17 +211,65 @@ export async function getIndicatorBars(
   return shaped.slice(-wanted);
 }
 
-export async function getBars(symbol: string, interval: "1d" | "1wk" | "1mo", from?: string, to?: string, limit = 1000) {
+export async function investingBars(
+  symbol: string, from: string | undefined, to: string | undefined, limit: number, snapshotId?: number
+) {
+  const db = await sqliteDatabase();
+  const scope = symbol.trim().toUpperCase();
+  const cutoff = snapshotId ?? latestDailySnapshotId(db, scope);
+  const anchor = db.prepare(`SELECT s.id,
+      json_extract(s.request_json,'$.symbol') AS ticker,
+      json_extract(s.normalized_json,'$.identity.exchange') AS exchange,
+      json_extract(s.normalized_json,'$.url') AS url, json_extract(s.normalized_json,'$.source') AS origin,
+      json_extract(s.normalized_json,'$.identity.investingId') AS provider_id
+    FROM provider_snapshots s
+    WHERE s.scope=? AND s.provider='investing' AND s.dataset='daily' AND s.id=?`).get(scope, cutoff);
+  if (!anchor) throw Error("No matching Investing daily snapshot for " + scope);
+  assertProviderIdentity(db, scope, anchor.ticker, anchor.provider_id, anchor.exchange);
+  const rows = investingSeries(db, scope, cutoff, Number(anchor.provider_id), String(anchor.url), limit, 0, from, to);
+  return { cutoff, origin: String(anchor.origin), rows: rows.reverse() };
+}
+
+async function investingBarOutput(
+  symbol: string, interval: "1d" | "1wk" | "1mo", from: string | undefined, to: string | undefined,
+  wanted: number, snapshotId?: number
+) {
+  // A calendar bucket cannot contain more distinct session dates than days.
+  const size = interval === "1d" ? 1 : interval === "1wk" ? 7 : 31;
+  const { cutoff, origin, rows } = await investingBars(symbol, from, to, wanted * size, snapshotId);
+  const provenance = { source: "investing", origin, snapshotId: cutoff, pointInTimeSafe: false };
+  const bars = rows.map(({date, adjClose, snapshotId: rowSnapshotId, ...bar}) => ({
+    ...bar, trade_date: date, adj_close: adjClose, rowSnapshotId, ...provenance,
+  }));
+  if (interval === "1d") return bars;
+  let index = 0;
+  return aggregateRows(bars, interval).map(bucket => {
+    const part = bars.slice(index, index + bucket.count);
+    index += bucket.count;
+    return {
+      ...bucket, ...provenance, adj_close: part[part.length - 1].adj_close,
+      volume: part.some(b => b.volume == null) ? null : bucket.volume,
+      volumeRounded: part.some(b => b.volumeRounded),
+    };
+  }).slice(-wanted);
+}
+
+export async function getBars(
+  symbol: string, interval: "1d" | "1wk" | "1mo", from?: string, to?: string, limit = 1000,
+  source?: "investing" | "yahoo", snapshotId?: number
+) {
+  const wanted = Math.max(1, Math.min(limit, 10000));
+  if (source === "investing") return investingBarOutput(symbol, interval, from, to, wanted, snapshotId);
+  if (snapshotId != null) throw Error("snapshotId requires source investing");
   const inst = await getInstrument(symbol);
   if (!inst) return null;
-  const barSource = await getBarSource(inst.id);
+  const barSource = source ?? await getBarSource(inst.id);
   if (!barSource) return [];
   const cond = [];
   const params: any[] = [inst.id, barSource];
   if (from) { cond.push("trade_date >= ?"); params.push(from); }
   if (to) { cond.push("trade_date <= ?"); params.push(to); }
   const where = cond.length ? `AND ${cond.join(" AND ")}` : "";
-  const wanted = Math.max(1, Math.min(limit, 10000));
   const rawLimit = interval === "1d" ? wanted : Math.min(20000, wanted * (interval === "1wk" ? 8 : 24));
   const bars = await query<any[]>(
     `SELECT trade_date, open, high, low, close, adj_close, volume, source
@@ -270,7 +320,8 @@ export async function getFinancials(symbol: string, statementType?: string, peri
   const qualityLimit = 5000;
   const periodLimit = limit == null ? Infinity : Math.max(1, Math.trunc(limit));
   const truncationReasons: string[] = [];
-  const cond = ["instrument_id = ?", "(unverified_yahoo_revenue IS NULL OR value IS NOT NULL)"];
+  const cond = ["instrument_id = ?", "(unverified_yahoo_revenue IS NULL OR value IS NOT NULL)",
+    "(f.source <> 'investing' OR f.currency <> 'UNKNOWN')"];
   const params: any[] = [inst.id];
   if (statementType) { cond.push("statement_type = ?"); params.push(statementType.toUpperCase()); }
   if (periodType) { cond.push("period_type = ?"); params.push(periodType.toUpperCase()); }
@@ -381,7 +432,13 @@ export async function getEarnings(symbol: string) {
   const inst = await getInstrument(symbol);
   if (!inst) return null;
   const rows = await query<any[]>(
-    "SELECT report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source FROM earnings WHERE instrument_id = ? ORDER BY report_year DESC, report_month DESC LIMIT 20",
+    `SELECT period_type, report_year, report_month, report_date, eps_actual, eps_forecast,
+            revenue_actual, revenue_forecast, source
+       FROM earnings e WHERE instrument_id = ?
+         AND NOT (e.period_type='UNKNOWN' AND EXISTS (
+           SELECT 1 FROM earnings q WHERE q.instrument_id=e.instrument_id AND q.report_year=e.report_year
+             AND q.report_month=e.report_month AND q.source=e.source AND q.period_type='QUARTERLY'))
+       ORDER BY report_year DESC, report_month DESC, period_type LIMIT 20`,
     [inst.id]
   );
   return { symbol: inst.symbol, earnings: rows };

@@ -48,7 +48,7 @@ function sandbox(t: import("node:test").TestContext, investing = false) {
     await runWithInvestingRequestHandler(async (_method,_url,_headers,body)=>{
       const ticker=JSON.parse(body).query.match(/id: "([^"]+)"/)?.[1];
       appendFileSync(process.env.LOGFILE,"investing:"+ticker+"\\n");
-      return {status:200,text:JSON.stringify({data:{investingAsset:{ticker,investingID:ticker==="MSFT"?2:1}}})};
+      return {status:200,text:JSON.stringify({data:{investingAsset:{ticker: ticker ?? (body.includes("id: 2,") ? "MSFT" : "AAPL"),exchange:"NMS",marketData:{latestPrice:{value:42}}, investingID:ticker==="MSFT"?2:1}}})};
     },()=>import("./src/cli.ts"));
   `;
   function run(args: string[], value?: object, rejectCookie = false) {

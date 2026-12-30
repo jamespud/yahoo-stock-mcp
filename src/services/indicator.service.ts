@@ -3,7 +3,7 @@ import { lastNonNull } from "../indicators/math.js";
 import { normalizeParams, parseIndicatorToken, resolveIndicator, suggestNames } from "../indicators/registry.js";
 import type { IndicatorBar, IndicatorSpec, Params, Series } from "../indicators/types.js";
 import type { MinuteRisk } from "./minute-risk.js";
-import { getIndicatorBars, getIntradayBars, toNumOrNull } from "./query.service.js";
+import { investingBars, getIndicatorBars, getIntradayBars, toNumOrNull } from "./query.service.js";
 
 export interface IndicatorSelection {
   name: string;
@@ -12,6 +12,8 @@ export interface IndicatorSelection {
 }
 
 export interface IndicatorRequest {
+  source?: "investing";
+  snapshotId?: number;
   symbol: string;
   indicators: Array<string | IndicatorSelection>;
   interval?: "1d" | "1wk" | "1mo";
@@ -23,6 +25,10 @@ export interface IndicatorRequest {
 }
 
 export interface IndicatorResult {
+  source?: "investing";
+  snapshotId?: number;
+  origin?: string;
+  pointInTimeSafe?: false;
   symbol: string;
   interval: string;
   basis: "adjusted" | "raw";
@@ -112,10 +118,21 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
 
   const warnings: string[] = [];
   const needed = limit + maxLookback;
+  if (request.snapshotId != null && request.source !== "investing") throw Error("snapshotId requires source investing");
+  if (request.source === "investing" && interval !== "1d") throw Error("Investing indicators require 1d");
+  const archive = request.source === "investing"
+    ? await investingBars(request.symbol, request.from, request.to, needed, request.snapshotId)
+    : undefined;
+  if (archive) {
+    warnings.push("Investing daily history (" + archive.origin + "). Session coverage is not guaranteed.");
+    if (archive.rows.some(row => row.volumeRounded)) warnings.push("Investing volume is rounded.");
+    if (request.basis !== "raw" && archive.rows.some(row => row.adjClose == null))
+      throw Error("Missing Investing adjusted closes. Specify basis raw for unadjusted indicators.");
+  }
   const intraday = request.intraday
     ? await loadIntradayBars(request.symbol, request.intraday, request.from, request.to, needed, warnings)
     : undefined;
-  const rows = intraday === undefined
+  const rows = archive ? archive.rows : intraday === undefined
     ? await getIndicatorBars(request.symbol, request.interval ?? "1d", request.from, request.to, needed)
     : intraday?.bars;
   if (!rows) throw new Error(`instrument not found in DB: ${request.symbol} (run sync_stock first)`);
@@ -150,13 +167,15 @@ export async function getIndicators(request: IndicatorRequest): Promise<Indicato
   });
 
   const latest: Record<string, number | null> = {};
-  for (const ch of channels) latest[ch.key] = lastNonNull(ch.series);
+  // latest describes asOf, including gaps such as a missing final volume.
+  for (const ch of channels) latest[ch.key] = ch.series[bars.length - 1] ?? null;
 
   if (channels.every((ch) => lastNonNull(ch.series) === null)) {
     warnings.push("no indicator value could be computed from the available bars");
   }
 
   return {
+    ...(archive && { source: "investing" as const, snapshotId: archive.cutoff, origin: archive.origin, pointInTimeSafe: false as const }),
     symbol: request.symbol.toUpperCase(),
     interval,
     basis,

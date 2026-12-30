@@ -35,6 +35,7 @@ setup.db.exec(`
 setup.close();
 
 const EXPECTED_TOOLS = [
+  "get_yahoo_details", "sync_provider", "get_provider_data", "compare_providers",
   "search_symbol", "get_quote", "get_bars", "get_profile", "get_financials", "get_ratios",
   "get_dividends", "get_analyst_forecast", "get_earnings", "get_holders", "get_news",
   "get_options", "get_company_events", "get_insider_transactions", "get_analyst_actions",
@@ -60,7 +61,10 @@ const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [tsxBin, r
     ...process.env,
     NODE_OPTIONS: "--import=data:text/javascript," + encodeURIComponent(`
       const { createRequire } = await import("node:module");
-    createRequire(process.cwd() + "/package.json")("undici").fetch = async () => new Response('{"value":42}', {
+      // A misspelled replay argument must never reach the live Investing transport.
+      const { default: net } = await import("node:net");
+      net.connect = () => { throw new Error("Unexpected network access in MCP test"); };
+      createRequire(process.cwd() + "/package.json")("undici").fetch = async () => new Response('{"value":42}', {
         headers: { "set-cookie": "sample=1", "content-type": "application/json" }
       });
     `),
@@ -131,6 +135,45 @@ try {
       assert.equal(typeof tool.description, "string", `${tool.name} description`);
       assert.ok(tool.inputSchema, `${tool.name} inputSchema`);
     }
+  });
+
+  const snapshot = { dataset: "snapshot", symbol: "ZZZ" };
+  for (const [name, args, unknown] of [
+    ["sync_provider", snapshot, "replaySnapshotID"],
+    ["sync_provider", { ...snapshot, replaySnapshotId: 1 }, "extra"],
+    ["get_provider_data", { ...snapshot, view: "history" }, "snapshotID"],
+    ["get_yahoo_details", { symbol: "ZZZ", runId: "test", view: "earnings" }, "extra"],
+    ["compare_providers", { symbol: "ZZZ", metric: "revenue", period: "ANNUAL" }, "snapshotID"],
+  ] as const) {
+    const response = await request("tools/call", { name, arguments: { ...args, [unknown]: 1 } });
+    check(`${name} rejects unknown argument ${unknown}`, () => {
+      assert.equal(response.result?.isError, true);
+      assert.match(response.result.content[0].text, /Unrecognized key/i);
+      assert.ok(response.result.content[0].text.includes(unknown));
+    });
+  }
+
+  const replay = await request("tools/call", {
+    name: "sync_provider", arguments: { ...snapshot, replaySnapshotId: 1 }
+  });
+  check("sync_provider routes replaySnapshotId to the offline snapshot lookup", () => {
+    assert.equal(replay.result?.isError, true);
+    assert.match(replay.result.content[0].text, /Only the newest Investing snapshot/);
+  });
+
+  const archived = await request("tools/call", {
+    name: "get_provider_data", arguments: { dataset: "snapshot", symbol: "ZZZ", view: "history" }
+  });
+  check("provider history uses local storage before the first snapshot", () => {
+    assert.ok(!archived.error && !archived.result.isError);
+    assert.deepEqual(JSON.parse(archived.result.content[0].text).rows, []);
+  });
+  const badRange = await request("tools/call", {
+    name: "sync_provider", arguments: { dataset: "splits", from: "2026-12-01", to: "2026-11-01" }
+  });
+  check("invalid supplement window fails before network access", () => {
+    assert.equal(badRange.result.isError, true);
+    assert.match(badRange.result.content[0].text, /from < to/);
   });
 
   const series = (args: unknown) => request("tools/call", { name: "get_yahoo_series", arguments: args });
@@ -270,6 +313,11 @@ try {
     assert.ok(unknown.error || unknown.result?.isError, "unknown tool must not look like a success");
   });
 
+  const unavailable = await request("tools/call", { name: "get_bars", arguments: { symbol: "ZZZ", source: "investing" } });
+  check("explicit Investing bars never silently return Yahoo", () => {
+    assert.equal(unavailable.result.isError, true);
+    assert.match(unavailable.result.content[0].text, /No matching Investing daily/);
+  });
   const bars = await request("tools/call", { name: "get_bars", arguments: { symbol: "ZZZ", limit: 1 } });
   check("argument values reach the tool", () => {
     const payload = JSON.parse(bars.result.content[0].text);

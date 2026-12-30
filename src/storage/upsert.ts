@@ -110,6 +110,18 @@ export function priorityReplaceClause(
   return { sql: sets.join(", "), params };
 }
 
+/** A legacy statement without a verified currency cannot reserve the primary slot. */
+export function financialReplacement(primary: Provider): PriorityClause {
+  const p = assertProvider(primary);
+  return {
+    sql: `value=excluded.value, currency=excluded.currency, value_basis=excluded.value_basis,
+          yahoo_version_id=excluded.yahoo_version_id, source=excluded.source
+          WHERE excluded.source=? OR financial_statements.source<>?
+             OR (financial_statements.source='investing' AND financial_statements.currency='UNKNOWN')`,
+    params: [p, p],
+  };
+}
+
 /**
  * Null-aware `SET` list (the `priorityMergeUpdate` counterpart).
  *

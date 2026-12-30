@@ -307,11 +307,11 @@ test("a contract for another security fails collection and standard replay witho
 test("calendar preview leaves pagination unbounded when a full page can add another request", async () => {
   const manifest = { symbols: ["AAPL"], datasets: ["calendar"], includeDiscovery: false };
   const preview = await execute(manifest, { dryRun: true });
-  const result = await execute(manifest, { maxRequests: 3, transport: respondingWith(task => ({
+  const result = await execute(manifest, { maxRequests: 4, transport: respondingWith(task => ({
     finance: { result: [{ rows: Array.from({ length: task.request.body?.offset ? 1 : 50 }, (_, i) => [i]) }] },
   })) });
-  assert.equal(result.report?.tasks.complete, 2);
-  assert.equal(preview.knownRequests, 1);
+  assert.equal(result.report?.tasks.complete, 4);
+  assert.equal(preview.knownRequests, 2);
   assert.equal((preview.estimation as any).dynamicUpperBound, null);
   assert.notEqual(preview.dynamicRequests, 0);
 });

@@ -31,7 +31,7 @@
 - 提供可选 DuckDB/PyArrow 分析仓库，支持成员、日线、财报、期权、新闻的时点查询和严格的 Quant 日线研究输入（[Quant 研究](docs/QUANT_ALPHA_RESEARCH.md)）；
 - 将归一化后的数据存入本地 SQLite，并通过 MCP tools 暴露；
 - 基于本地 bar 计算 42 个技术指标；
-- K 线使用 Yahoo，基本面由 Yahoo + Investing 互补；
+- 标准日线和分钟线使用 Yahoo，支持显式查询独立的 Investing 日线归档；
 - 支持 scheduled live-provider contract 健康检查；
 - 提供面向 Agent 的 [skills](./skills/README.md)，把这些 tools 组织成可复用的研究工作流。
 
@@ -61,7 +61,7 @@ plugin manifest 版本一致的 npm 包。需要 Node.js >= 22.13 以及本地 `
 
 - **Yahoo Finance（非官方）：** K 线、quoteSummary、期权、新闻、fundamentals-timeseries。
 - **Investing.com（非官方）：** GraphQL 行情、三表、比率、分红、预测、盈利、公司资料、高管和持有人。
-- **K 线仅使用 Yahoo。** 原 Investing TVC/K-line 通道已删除。
+- **K 线默认使用 Yahoo。** `get_bars` 和日线 `get_indicators` 可传 `source: "investing"` 使用独立归档。数据不进入 Quant。历史直连仍为实验功能，实测 HTTP 403。详见[使用说明](docs/USAGE.zh-CN.md)。
 
 默认以 Yahoo 为优先 provider，Investing 只补缺失数据。设置 `YAHOO_STOCK_MCP_PRIMARY_PROVIDER=investing` 可反转优先级。
 

@@ -258,7 +258,8 @@ assert.equal(discovered[0].query.symbol, "AAPL");
 const assets = extractDiscoveryAssetUrls('<script src="/app.js"></script><script src="https://evil.example/x.js"></script>', "https://finance.yahoo.com/quote/AAPL/");
 assert.deepEqual(assets, ["https://finance.yahoo.com/app.js"]);
 const dry = planYahooFull({ symbols: ["AAPL"], regions: ["US"], includeDiscovery: true }, Date.UTC(2026, 11, 23));
-assert.equal(dry.knownRequests, 258);
+assert.equal(dry.knownRequests, 259);
+assert.equal(dry.byDataset.calendar, 2);
 assert.equal(dry.byDataset.statements, 22);
 
 const tempDir2 = mkdtempSync(resolve(tmpdir(), "yahoo-full-runner-"));

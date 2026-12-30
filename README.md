@@ -31,7 +31,7 @@ This release adds resumable Yahoo capture, minute-bar revision checks, and an op
 - provides an optional DuckDB/PyArrow warehouse for as-of member, daily, financial, option and news queries plus strict Quant daily-bar inputs ([Quant research](docs/QUANT_ALPHA_RESEARCH.md));
 - stores normalized data in a local SQLite database and exposes it through MCP tools;
 - computes 42 technical indicators locally from stored bars;
-- uses Yahoo for daily/intraday bars and Yahoo + Investing for complementary fundamentals;
+- uses Yahoo for standard daily and intraday bars, with Investing daily archives available on request;
 - supports scheduled live-provider contract checks;
 - ships agent [skills](./skills/README.md) that turn those tools into repeatable research workflows.
 
@@ -61,7 +61,7 @@ in the plugin files. For skill-only installation, see [skills/README.md](./skill
 
 - **Yahoo Finance (unofficial):** bars, quoteSummary, options, news, fundamentals-timeseries.
 - **Investing.com (unofficial):** GraphQL quotes, financial statements, ratios, dividends, estimates, earnings, profile, executives, and holders.
-- **Bars are Yahoo-only.** The former Investing TVC/K-line path has been removed.
+- **Bars default to Yahoo.** Set `source: "investing"` for separate Investing archives in `get_bars` and daily `get_indicators`. These observations stay out of Quant. Direct history retrieval is experimental and returned HTTP 403 in testing. See [provider usage](docs/USAGE.md).
 
 Yahoo is the primary provider by default; Investing fills gaps. Set `YAHOO_STOCK_MCP_PRIMARY_PROVIDER=investing` to reverse the precedence.
 

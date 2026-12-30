@@ -1082,7 +1082,7 @@ async function executeRun(runId: string, owner: string, options: RunYahooOptions
     }
 
     if (status === "complete" && task.dataset === "calendar") {
-      const duplicate = await yahooDigestAlreadySeen(runId, capture.dataset, capture.scopeKey, capture.digest);
+      const duplicate = await yahooDigestAlreadySeen(runId, capture.dataset, capture.scopeKey, capture.digest, task.variant.split(":")[0] + ":");
       if (duplicate) {
         status = "limited";
         terminal = "duplicate-response";

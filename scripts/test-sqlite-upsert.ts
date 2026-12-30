@@ -16,6 +16,7 @@ import { openDatabase } from "../src/storage/database.js";
 import { applySqliteMigrations } from "../src/storage/migrations.js";
 import {
   buildPriorityUpsert,
+  financialReplacement,
   priorityMergeClause,
   priorityReplaceClause,
   type PriorityMode,
@@ -405,6 +406,21 @@ check("generated SQL works against the real canonical tables (ratios / dividends
     conn.db.prepare("SELECT value, currency, source FROM financial_statements WHERE field_name='revenue'").get()
   );
   assert.deepEqual(stmt, { value: "2.0000", currency: "EUR", source: "yahoo" });
+});
+
+check("only verified primary statements block a secondary provider", () => {
+  const keep = financialReplacement("investing");
+  const write = conn.db.prepare(`INSERT INTO financial_statements
+    (instrument_id, statement_type, period_type, period_end, field_name, value, currency, source)
+    VALUES (1,'INCOME','ANNUAL','2025-12-31','profit',?,?,?)
+    ON CONFLICT DO UPDATE SET ${keep.sql}`);
+  const read = conn.db.prepare("SELECT value,currency,source FROM financial_statements WHERE field_name='profit'");
+  write.run("1", "UNKNOWN", "investing", ...keep.params);
+  write.run("2", "EUR", "yahoo", ...keep.params);
+  assert.deepEqual(plain(read.get()), { value: "2", currency: "EUR", source: "yahoo" });
+  write.run("3", "USD", "investing", ...keep.params);
+  write.run("4", "EUR", "yahoo", ...keep.params);
+  assert.deepEqual(plain(read.get()), { value: "3", currency: "USD", source: "investing" });
 });
 
 check("generated SQL rejects ambiguous or unsafe identifiers", () => {

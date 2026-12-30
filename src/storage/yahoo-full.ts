@@ -1024,12 +1024,13 @@ export async function yahooDigestAlreadySeen(
   runId: string,
   dataset: string,
   scopeKey: string,
-  digest: string
+  digest: string,
+  family?: string
 ): Promise<boolean> {
   const db = await sqliteDatabase();
   return Boolean(db.prepare(
-    "SELECT 1 AS seen FROM yahoo_captures WHERE run_id = ? AND dataset = ? AND scope_key = ? AND digest = ? LIMIT 1"
-  ).get(runId, dataset, scopeKey, digest));
+    "SELECT 1 FROM yahoo_captures WHERE run_id=? AND dataset=? AND scope_key=? AND digest=? AND (? IS NULL OR instr(variant,?)=1) LIMIT 1"
+  ).get(runId, dataset, scopeKey, digest, family ?? null, family ?? null));
 }
 
 export async function countPendingYahooTasks(runId: string): Promise<number> {

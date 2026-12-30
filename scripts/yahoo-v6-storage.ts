@@ -6,7 +6,7 @@ const quote = (name: string) => '"' + name.replaceAll('"', '""') + '"';
 const business = "type='table' AND name NOT GLOB 'yahoo_*' AND name NOT GLOB 'sqlite_*' AND name<>'schema_migrations'";
 
 function compareBusiness(db: DatabaseSync, hasSource: boolean) {
-  const threshold = "identical original columns and row multiset";
+  const threshold = "identical original columns and row multiset after declared provider migrations";
   if (!hasSource) return { status: "unverified", required: false, baseline: null, observed: null,
     threshold, reason: "no source snapshot" };
 
@@ -15,10 +15,21 @@ function compareBusiness(db: DatabaseSync, hasSource: boolean) {
   const mismatches: string[] = [];
   const tables = db.prepare(`SELECT name,sql FROM original.sqlite_schema WHERE ${business} ORDER BY name`).all();
   const find = db.prepare(`SELECT sql FROM main.sqlite_schema WHERE ${business} AND name=?`);
+  const hasMigration = (schema: "main" | "original") =>
+    db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type='table' AND name='schema_migrations'`).get() &&
+    db.prepare(`SELECT 1 FROM ${schema}.schema_migrations WHERE version='0036_provider_quality'`).get();
+  const upgrade = hasMigration("main") && !hasMigration("original");
   for (const table of tables) {
     const name = String(table.name);
     const id = quote(name);
     const columns = db.prepare(`PRAGMA original.table_xinfo(${id})`).all();
+    // Mirror only the documented 0035/0036 changes on the source side.
+    const earnings = upgrade && name === "earnings";
+    const legacy = earnings && !columns.some(c => c.name === "period_type");
+    if (earnings) {
+      const month = columns.find(c => c.name === "report_month");
+      if (month) month.notnull = 0;
+    }
     const rows = Number(db.prepare(`SELECT count(*) n FROM original.${id}`).get()!.n);
     baseline.tables++;
     baseline.columns += columns.length;
@@ -51,16 +62,26 @@ function compareBusiness(db: DatabaseSync, hasSource: boolean) {
     // BINARY defeats declared NOCASE collations. typeof separates integers
     // from reals without coercing 64-bit values through JavaScript. With equal
     // totals, a matching count for every source group also rules out extras.
-    const keys = columns.map(c => {
-      const col = quote(String(c.name));
+    const keys = (schema: string) => columns.map(c => {
+      let col = quote(String(c.name));
+      if (schema === "original" && upgrade) {
+        if (earnings && !legacy && c.name === "report_month")
+          col = "(CASE WHEN period_type<>'ANNUAL' THEN report_month END)";
+        if (name === "financial_statements" && c.name === "currency")
+          col = "(CASE WHEN source='investing' AND currency='USD' THEN 'UNKNOWN' ELSE currency END)";
+      }
       return `typeof(${col}), ${col} COLLATE BINARY`;
     }).join(",");
-    const grouped = (schema: string) => `SELECT ${keys}, count(*) FROM ${schema}.${id} GROUP BY ${keys}`;
+    const grouped = (schema: string) => {
+      const fields = keys(schema);
+      const filter = legacy && schema === "main" ? "WHERE period_type='UNKNOWN'" : "";
+      return `SELECT ${fields}, count(*) FROM ${schema}.${id} ${filter} GROUP BY ${fields}`;
+    };
     if (db.prepare(`SELECT 1 FROM (${grouped("original")} EXCEPT ${grouped("main")}) LIMIT 1`).get())
       mismatches.push(`${name}: values or duplicate counts changed`);
   }
   return { status: mismatches.length ? "failed" : "complete", required: true, baseline, observed, threshold,
-    reason: mismatches.join("; ") || "all original business columns and rows preserved" };
+    reason: mismatches.join("; ") || "business columns and rows match expected migrations" };
 }
 
 // Capture bodies move to verified objects. The rest of each capture, keyed
