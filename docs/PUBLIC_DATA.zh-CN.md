@@ -136,39 +136,3 @@ print(holdings.groupby(["cik", "date", "accessionNumber"]).value_usd.sum())
 funds = read(root, "nport")
 print(funds.groupby(["series_id", "date", "accessionNumber"]).size())
 ```
-
-## 历史申报特征与固定对照实验
-
-可对单一发行人的完整 `submissions` 分区按纽约日末计算活动计数。输入必须包括历史分卷，不能用限制最近 N 份的申报样本替代。统计区间为左开右闭的日历日，修订有独立申报号。未见任何申报时返回缺失，已观察到历史但窗口内无相应记录时返回零。可用日缺失的申报不计入。
-
-```python
-from stock_quant.public_data.snapshot import read
-from stock_quant.public_data.activity import filing_counts
-
-history = read(".cache/public/run01", "submissions", key="0000320193")
-print(filing_counts(history, ["2024-12-31", "2025-12-31"], delay=7))
-```
-
-特征包括 30/90 日 8-K 数、30 日 2.02、90 日 5.02 和 8.01 条目对应的申报数、30 日 Form 4 数、365 日 NT 10-K/Q 和 10-K/Q 修订数。Form 4 只计申报频率，不能推断买卖方向。delay 为在快照估算可见日期上追加的自然日数。
-
-`scripts/public-activity-study.py` 是专用开发实验，绑定本机 foundation-v1 的 panel.parquet 和 inputs.npz 指纹，仓库不分发这些行情文件。在仓库根目录激活 quant 环境后执行以下命令，第二个路径为已生成的 SEC 分批快照目录，第三个路径须为新目录。
-
-```bash
-python scripts/public-activity-study.py \
-  ~/service/yahoo-stock-mcp/research/foundation-v1 \
-  .cache/public/edgar-study .cache/public/edgar-study/replay01
-```
-
-默认离线。首次采集需设置 SEC_USER_AGENT 并加 --download，缺少的批次按固定计划下载或续传。按 2016 年末具备 CIK 的合格股票做固定哈希抽样，保留 100 家，此后按月复核原代码、发行人和股票池资格。使用已有价格与质量特征，比较同一岭回归加入 8 项申报特征前后的三个月排序，并额外评估延后 7 日和单一波动率对照。每月只使用标签结束日早于决策日的训练行。
-
-输出 features、predictions、拟合系数、月度及年度统计、五年滚动窗口和指纹清单。IC 按月在相同有效标签上计算，配对差采用 12 个月循环区块重采样。每个起点每三个月重新等权选择前十，使用月初首个交易日复权收盘到三个月后对应收盘的收益。每轮按双边全额换仓收费，缺失持仓在 loss 和 flat 下分别按全损与不变处理。五年窗口互相重叠。没有成交、资金交收与容量仿真，历史归档已重复研究，这些结果只用于开发诊断。
-
-事后股票池敏感性检查单独运行，避免混淆原定比较。依次传入 foundation-v1、主实验结果和新输出目录。
-
-```bash
-python scripts/public-activity-sensitivity.py \
-  ~/service/yahoo-stock-mcp/research/foundation-v1 \
-  .cache/public/edgar-study/replay01 .cache/public/edgar-study/pools01
-```
-
-该命令先核对高波动率对照的全部窗口，再分别输出初始样本、未抽中样本、固定及动态股票池的月度前十和五年窗口。`different-picks.csv` 记录固定 CIK 与代码组和动态全集在同一月份互不重合的入选记录。不同股票池取前十意味着选择比例也改变，不能由此推断某一种差异单独造成收益变化。
