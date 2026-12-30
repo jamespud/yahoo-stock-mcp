@@ -61,7 +61,10 @@ const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [tsxBin, r
     ...process.env,
     NODE_OPTIONS: "--import=data:text/javascript," + encodeURIComponent(`
       const { createRequire } = await import("node:module");
-    createRequire(process.cwd() + "/package.json")("undici").fetch = async () => new Response('{"value":42}', {
+      // A misspelled replay argument must never reach the live Investing transport.
+      const { default: net } = await import("node:net");
+      net.connect = () => { throw new Error("Unexpected network access in MCP test"); };
+      createRequire(process.cwd() + "/package.json")("undici").fetch = async () => new Response('{"value":42}', {
         headers: { "set-cookie": "sample=1", "content-type": "application/json" }
       });
     `),
@@ -132,6 +135,30 @@ try {
       assert.equal(typeof tool.description, "string", `${tool.name} description`);
       assert.ok(tool.inputSchema, `${tool.name} inputSchema`);
     }
+  });
+
+  const snapshot = { dataset: "snapshot", symbol: "ZZZ" };
+  for (const [name, args, unknown] of [
+    ["sync_provider", snapshot, "replaySnapshotID"],
+    ["sync_provider", { ...snapshot, replaySnapshotId: 1 }, "extra"],
+    ["get_provider_data", { ...snapshot, view: "history" }, "snapshotID"],
+    ["get_yahoo_details", { symbol: "ZZZ", runId: "test", view: "earnings" }, "extra"],
+    ["compare_providers", { symbol: "ZZZ", metric: "revenue", period: "ANNUAL" }, "snapshotID"],
+  ] as const) {
+    const response = await request("tools/call", { name, arguments: { ...args, [unknown]: 1 } });
+    check(`${name} rejects unknown argument ${unknown}`, () => {
+      assert.equal(response.result?.isError, true);
+      assert.match(response.result.content[0].text, /Unrecognized key/i);
+      assert.ok(response.result.content[0].text.includes(unknown));
+    });
+  }
+
+  const replay = await request("tools/call", {
+    name: "sync_provider", arguments: { ...snapshot, replaySnapshotId: 1 }
+  });
+  check("sync_provider routes replaySnapshotId to the offline snapshot lookup", () => {
+    assert.equal(replay.result?.isError, true);
+    assert.match(replay.result.content[0].text, /Only the newest Investing snapshot/);
   });
 
   const archived = await request("tools/call", {

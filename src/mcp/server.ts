@@ -55,21 +55,25 @@ async function guard(fn: () => Promise<unknown>): Promise<any> {
   }
 }
 
-server.tool("sync_provider",
-  "Archive one Investing GraphQL quote (latest only), full snapshot or one Yahoo supplement page. For experimental Investing daily supply symbol and [from,to) dates for direct access (may return 403), or page {url,text} from a client-provided Investing US historical page (heading with ticker, Daily, MM/DD/YYYY - MM/DD/YYYY, pipe or tab table only). GraphQL checks the quote. Calendar dates use UTC [from,to). For offline snapshot recovery pass replaySnapshotId with the newest ID. Follow nextOffset or nextCursor explicitly.",
-  syncInput.shape, async input => guard(() => syncProvider(input)));
+server.registerTool("sync_provider", {
+  description: "Archive one Investing GraphQL quote (latest only), full snapshot or one Yahoo supplement page. For experimental Investing daily supply symbol and [from,to) dates for direct access (may return 403), or page {url,text} from a client-provided Investing US historical page (heading with ticker, Daily, MM/DD/YYYY - MM/DD/YYYY, pipe or tab table only). GraphQL checks the quote. Calendar dates use UTC [from,to). For offline snapshot recovery pass replaySnapshotId with the newest ID. Follow nextOffset or nextCursor explicitly.",
+  inputSchema: syncInput,
+}, async input => guard(() => syncProvider(input)));
 
-server.tool("get_provider_data",
-  "Read archived provider data offline. Use dataset quote with view prices for sampled prices, without OHLCV. For daily use data for one batch or series for merged dates. Pin snapshotId when paging. Raw offsets count UTF-16 characters.",
-  readInput.shape, async input => guard(() => readProvider(input)));
+server.registerTool("get_provider_data", {
+  description: "Read archived provider data offline. Use dataset quote with view prices for sampled prices, without OHLCV. For daily use data for one batch or series for merged dates. Pin snapshotId when paging. Raw offsets count UTF-16 characters.",
+  inputSchema: readInput,
+}, async input => guard(() => readProvider(input)));
 
-server.tool("get_yahoo_details",
-  "Read a Yahoo run's archived summary arrays or either earnings calendar. Use the Yahoo ticker. No network requests.",
-  detailInput.shape, async input => guard(() => yahooDetails(input)));
+server.registerTool("get_yahoo_details", {
+  description: "Read a Yahoo run's archived summary arrays or either earnings calendar. Use the Yahoo ticker. No network requests.",
+  inputSchema: detailInput,
+}, async input => guard(() => yahooDetails(input)));
 
-server.tool("compare_providers",
-  "Compare Investing with trusted Yahoo statement projections. Pin snapshotId and yahooRunId to select versions. Difference is an exact decimal string (Investing minus Yahoo) when currencies are verified. Not point-in-time safe.",
-  compareInput.shape, async input => guard(() => compareProviders(input)));
+server.registerTool("compare_providers", {
+  description: "Compare Investing with trusted Yahoo statement projections. Pin snapshotId and yahooRunId to select versions. Difference is an exact decimal string (Investing minus Yahoo) when currencies are verified. Not point-in-time safe.",
+  inputSchema: compareInput,
+}, async input => guard(() => compareProviders(input)));
 
 server.tool(
   "search_symbol",
