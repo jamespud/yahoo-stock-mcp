@@ -12,6 +12,7 @@ import {
   fetchYahooNews,
   fetchYahooSummary,
 } from "./yahoo-canary-client.js";
+import { assertInvestingHistory, recentYahooActual } from "./canary-quality.js";
 import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 const SYMBOL = "AAPL";
@@ -189,14 +190,7 @@ await check("yahoo.sp_earnings", async () => {
   requireContract(task, "missing current earnings calendar task");
   const capture = await new YahooCaptureTransport().capture(task);
   requireContract(capture.status === 200 && !capture.error, "calendar HTTP " + capture.status);
-  const doc = JSON.parse(capture.bodyText).finance?.result?.[0]?.documents?.[0];
-  const index = (field:string) => doc.columns.findIndex((c:any) => c.id === field);
-  const dates = doc.rows.filter((r:any[]) => r[index("ticker")] === SYMBOL && r[index("epsactual")] != null)
-    .map((r:any[]) => Date.parse(r[index("startdatetime")])).filter(Number.isFinite);
-  const latest = Math.max(...dates);
-  const age = (Date.now() - latest) / 86400000;
-  requireContract(age >= -1 && age <= 150, "no recent AAPL earnings actual within 150 days");
-  return "latestActual=" + new Date(latest).toISOString().slice(0,10);
+  return "latestActual=" + recentYahooActual(JSON.parse(capture.bodyText), SYMBOL);
 });
 
 await check("yahoo.options", async () => {
@@ -241,13 +235,7 @@ async function checkInvestingSnapshot(): Promise<void> {
     requireContract(snapshot.financials.length > 0, "snapshot returned no financial statements");
     requireContract(snapshot.ratios.length > 0, "snapshot returned no ratios");
 
-    for (const statement of ["INCOME","BALANCE","CASHFLOW"]) {
-      for (const period of ["ANNUAL","QUARTERLY"]) {
-        const dates = new Set(snapshot.financials.filter(f => f.statementType === statement &&
-          f.periodType === period && Number.isFinite(f.value)).map(f => f.periodEnd));
-        requireContract(dates.size >= 12, "short AAPL " + period + " " + statement + " history");
-      }
-    }
+    assertInvestingHistory(snapshot.financials, SYMBOL);
     requireContract(
       snapshot.financials.every((field) => field.value == null || Number.isFinite(field.value)),
       "one or more statement rows have a non-finite value"
