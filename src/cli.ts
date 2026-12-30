@@ -8,6 +8,7 @@ import { rememberSelection, resolveTargets, syncCompatibility } from "./services
 import type { Manifest } from "./providers/yahoo-contracts.js";
 import { stockPlan } from "./services/yahoo-stock-refresh.js";
 import { summarizeBatchSyncStatus, syncSectors, type IntradayInterval } from "./services/sync.service.js";
+import { compareProviders, readProvider, syncProvider, yahooDetails } from "./services/provider-data.js";
 import { startMcpServer } from "./mcp/server.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-meta.js";
 import { openDatabase } from "./storage/database.js";
@@ -31,6 +32,7 @@ Commands:
   db:migrate             Apply pending migrations to a v6 database
   db:import-yahoo        Upgrade a 0.5.x SQLite snapshot into a separate directory
   sync                   Pull stock data from Yahoo Finance / Investing.com into SQLite
+  provider               Sync or read provider snapshots and compare financial statements
   schedule               Run explicit bounded foreground Yahoo scheduling slices
   probe                  Run read-only Yahoo market diagnostics without business writes
   public-data            Sync, verify and read standalone public data snapshots
@@ -153,6 +155,18 @@ const HELP_TOPICS: Record<string, string> = {
   "": GENERAL_HELP,
   help: GENERAL_HELP,
   sync: SYNC_HELP,
+  provider: `Usage: ${NAME} provider sync|read|compare|details --request '<json>' [--sqlite <path>]
+  sync    {"dataset":"daily","symbol":"AAPL","from":"2026-01-01","to":"2026-02-01"} (direct, experimental, exclusive to)
+  sync    {"dataset":"daily","symbol":"AAPL","page":{"url":"...","text":"..."}} (Investing US daily table)
+  read    {"dataset":"daily","symbol":"AAPL","view":"series"}
+  sync    {"dataset":"quote","symbol":"AAPL"} (latest Investing GraphQL quote)
+  read    {"dataset":"quote","symbol":"AAPL","view":"prices"} (local observations only)
+  sync    {"dataset":"snapshot","symbol":"AAPL"} or Yahoo ratings, news, pressrelease, all,
+          economic_event, ipo_info or splits (market calendars require from and exclusive to)
+  sync    {"dataset":"snapshot","symbol":"AAPL","replaySnapshotId":12} (offline, newest only)
+  read    {"dataset":"snapshot","symbol":"AAPL","view":"history"}
+  details {"runId":"...","symbol":"AAPL","view":"sp_earnings"}
+  compare {"symbol":"AAPL","metric":"revenue","period":"ANNUAL"}`,
   schedule: SCHEDULE_HELP,
   probe: PROBE_HELP,
   "public-data": `Usage: ${NAME} public-data <sync|verify|read|catalog|query> --help
@@ -561,6 +575,24 @@ async function main() {
       }
       break;
 
+    case "provider": {
+      if (help) { printHelp("provider"); return; }
+      const op = args[1];
+      if (!["sync", "read", "compare", "details"].includes(op) || ![4, 6].includes(args.length) ||
+          !args.includes("--request") ||
+          args.slice(2).some((v, i) => i % 2 === 0 && !["--request", "--sqlite"].includes(v)))
+        throw Error(HELP_TOPICS.provider);
+      const file = valueAfter("--sqlite");
+      if (file) process.env.YAHOO_STOCK_MCP_SQLITE_PATH = file;
+      checkRuntimeSchema(process.env.YAHOO_STOCK_MCP_SQLITE_PATH);
+      const input = JSON.parse(valueAfter("--request")!);
+      const result = op === "sync" ? await syncProvider(input)
+        : op === "compare" ? await compareProviders(input)
+        : op === "details" ? await yahooDetails(input) : await readProvider(input);
+      console.log(JSON.stringify(result, null, 2));
+      if ("status" in result && result.status !== "success") process.exitCode = result.status === "failed" ? 1 : 2;
+      break;
+    }
     case "sync":
       if (help) {
         printHelp("sync");

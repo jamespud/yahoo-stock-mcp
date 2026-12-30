@@ -44,6 +44,10 @@ uses, and `npm run test:skills` verifies those names against the running server.
 
 | Tool | Description |
 |---|---|
+| `sync_provider` | Archive an Investing quote, snapshot or experimental daily bars, or one page of Yahoo supplemental data |
+| `get_provider_data` | Read archived data offline. Use `view: "history"` to find snapshot IDs and pin `snapshotId` when paging |
+| `get_yahoo_details` | Read archived summary arrays or earnings calendars by `runId`, Yahoo `symbol` and `view` |
+| `compare_providers` | Compare Investing and Yahoo statement values by symbol, metric and period. Pin versions with `snapshotId` and `yahooRunId` |
 | `sync_stock` | Full/incremental sync of one stock into SQLite |
 | `sync_yahoo` | Persistent exhaustive Yahoo capture with explicit scopes, outputs, budgets and resume IDs |
 | `probe_yahoo` | Read-only market diagnostics without business snapshots or budget changes |
@@ -81,6 +85,10 @@ uses, and `npm run test:skills` verifies those names against the running server.
 | `get_sector_performance` | Sector rotation view: each sector's latest price + 1d/5d/20d change ranking vs SPY benchmark |
 | `get_sector_members` | Sector constituents (sector ETF `topHoldings`, incl. weights) |
 | `sync_sectors` | Sync all sector ETF quotes (~30 days of bars) and constituents |
+
+These four provider tools reject unknown arguments. To replay the newest Investing snapshot offline,
+call `sync_provider` with only `dataset: "snapshot"`, `symbol` and `replaySnapshotId` (case-sensitive).
+Omitting `replaySnapshotId` requests a live sync.
 
 `get_financials` returns `fieldSources` and `fieldValueBases` alongside each period's fields. A
 value basis is `reported`, `restated`, or `unknown`. It identifies the winning provider value and

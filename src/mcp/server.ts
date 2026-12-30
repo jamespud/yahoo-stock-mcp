@@ -1,4 +1,5 @@
 import { readPublicData } from "../services/public-data.js";
+import { detailInput, yahooDetails, syncInput, readInput, compareInput, syncProvider, readProvider, compareProviders } from "../services/provider-data.js";
 import { readRevisions } from "../services/yahoo-recheck.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -82,6 +83,26 @@ if (publicDataRoot) {
   );
 }
 
+server.registerTool("sync_provider", {
+  description: "Archive one Investing GraphQL quote (latest only), full snapshot or one Yahoo supplement page. For experimental Investing daily supply symbol and [from,to) dates for direct access (may return 403), or page {url,text} from a client-provided Investing US historical page (heading with ticker, Daily, MM/DD/YYYY - MM/DD/YYYY, pipe or tab table only). GraphQL checks the quote. Calendar dates use UTC [from,to). For offline snapshot recovery pass replaySnapshotId with the newest ID. Follow nextOffset or nextCursor explicitly.",
+  inputSchema: syncInput,
+}, async input => guard(() => syncProvider(input)));
+
+server.registerTool("get_provider_data", {
+  description: "Read archived provider data offline. Use dataset quote with view prices for sampled prices, without OHLCV. For daily use data for one batch or series for merged dates. Pin snapshotId when paging. Raw offsets count UTF-16 characters.",
+  inputSchema: readInput,
+}, async input => guard(() => readProvider(input)));
+
+server.registerTool("get_yahoo_details", {
+  description: "Read a Yahoo run's archived summary arrays or either earnings calendar. Use the Yahoo ticker. No network requests.",
+  inputSchema: detailInput,
+}, async input => guard(() => yahooDetails(input)));
+
+server.registerTool("compare_providers", {
+  description: "Compare Investing with trusted Yahoo statement projections. Pin snapshotId and yahooRunId to select versions. Difference is an exact decimal string (Investing minus Yahoo) when currencies are verified. Not point-in-time safe.",
+  inputSchema: compareInput,
+}, async input => guard(() => compareProviders(input)));
+
 server.tool(
   "search_symbol",
   "Search locally stored instruments by symbol or name.",
@@ -103,17 +124,19 @@ server.tool(
 
 server.tool(
   "get_bars",
-  "Get historical OHLCV bars from the database (1d/1wk/1mo).",
+  "Get stored OHLCV (1d/1wk/1mo). Omit source for standard bars. Explicit investing reads archived daily batches only. Volume may be rounded. Periods include available dates only.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
+    source: z.enum(["yahoo", "investing"]).optional(),
+    snapshotId: z.number().int().positive().optional().describe("Investing daily revision cutoff"),
     interval: z.enum(["1d", "1wk", "1mo"]).default("1d"),
     from: isoDateSchema.optional().describe("Start date YYYY-MM-DD"),
     to: isoDateSchema.optional().describe("End date YYYY-MM-DD"),
     limit: z.number().int().min(1).max(10000).optional().default(1000),
   },
-  async ({ symbol, interval, from, to, limit }) =>
+  async ({ symbol, interval, from, to, limit, source, snapshotId }) =>
     guard(async () => {
-      const r = await q.getBars(symbol, interval, from, to, limit);
+      const r = await q.getBars(symbol, interval, from, to, limit, source, snapshotId);
       if (!r) throw new Error(`instrument not found in DB: ${symbol}`);
       return r;
     })
@@ -393,6 +416,8 @@ server.tool(
   "Compute technical indicators from stored bars (SMA/EMA/RSI/MACD/KDJ/ATR/ADX/OBV/BBANDS/... call list_indicators for the full catalog). Returns a date-aligned series plus the latest value per channel. For 1m, check minuteRisk before using values derived from disputed windows, including warm-up inputs.",
   {
     symbol: z.string().describe("Ticker, e.g. NVDA"),
+    source: z.literal("investing").optional().describe("Use Investing daily archives only (1d). Omit for standard inputs."),
+    snapshotId: z.number().int().positive().optional().describe("Investing daily revision cutoff"),
     indicators: z
       .array(
         z.union([
@@ -420,10 +445,10 @@ server.tool(
     to: isoDateSchema.optional().describe("End date YYYY-MM-DD"),
     limit: z.number().int().min(1).max(5000).optional().default(250).describe("Number of output points"),
   },
-  async ({ symbol, indicators, interval, intraday, basis, from, to, limit }) =>
+  async ({ symbol, indicators, interval, intraday, basis, from, to, limit, source, snapshotId }) =>
     guard(() =>
       getIndicators({
-        symbol,
+        symbol, source, snapshotId,
         indicators: indicators as Array<string | { name: string; params?: Record<string, number>; outputs?: string[] }>,
         interval,
         intraday,

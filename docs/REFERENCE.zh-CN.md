@@ -43,6 +43,10 @@ npm test                # 全部测试组
 
 | 工具 | 说明 |
 |---|---|
+| `sync_provider` | 归档 Investing 报价、快照、实验性日线或一页 Yahoo 补充数据 |
+| `get_provider_data` | 离线读取归档数据。用 `view: "history"` 查找快照 ID，分页时用 `snapshotId` 固定版本 |
+| `get_yahoo_details` | 按 `runId`、Yahoo 代码 `symbol` 和 `view` 读取已归档的摘要数组或财报日历 |
+| `compare_providers` | 按股票代码、指标和报告期对比 Investing 与 Yahoo 财报数据，可用 `snapshotId` 和 `yahooRunId` 固定版本 |
 | `sync_stock` | 全量/增量同步一只股票到 SQLite |
 | `sync_yahoo` | 持久化 Yahoo 全量采集，支持显式范围、输出类型、预算和续跑 ID |
 | `probe_yahoo` | 只读市场诊断，不写业务快照、不改变预算 |
@@ -80,6 +84,9 @@ npm test                # 全部测试组
 | `get_sector_performance` | 板块轮动视图：各板块最新价 + 1d/5d/20d 涨跌幅排名 + SPY 基准对比 |
 | `get_sector_members` | 板块成分股（板块 ETF topHoldings，含权重） |
 | `sync_sectors` | 同步全部板块 ETF 行情（约 30 天 K 线）与成分股 |
+
+这四个数据源工具均拒绝未知参数。离线重放最新的 Investing 快照时，调用 `sync_provider`，
+仅传入 `dataset: "snapshot"`、`symbol` 和 `replaySnapshotId`（区分大小写）。省略 `replaySnapshotId` 会触发在线同步。
 
 `get_financials` 会在各期的字段旁返回 `fieldSources` 和 `fieldValueBases`。数值依据为
 `reported`、`restated` 或 `unknown`，用于标明胜出来源中的数值类型，不代表该数值在当时已经可知。

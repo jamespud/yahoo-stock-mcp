@@ -1,4 +1,6 @@
 // Live provider contract canary. Intentionally uses real upstream network calls and no database.
+import { buildCatalogTasks } from "../src/providers/yahoo-catalog.js";
+import { YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { fetchInvestingSnapshot, isInvestingAvailabilityError } from "../src/providers/investing.js";
 import { fetchYahooOptionChain, yahooNum } from "../src/providers/yahoo.js";
 import { httpJson } from "../src/providers/http.js";
@@ -10,6 +12,7 @@ import {
   fetchYahooNews,
   fetchYahooSummary,
 } from "./yahoo-canary-client.js";
+import { assertInvestingHistory, recentYahooActual } from "./canary-quality.js";
 import { assertIntradayParity, assertNewsLimit, assertRevenueCoverage } from "./yahoo-contracts.js";
 
 const SYMBOL = "AAPL";
@@ -180,6 +183,16 @@ for (const symbol of [SYMBOL, "0700.HK"]) {
   }
 }
 
+// Check the live AAPL series, not just the existence of calendar rows.
+await check("yahoo.sp_earnings", async () => {
+  const task = buildCatalogTasks({symbols:[SYMBOL],datasets:["calendar"]})
+    .find(t => t.variant === "sp_earnings:0");
+  requireContract(task, "missing current earnings calendar task");
+  const capture = await new YahooCaptureTransport().capture(task);
+  requireContract(capture.status === 200 && !capture.error, "calendar HTTP " + capture.status);
+  return "latestActual=" + recentYahooActual(JSON.parse(capture.bodyText), SYMBOL);
+});
+
 await check("yahoo.options", async () => {
   const chain = await fetchYahooOptionChain(SYMBOL);
   requireContract(chain.expirations.length > 0, "options chain returned no expirations");
@@ -222,10 +235,7 @@ async function checkInvestingSnapshot(): Promise<void> {
     requireContract(snapshot.financials.length > 0, "snapshot returned no financial statements");
     requireContract(snapshot.ratios.length > 0, "snapshot returned no ratios");
 
-    const statements = new Set(snapshot.financials.map((field) => field.statementType));
-    requireContract(statements.has("INCOME"), "no INCOME statement rows returned");
-    requireContract(statements.has("BALANCE"), "no BALANCE statement rows returned");
-    requireContract(statements.has("CASHFLOW"), "no CASHFLOW statement rows returned");
+    assertInvestingHistory(snapshot.financials, SYMBOL);
     requireContract(
       snapshot.financials.every((field) => field.value == null || Number.isFinite(field.value)),
       "one or more statement rows have a non-finite value"

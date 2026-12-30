@@ -9,6 +9,7 @@
  * open write transaction holds the database write lock. Network fetches and data shaping stay
  * outside these functions.
  */
+import type { SqliteConnection } from "./database.js";
 import { sqliteDatabase, withSqliteTransaction } from "./sqlite.js";
 import { quantizeBindings, type DecimalBinding } from "./quantize.js";
 import { toSqliteParams } from "./values.js";
@@ -46,12 +47,26 @@ export function upsertUpdates(columns: readonly string[]): string {
   return columns.map((c) => `${c} = excluded.${c}`).join(", ");
 }
 
+/** Execute on the caller's connection without opening a nested transaction. */
+export function executeSync(db: SqliteConnection["db"], statement: Statement, context = "statement"): void {
+  assertStatementArity(statement, context);
+  runStatement(db, statement, context);
+}
+
+function runStatement(db: SqliteConnection["db"], statement: Statement, context: string): void {
+  const params = statement.decimals?.length ? quantizeBindings(statement.params, statement.decimals) : statement.params;
+  db.prepare(statement.sql).run(...toSqliteParams(params, context));
+}
+
+export function executeBatchSync(db: SqliteConnection["db"], statements: readonly Statement[], context = "batch"): void {
+  statements.forEach((statement, i) => executeSync(db, statement, `${context}[${i}]`));
+}
+
 /** Execute one statement. */
 export async function execute(statement: Statement, context = "statement"): Promise<void> {
   assertStatementArity(statement, context);
   const db = await sqliteDatabase();
-  const params = statement.decimals?.length ? quantizeBindings(statement.params, statement.decimals) : statement.params;
-  db.prepare(statement.sql).run(...toSqliteParams(params, context));
+  runStatement(db, statement, context);
 }
 
 /** Execute several statements in one transaction; all of them land, or none do. */
@@ -60,10 +75,7 @@ export async function executeBatch(statements: readonly Statement[], context = "
   statements.forEach((s, i) => assertStatementArity(s, `${context}[${i}]`));
   const db = await sqliteDatabase();
   withSqliteTransaction(db, () => {
-    for (const statement of statements) {
-      const params = statement.decimals?.length ? quantizeBindings(statement.params, statement.decimals) : statement.params;
-      db.prepare(statement.sql).run(...toSqliteParams(params, context));
-    }
+    for (const statement of statements) runStatement(db, statement, context);
   });
 }
 
@@ -78,10 +90,7 @@ export async function replaceBatch(
   const db = await sqliteDatabase();
   withSqliteTransaction(db, () => {
     db.prepare(deleteStatement.sql).run(...toSqliteParams(deleteStatement.params, context));
-    for (const statement of insertStatements) {
-      const params = statement.decimals?.length ? quantizeBindings(statement.params, statement.decimals) : statement.params;
-      db.prepare(statement.sql).run(...toSqliteParams(params, context));
-    }
+    for (const statement of insertStatements) runStatement(db, statement, context);
   });
 }
 

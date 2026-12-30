@@ -121,7 +121,7 @@ CLI 的 `--full` 默认选择 `all`。增量同步沿用各标的上次选择的
 
 `sync_stock` 按已解析的标的身份投影 Yahoo 归档，然后独立刷新 Investing。只有 Yahoo 采集、标准投影和 Investing 都成功，才会更新全量同步成功时间。暂停时把返回的 `resumeId` 传给 `sync_yahoo.resume`。从 `get_yahoo_analytics` 直接启动的构建可以在两次调用之间继续运行，恢复时沿用原 `inputId`，并将返回的作业 `id` 作为 `jobId`。已经提交的作业即使移除可选运行环境也能查询原结果。
 
-已有 v6 库先执行 `db:migrate` 应用到 0034。归档未变化时，CLI 可离线重试失败的本地投影。报价、K 线与期权写入按观测时间排序，避免重放旧响应覆盖较新的数据。迁移前的 K 线和期权不推算观测时间。0032 会把 Yahoo 分钟线时间统一为 UTC 秒级格式，使区间查询可读。相同时刻已有标准格式的行时保留该行。
+已有 v6 库先执行 `db:migrate` 应用到 0037。归档未变化时，CLI 可离线重试失败的本地投影。报价、K 线与期权写入按观测时间排序，避免重放旧响应覆盖较新的数据。迁移前的 K 线和期权不推算观测时间。0032 会把 Yahoo 分钟线时间统一为 UTC 秒级格式，使区间查询可读。相同时刻已有标准格式的行时保留该行。
 
 0033 让新建的纯报价任务共享相同版本的冻结字段目录，并省去财报探测计划。历史任务仍可通过各自的 `runId` 查询字段。同步状态和完成记录一起提交。如果本地提交失败，恢复时复用已保存的 Investing 结果。
 
@@ -240,6 +240,47 @@ MCP 调用 `sync_yahoo` 时传入 `{"manifest":{"symbols":["JPM"],"strategy":"fu
 `EQT07` 对应总营收，`EQ2CG` 是补充披露。保留 reported 与 restated 及币种，存在冲突时返回多条并标记 conflict。模板名称或单位冲突时 canonical 留空。期间末日期与抓取时间均不能证明当时已披露。标准化扩展数据保存在独立归档，供 MCP 查询，不自动写入 Alpha。
 
 源码环境的 `npm run canary:yahoo-templates` 可独立验证模板。沿用现有 CI 日程，每日检查模板和 AAPL 核心字段，周日扩至 8 个标的，每月 1 日按月轮换其中一个标的，检查完整候选目录和历史窗口。探测逐个核对模板内的字段映射。月度检查还要求取到早于当前窗口的历史记录，并在有基线时核对每个已知有值的字段。探测只报告结果，不自动改写本地数据库。后续实际同步会建立新的字段快照，同一任务的断点续跑继续使用原有任务队列。
+
+### 独立采集、历史快照和双源对照
+
+迁移 0035 增加 `provider_snapshots` 和盈利周期键。原库已有的盈利行标为 `UNKNOWN`，历史上已被覆盖的值无法靠迁移恢复。重新同步后 `get_earnings` 通过 `period_type` 区分年报和季度预测。0036 清除年度月份占位，将旧 Investing 财报中推断的 USD 改为 UNKNOWN。标准财报查询排除这些未核实记录。0037 将现存的 Investing 财报独立保存到 `investing_statement_history`。后续标准表被覆盖时，仍可按 local_symbol、period_end 和 field_name 审计。升级前已被覆盖的值无法恢复。
+
+升级前的快照缺少采集时的绑定证据，仅供查阅。升级后需重新同步一次，最新快照只允许重放到原标的。删除标的会使绑定失效，即使复用相同 ID 也无法重放。首次注册失败且代码仍空闲时可以离线重试。raw 和 history 保留审计能力。非法数值或无效盈利周期会阻止标准表写入，缺失的盈利字段保留已有值。标准盈利查询隐藏已被同月季度预测替代的 UNKNOWN 记录。离线重放不会刷新 Yahoo 报价时间。
+
+| CLI 子命令 | MCP 工具 | 作用 |
+|---|---|---|
+| provider sync | sync_provider | 单独刷新 Investing，或补采 Yahoo 的一页数据 |
+| provider read | get_provider_data | 离线读取独立存档，默认最新一页 |
+| provider compare | compare_providers | 逐报告期比较 Investing 与可信的 Yahoo 标准投影 |
+| provider details | get_yahoo_details | 从已有 Yahoo V6 运行读取摘要及两套盈利日历 |
+
+命令接受 `--request` JSON，MCP 使用相同对象。四个命令都可追加 `--sqlite <path>`。
+
+```bash
+yahoo-stock-mcp provider read --request '{"dataset":"daily","symbol":"AAPL","view":"series"}'
+yahoo-stock-mcp provider sync --request '{"dataset":"quote","symbol":"AAPL"}'
+yahoo-stock-mcp provider read --request '{"dataset":"quote","symbol":"AAPL","view":"prices"}'
+yahoo-stock-mcp provider sync --request '{"dataset":"snapshot","symbol":"AAPL"}'
+yahoo-stock-mcp provider read --request '{"dataset":"snapshot","symbol":"AAPL","view":"epsForecastHistory","limit":20}'
+yahoo-stock-mcp provider sync --request '{"dataset":"economic_event","from":"2026-11-01","to":"2026-12-01"}'
+yahoo-stock-mcp provider sync --request '{"dataset":"ratings","symbol":"AAPL"}'
+yahoo-stock-mcp provider sync --request '{"dataset":"pressrelease","symbol":"AAPL"}'
+yahoo-stock-mcp provider compare --request '{"symbol":"AAPL","period":"ANNUAL","metric":"revenue","alignment":"monthEnd","prefer":"investing"}'
+yahoo-stock-mcp provider details --request '{"runId":"<runId>","symbol":"AAPL","view":"sp_earnings"}'
+```
+
+- Investing 日线使用 `sync_provider`，传 `dataset=daily`、`symbol` 和 `page={url,text}`。客户端读取英文股票或 ETF 历史页，例如 [AAPL](https://www.investing.com/equities/apple-computer-inc-historical-data)。url 为原页面地址，text 依次保留以 (代码) 结尾的标题、Daily、MM/DD/YYYY - MM/DD/YYYY 范围和完整表格，按行换行，列用竖线或制表符分隔。去掉阅读器附加的行号。服务端不抓取该 URL，需联网获取 GraphQL 报价。已识别的美国交易所按纽约时间核对，只有 15:59:59 至 16:00:00 的报价参与收盘价核对，允许半美分差异，其他场所使用 UTC 日期。different 或 unconfirmed 批次返回 partial，保留 data/raw，series、K 线和指标默认选择最近的合格批次。缺少交易所或交易所冲突会阻止同步。只要有交易日晚于报价所在交易日，整批隔离。no_common_date 只允许更早的历史数据，且仅通过表格结构和数值检查。指标在 asOf 当日缺值时，latest 对应项为 null。页面来源标记为 client_page，无法验证文本的真实性或完整性。
+- `get_provider_data` 传 `dataset=daily` 和代码，默认 data 读一批，series 合并同一 URL、标的和 Investing ID 截至 snapshotId 的批次，每个交易日取最后导入的记录。分页请固定 snapshotId。volumeRounded 表示成交量由 K/M/B 近似换算，缺失成交量和复权收盘价保留 null。数据独立归档，不写入回测库。
+- `get_bars` 可传 `{"symbol":"AAPL","source":"investing","interval":"1wk","limit":4}`。可选 snapshotId 固定归档截止版本。日线额外返回 rowSnapshotId 指明该行来源。周、月线仅聚合日期范围内已有的交易日，count 为实际行数，任一日缺失成交量则该期成交量为 null。显式 yahoo 或 investing 均不回退，省略 source 保持原有行为。
+- `get_indicators` 可传 `{"symbol":"AAPL","source":"investing","basis":"raw","indicators":["SMA(5)"]}`。Investing 仅支持日线，支持固定 snapshotId。默认 adjusted 在输入缺复权价时会报错。指标只反映归档中的观测，可能存在交易日缺口。
+- 实验性直连可用 `sync_provider` 传 `{"dataset":"daily","symbol":"AAPL","from":"2026-01-01","to":"2026-02-01"}`，日期左闭右开，不传 page。GraphQL 核对代码及 Investing ID 后只请求一次 Investing 历史接口。当前实测 HTTP 403，成功解析仅经模拟验证。拒绝时不写库，不自动回退。直连归档标为 investing_rest，未提供复权价，指标使用 raw。与 client_page 分批保存，查询默认取最新批次对应的来源，指定 snapshotId 可固定来源和截止版本。
+- Investing GraphQL 的 `quote` 每次只发一次请求，采集最新价和 52 周高低价。每次执行同步才会新增观测。`prices` 只读本地 quote 记录，按所选 Investing ID 和报价时间倒序返回，同一时刻保留截至 snapshotId 的最后一次修订。用 history 查看全部版本。此功能无法回补历史 OHLCV，也不会写入日 K 表。
+- Investing 的 `snapshot` 可单独登记新标的，也在原有股票同步中自动归档。三表年、季各请求 20 期，分红请求 40 条，年度盈利请求往前 10 年、往后 5 年。上游可能返回更少。归档后在同一事务内写入各标准表，失败时整批回滚。可用 `{"dataset":"snapshot","symbol":"AAPL","replaySnapshotId":12}` 离线重放最新快照，ID 换成实际值。financialQuality 分别返回原始观测数和可投影字段数。独立刷新不代表 Yahoo 全量同步完成。
+- Yahoo 补采按页显式执行，独立于 V6 预算与恢复，普通股票刷新不自动发起。市场日历 `economic_event`、`ipo_info`、`splits` 使用 UTC 日期 from 和排他上界 to，不传 symbol。越界行只保留在 raw，droppedOutOfRange 返回过滤行数。即使当前页为空也应按 nextOffset 续传。日历与 `ratings` 用 nextOffset 续传 offset。新闻 `news`、`pressrelease`、`all` 用 nextCursor 续传 cursor。保留原条件直到续页值为空。每次只保存一个响应，跨页按事件身份或 UUID 核对重复项。
+- `view=history` 列出快照 ID，传 snapshotId 固定读取。Yahoo 补采使用 data。Investing 支持 quote、financials、ratios、dividends、profile、earnings、forecast、holders、epsForecastHistory、institutionalHoldings。通用 raw 返回原始 JSON 文本片段，offset 按 UTF-16 代码单元计算，limit 每单位 512 个代码单元。普通数组按行分页，默认 50，最多 200。用 nextOffset 读取下一段。快照追加保存，应预留磁盘空间。
+- 比较前用 `sync_stock` 或带 standard 输出的 Yahoo 财报任务建立投影。可选 snapshotId、yahooRunId 固定两侧来源。period 支持 ANNUAL、QUARTERLY。metric 支持 revenue、assets、netIncome、grossProfit、operatingIncome、operatingCashFlow、capex。默认 exact 按日期严格对齐。monthEnd 仅在同月双方各有唯一日期、Yahoo 为月末且相差不超过七天时额外配对，保留两边日期并标记 aligned。difference 为 Investing 减 Yahoo 的精确十进制字符串。prefer 默认 yahoo，仅选择本次结果，缺值时回退；币种不兼容时不选择。当前 Investing 查询未提供财报币种，标记 UNKNOWN。未知币种及冲突值保留在归档中，不参与选值。financials 视图提供 flags，原始观测可通过 raw 查阅。monthEnd 仅使用可信 Yahoo 日期配对。口径、修订和日期仍需核对，所有对比均不保证历史时点可知性。
+- 使用 `sync_yahoo` 清单 `{"symbols":["AAPL"],"datasets":["summary","calendar"],"includeDiscovery":false}` 后，details 指定原始 Yahoo 代码和 runId，读取 sp_earnings、earnings、filings、officers、insiders、gaap、nonGaap、gaapTrend、nonGaapTrend、holdings、weights、actions、indexTrend 或 brokerages。两套日历分别返回 latestActual，present=false 表示没有找到对应数组。filings 是文件索引。
+
 
 ## 命令参考
 
