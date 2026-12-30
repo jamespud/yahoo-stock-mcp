@@ -1,4 +1,6 @@
 // Live provider contract canary. Intentionally uses real upstream network calls and no database.
+import { buildCatalogTasks } from "../src/providers/yahoo-catalog.js";
+import { YahooCaptureTransport } from "../src/providers/yahoo-transport.js";
 import { fetchInvestingSnapshot, isInvestingAvailabilityError } from "../src/providers/investing.js";
 import { fetchYahooOptionChain, yahooNum } from "../src/providers/yahoo.js";
 import { httpJson } from "../src/providers/http.js";
@@ -180,6 +182,23 @@ for (const symbol of [SYMBOL, "0700.HK"]) {
   }
 }
 
+// Check the live AAPL series, not just the existence of calendar rows.
+await check("yahoo.sp_earnings", async () => {
+  const task = buildCatalogTasks({symbols:[SYMBOL],datasets:["calendar"]})
+    .find(t => t.variant === "sp_earnings:0");
+  requireContract(task, "missing current earnings calendar task");
+  const capture = await new YahooCaptureTransport().capture(task);
+  requireContract(capture.status === 200 && !capture.error, "calendar HTTP " + capture.status);
+  const doc = JSON.parse(capture.bodyText).finance?.result?.[0]?.documents?.[0];
+  const index = (field:string) => doc.columns.findIndex((c:any) => c.id === field);
+  const dates = doc.rows.filter((r:any[]) => r[index("ticker")] === SYMBOL && r[index("epsactual")] != null)
+    .map((r:any[]) => Date.parse(r[index("startdatetime")])).filter(Number.isFinite);
+  const latest = Math.max(...dates);
+  const age = (Date.now() - latest) / 86400000;
+  requireContract(age >= -1 && age <= 150, "no recent AAPL earnings actual within 150 days");
+  return "latestActual=" + new Date(latest).toISOString().slice(0,10);
+});
+
 await check("yahoo.options", async () => {
   const chain = await fetchYahooOptionChain(SYMBOL);
   requireContract(chain.expirations.length > 0, "options chain returned no expirations");
@@ -222,10 +241,13 @@ async function checkInvestingSnapshot(): Promise<void> {
     requireContract(snapshot.financials.length > 0, "snapshot returned no financial statements");
     requireContract(snapshot.ratios.length > 0, "snapshot returned no ratios");
 
-    const statements = new Set(snapshot.financials.map((field) => field.statementType));
-    requireContract(statements.has("INCOME"), "no INCOME statement rows returned");
-    requireContract(statements.has("BALANCE"), "no BALANCE statement rows returned");
-    requireContract(statements.has("CASHFLOW"), "no CASHFLOW statement rows returned");
+    for (const statement of ["INCOME","BALANCE","CASHFLOW"]) {
+      for (const period of ["ANNUAL","QUARTERLY"]) {
+        const dates = new Set(snapshot.financials.filter(f => f.statementType === statement &&
+          f.periodType === period && Number.isFinite(f.value)).map(f => f.periodEnd));
+        requireContract(dates.size >= 12, "short AAPL " + period + " " + statement + " history");
+      }
+    }
     requireContract(
       snapshot.financials.every((field) => field.value == null || Number.isFinite(field.value)),
       "one or more statement rows have a non-finite value"

@@ -13,7 +13,7 @@ import {
   YAHOO_SUMMARY_ALL_MODULES,
 } from "./yahoo-financial-catalog.js";
 
-export const CATALOG_VERSION = "2026-12-24.v5";
+export const CATALOG_VERSION = "2026-12-30.v6";
 
 export const YAHOO_CHART_INTERVALS = [
   "1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h", "1d", "5d", "1wk", "1mo", "3mo",
@@ -65,7 +65,7 @@ export const YAHOO_CATALOG: readonly CatalogEntry[] = [
   { id: "market", family: "market", description: "market summary, time, trending", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["region"], readOnly: true },
   { id: "taxonomy", family: "taxonomy", description: "sector and industry tree", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["id"], readOnly: true },
   { id: "screener", family: "screener", description: "predefined and custom screened universes", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["region"], readOnly: true },
-  { id: "calendar", family: "calendar", description: "visualization earnings calendar", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol|region"], readOnly: true },
+  { id: "calendar", family: "calendar", description: "visualization earnings calendar (sp_earnings and legacy earnings)", hosts: ["query1.finance.yahoo.com"], requiredVariables: ["symbol|region"], readOnly: true },
   { id: "extensions", family: "extensions", description: "public extension probes such as download and legacy endpoints", hosts: ["query1.finance.yahoo.com", "finance.yahoo.com"], requiredVariables: ["symbol"], readOnly: true },
   { id: "discovery", family: "discovery", description: "official pages/scripts plus same-origin read-only response links", hosts: ["finance.yahoo.com", "s.yimg.com", "query1.finance.yahoo.com", "query2.finance.yahoo.com"], requiredVariables: ["manifest"], readOnly: true },
 ];
@@ -254,15 +254,16 @@ function symbolTasks(symbol: string, manifest: Manifest, nowMs: number, marketOv
     dataset: "insights", scopeKey: scope, variant: "company",
     request: queryHost("/ws/insights/v1/finance/insights", { symbol, lang, region }),
   }));
-  out.push(makeTask({
-    dataset: "calendar", scopeKey: scope, variant: "earnings:0",
+  // The legacy feed has longer history on some tickers but can stop updating.
+  for (const entityIdType of ["sp_earnings", "earnings"]) out.push(makeTask({
+    dataset: "calendar", scopeKey: scope, variant: entityIdType + ":0",
     request: queryHost("/v1/finance/visualization", { lang, region }, "POST", {
       size: 50,
       offset: 0,
       sortField: "startdatetime",
       sortType: "DESC",
-      entityIdType: "earnings",
-      includeFields: ["ticker", "companyshortname", "startdatetime", "epsestimate", "epsactual", "epssurprisepct"],
+      entityIdType,
+      includeFields: ["ticker", "companyshortname", "startdatetime", "epsestimate", "epsactual", "epssurprisepct", "eventname", "startdatetimetype", "intradaymarketcap"],
       query: { operator: "eq", operands: ["ticker", symbol] },
     }),
   }));

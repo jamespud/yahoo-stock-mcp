@@ -20,7 +20,7 @@ async function sandbox(t: TestContext) {
 }
 
 const investing = async () => ({
-  status: 200, text: JSON.stringify({ data: { investingAsset: { ticker: "AAPL", investingID: 1 } } }),
+  status: 200, text: JSON.stringify({ data: { investingAsset: { ticker: "AAPL", marketData:{latestPrice:{value:42}}, investingID: 1 } } }),
 });
 const rejected = { capture: async () => { throw new Error("yahoo: no cookie"); } } as any;
 function quoteRefresh(db: Awaited<ReturnType<typeof sqliteDatabase>>, transport: typeof quote, handler = investing) {
@@ -248,7 +248,7 @@ test("cached primary Investing profile survives resumed Yahoo success", async t 
   config.primaryProvider = "investing";
   t.after(() => { config.primaryProvider = previous; });
   const first = await quoteRefresh(db, rejected, async () => ({ status: 200, text: JSON.stringify({
-    data: { investingAsset: { ticker: "AAPL", investingID: 1, name: "Investing Apple", exchange: "NMS" } },
+    data: { investingAsset: { ticker: "AAPL", marketData:{latestPrice:{value:42}}, investingID: 1, name: "Investing Apple", exchange: "NMS" } },
   }) }));
   assert.equal(first.investing.status, "success");
   const result = await runWithInvestingRequestHandler(async () => ({ status: 403, text: "offline" }),

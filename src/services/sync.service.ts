@@ -1,19 +1,25 @@
 import { config } from "../config.js";
 // Reads and writes both go through the unified backend: the SQLite path performs no MySQL I/O.
-import { query, sqliteDatabase, sqlitePath } from "../storage/sqlite.js";
-import { execute, executeBatch, upsertUpdates } from "../storage/write.js";
-import { priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
-import { fetchInvestingSnapshot, type InvestingSnapshot } from "../providers/investing.js";
+import { query, sqliteDatabase, sqlitePath, withSqliteTransaction } from "../storage/sqlite.js";
+import type { SqliteConnection } from "../storage/database.js";
+import { assertProviderIdentity } from "../storage/provider-identity.js";
+import { trustedInvestingFinancials } from "../providers/investing-quality.js";
+import { executeSync, executeBatchSync, executeBatch, upsertUpdates, type Statement } from "../storage/write.js";
+import { financialReplacement, priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
+import { archiveSnapshot } from "../storage/provider-snapshots.js";
+import { fetchInvestingSnapshot, type InvestingEvidence, type InvestingSnapshot } from "../providers/investing.js";
 import { type Provider } from "../providers/priority.js";
 import { canonicalizeRatioValue } from "../providers/ratios.js";
 import type { AnalystForecast, CompanyEvent, Dividend, FinancialField, RatioValue } from "../providers/types.js";
 
-interface InstrumentRow {
+type Db = SqliteConnection["db"];
+
+type InstrumentRow = {
   id: number;
   symbol: string;
   yahoo_symbol: string | null;
   investing_id: number | null;
-}
+};
 
 export type IntradayInterval = "1m" | "5m" | "15m" | "30m" | "60m";
 
@@ -99,11 +105,12 @@ export function recordStockOutcome(
     .run(instrumentId, fullSuccess, fullSuccess, Number(!full), warnings.length, warnings.at(-1) ?? null);
 }
 
-async function applyInvestingProfile(
+function applyInvestingProfile(
+  db: Db,
   instrumentId: number,
   { identity, profile }: InvestingSnapshot,
   primary: Provider
-): Promise<void> {
+): void {
   // Resolve provider priority against the current row in the write itself.
   const fields = {
     name: identity.name, exchange: identity.exchange, sector: profile.sector,
@@ -114,7 +121,7 @@ async function applyInvestingProfile(
   const updates = Object.keys(fields).map(column =>
     primary === "investing" ? `${column}=COALESCE(?,${column})` : `${column}=COALESCE(${column},?)`
   );
-  await execute({
+  executeSync(db, {
     sql: `UPDATE instruments SET investing_id=COALESCE(?,investing_id), ${updates.join(", ")},
             updated_at=CURRENT_TIMESTAMP WHERE id=?`,
     params: [identity.investingId, ...Object.values(fields).map(value => value ?? null), instrumentId],
@@ -131,13 +138,24 @@ export async function saveFinancials(
   fields: FinancialField[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  const statements = financialsStatements(instrumentId, fields, primary);
+  for (let i = 0; i < statements.length; i += 500) {
+    await executeBatch(statements.slice(i, i + 500), "financial_statements");
+  }
+}
+
+function financialsStatements(
+  instrumentId: number,
+  fields: FinancialField[],
+  primary: Provider = config.primaryProvider
+): Statement[] {
   requireInvesting(fields);
   const observed = fields.filter((f) => f.value != null);
-  if (observed.length === 0) return;
-  const keep = priorityReplaceClause(primary, "financial_statements", ["value", "currency", "value_basis", "yahoo_version_id"]);
+  if (observed.length === 0) return [];
+  const keep = financialReplacement(primary);
   const stmtColumns =
     "instrument_id, statement_type, period_type, period_end, field_name, value, currency, source, value_basis";
-  const stmts = observed.map((f) => ({
+  return observed.map((f) => ({
     sql:
       `INSERT INTO financial_statements (${stmtColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)` +
       ` ON CONFLICT (instrument_id, statement_type, period_type, period_end, field_name)` +
@@ -149,7 +167,6 @@ export async function saveFinancials(
     ],
     decimals: [{ index: 5, column: "financial_statements.value" }],
   }));
-  for (let i = 0; i < stmts.length; i += 500) await executeBatch(stmts.slice(i, i + 500), "financial_statements");
 }
 
 export async function saveRatios(
@@ -157,20 +174,27 @@ export async function saveRatios(
   ratios: RatioValue[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  await executeBatch(ratiosStatements(instrumentId, ratios, primary), "ratios");
+}
+
+function ratiosStatements(
+  instrumentId: number,
+  ratios: RatioValue[],
+  primary: Provider = config.primaryProvider
+): Statement[] {
   requireInvesting(ratios);
   const observed = ratios
     .map(canonicalizeRatioValue)
     .filter((r) => r.value != null);
-  if (observed.length === 0) return;
+  if (observed.length === 0) return [];
   const keep = priorityReplaceClause(primary, "ratios", ["value"]);
-  const stmts = observed.map((r) => ({
+  return observed.map((r) => ({
     sql:
       `INSERT INTO ratios (instrument_id, metric, as_of, value, source) VALUES (?, ?, ?, ?, ?)` +
       ` ON CONFLICT (instrument_id, metric, as_of) DO UPDATE SET ${keep.sql}`,
     params: [instrumentId, r.metric, r.asOf, r.value, r.source, ...keep.params],
     decimals: [{ index: 3, column: "ratios.value" }],
   }));
-  await executeBatch(stmts, "ratios");
 }
 
 function forecastNumber(value: unknown): number | null {
@@ -199,15 +223,18 @@ export async function saveAnalystForecast(
   instrumentId: number,
   forecast: AnalystForecast
 ): Promise<boolean> {
+  return writeAnalystForecast(await sqliteDatabase(), instrumentId, forecast);
+}
+
+function writeAnalystForecast(db: Db, instrumentId: number, forecast: AnalystForecast): boolean {
   requireInvesting([forecast]);
-  const [latest] = await query<any[]>(
+  const latest = db.prepare(
     `SELECT consensus, n_buy, n_hold, n_sell, n_estimates, target_high, target_low, target_mean
      FROM analyst_forecasts
      WHERE instrument_id = ? AND source = ?
      ORDER BY as_of DESC
-     LIMIT 1`,
-    [instrumentId, forecast.source]
-  );
+     LIMIT 1`
+  ).get(instrumentId, forecast.source);
 
   if (latest && sameAnalystForecast(latest, forecast)) return false;
 
@@ -223,7 +250,7 @@ export async function saveAnalystForecast(
   ]);
   const forecastColumns =
     "instrument_id, as_of, consensus, n_buy, n_hold, n_sell, n_estimates, target_high, target_low, target_mean, source";
-  await execute(
+  executeSync(db,
     {
       sql:
         `INSERT INTO analyst_forecasts (${forecastColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` +
@@ -234,15 +261,15 @@ export async function saveAnalystForecast(
         { index: 9, column: "analyst_forecasts.target_mean" },
       ],
       params: [
-      instrumentId,
-      forecast.asOf,
-      forecast.consensus,
-      forecast.nBuy,
-      forecast.nHold,
-      forecast.nSell,
-      forecast.nEstimates,
-      forecast.targetHigh,
-      forecast.targetLow,
+        instrumentId,
+        forecast.asOf,
+        forecast.consensus,
+        forecast.nBuy,
+        forecast.nHold,
+        forecast.nSell,
+        forecast.nEstimates,
+        forecast.targetHigh,
+        forecast.targetLow,
         forecast.targetMean,
         forecast.source,
       ],
@@ -257,11 +284,19 @@ export async function saveDividends(
   dividends: Dividend[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  await executeBatch(dividendsStatements(instrumentId, dividends, primary), "dividends");
+}
+
+function dividendsStatements(
+  instrumentId: number,
+  dividends: Dividend[],
+  primary: Provider = config.primaryProvider
+): Statement[] {
   requireInvesting(dividends);
-  if (dividends.length === 0) return;
+  if (dividends.length === 0) return [];
   const mergeColumns = ["amount", "pay_date", "ttm_dividend", "yield_pct"];
   const keep = priorityMergeClause(primary, "dividends", mergeColumns);
-  const stmts = dividends.map((d) => ({
+  return dividends.map((d) => ({
     sql:
       `INSERT INTO dividends (instrument_id, ex_date, amount, pay_date, ttm_dividend, yield_pct, source)` +
       ` VALUES (?, ?, ?, ?, ?, ?, ?)` +
@@ -273,7 +308,6 @@ export async function saveDividends(
       { index: 5, column: "dividends.yield_pct" },
     ],
   }));
-  await executeBatch(stmts, "dividends");
 }
 
 export async function saveCompanyEvents(
@@ -281,34 +315,41 @@ export async function saveCompanyEvents(
   events: CompanyEvent[],
   primary: Provider = config.primaryProvider
 ): Promise<void> {
+  await executeBatch(companyEventsStatements(instrumentId, events, primary), "company_events");
+}
+
+function companyEventsStatements(
+  instrumentId: number,
+  events: CompanyEvent[],
+  primary: Provider = config.primaryProvider
+): Statement[] {
   requireInvesting(events);
-  if (events.length === 0) return;
+  if (events.length === 0) return [];
   const mergeColumns = ["event_date", "details"];
   const keep = priorityMergeClause(primary, "company_events", mergeColumns);
   const eventCols = "instrument_id, event_type, event_date, details, source";
-  const stmts = events.map((e) => ({
+  return events.map((e) => ({
     sql:
       `INSERT INTO company_events (${eventCols}) VALUES (?, ?, ?, ?, ?)` +
       ` ON CONFLICT (instrument_id, event_type) DO UPDATE SET ${keep.sql}`,
     params: [instrumentId, e.eventType, e.eventDate, e.details, e.source, ...keep.params],
   }));
-  await executeBatch(stmts, "company_events");
 }
 
-async function syncInvestingCalendar(instrument: InstrumentRow, nextEarningsDate: string | null): Promise<void> {
+function syncInvestingCalendar(db: Db, instrument: InstrumentRow, nextEarningsDate: string | null): void {
   if (!nextEarningsDate) return;
-  await saveCompanyEvents(instrument.id, [{
+  executeBatchSync(db, companyEventsStatements(instrument.id, [{
     eventType: "EARNINGS",
     eventDate: nextEarningsDate,
     details: null,
     source: "investing",
-  }]);
+  }]), "company_events");
 }
 
 // Race only the read. A late HTTP response cannot enter the persistence path,
 // and the caller can release its run lease before returning a paused result.
-async function investingSnapshot(symbol: string, signal?: AbortSignal) {
-  if (!signal) return fetchInvestingSnapshot(symbol);
+async function investingSnapshot(symbol: string, evidence: InvestingEvidence, signal?: AbortSignal) {
+  if (!signal) return fetchInvestingSnapshot(symbol, evidence);
   signal.throwIfAborted();
   let interrupt!: () => void;
   const stop = new Promise<null>(resolve => {
@@ -316,138 +357,176 @@ async function investingSnapshot(symbol: string, signal?: AbortSignal) {
     signal.addEventListener("abort", interrupt, { once: true });
   });
   try {
-    return await Promise.race([fetchInvestingSnapshot(symbol), stop]);
+    return await Promise.race([fetchInvestingSnapshot(symbol, evidence), stop]);
   } finally {
     signal.removeEventListener("abort", interrupt);
   }
 }
 
-export async function syncInvesting(
-  symbol: string, opts: { signal?: AbortSignal } = {}
-) {
-  const [instrument] = await query<InstrumentRow[]>(
-    "SELECT id,symbol,yahoo_symbol,investing_id FROM instruments WHERE symbol=?", [symbol]
+function writeInvestingSnapshot(db: Db, instrument: InstrumentRow, snapshot: InvestingSnapshot, today: string) {
+  const trusted = trustedInvestingFinancials(snapshot.financials);
+  executeBatchSync(db, financialsStatements(instrument.id, trusted), "financial_statements");
+  executeBatchSync(db, ratiosStatements(instrument.id, snapshot.ratios), "ratios");
+  executeBatchSync(db, dividendsStatements(instrument.id, snapshot.dividends), "dividends");
+  const summaryKeep = priorityReplaceClause(config.primaryProvider, "dividends_summary", [
+    "dividend_yield", "payout_ratio", "annualized_payout", "five_year_growth", "next_dividend_date",
+  ]);
+  executeSync(db,
+    {
+      sql:
+        `INSERT INTO dividends_summary (instrument_id, dividend_yield, payout_ratio, annualized_payout, five_year_growth, next_dividend_date, source)` +
+        ` VALUES (?, ?, ?, ?, ?, ?, 'investing')` +
+        ` ON CONFLICT (instrument_id) DO UPDATE SET ${summaryKeep.sql}`,
+      decimals: [
+        { index: 1, column: "dividends_summary.dividend_yield" },
+        { index: 2, column: "dividends_summary.payout_ratio" },
+        { index: 3, column: "dividends_summary.annualized_payout" },
+        { index: 4, column: "dividends_summary.five_year_growth" },
+      ],
+      params: [
+        instrument.id,
+        snapshot.dividendSummary.yield,
+        snapshot.dividendSummary.payoutRatio,
+        snapshot.dividendSummary.annualizedPayout,
+        snapshot.dividendSummary.fiveYearGrowth,
+        snapshot.dividendSummary.nextDividendDate,
+        ...summaryKeep.params,
+      ],
+    },
+    "dividends_summary"
   );
-  if (!instrument) throw new Error("missing projected instrument: " + symbol);
-  const today = new Date().toISOString().slice(0, 10);
-  const warnings: string[] = [];
-  const components: Record<string, SyncComponentResult> = {
-    investingSnapshot: {status: "skipped"},
-    profile: {status: "skipped"},
-  };
-  const failed = (component: string, err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
-    components[component] = { status: "failed", error: message };
-    warnings.push(`${component}: ${message}`);
-    console.warn(`[${symbol}] ${component} failed: ${message}`);
-  };
 
-  const snapshot = await investingSnapshot(instrument.yahoo_symbol ?? symbol, opts.signal)
-    .catch((e) => {
-      failed("investingSnapshot", e);
-      return null;
+  if (snapshot.forecast) {
+    writeAnalystForecast(db, instrument.id, snapshot.forecast);
+  }
+
+  const holderUpd = upsertUpdates(["shares_held", "percent_of_shares", "total_value"]);
+  const holderCols = "instrument_id, holding_date, owner_name, shares_held, percent_of_shares, percent_of_portfolio, shares_changed, total_value, source";
+  const holderStmts = snapshot.holders.map((h) => ({
+    sql: `INSERT INTO holders (${holderCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${holderUpd}`,
+    params: [instrument.id, h.holdingDate, h.ownerName, h.sharesHeld, h.percentOfShares, h.percentOfPortfolio, h.sharesChanged, h.totalValue],
+    decimals: [
+      { index: 3, column: "holders.shares_held" },
+      { index: 4, column: "holders.percent_of_shares" },
+      { index: 5, column: "holders.percent_of_portfolio" },
+      { index: 6, column: "holders.shares_changed" },
+      { index: 7, column: "holders.total_value" },
+    ],
+  }));
+  if (holderStmts.length) executeBatchSync(db, holderStmts, "holders");
+
+  if (snapshot.institutionalHoldings.percent != null) {
+    executeBatchSync(db, ratiosStatements(instrument.id, [{
+      metric: "institutional_holdings_pct",
+      value: snapshot.institutionalHoldings.percent,
+      asOf: today,
+      source: "investing",
+    }]), "ratios");
+  }
+
+  const earnUpd = upsertUpdates(["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]);
+  const earnCols =
+    "instrument_id, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source, period_type";
+  const earnStmts = snapshot.earnings.map((e) => ({
+    sql: `INSERT INTO earnings (${earnCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing', ?) ON CONFLICT DO UPDATE SET ${earnUpd}`,
+    params: [instrument.id, e.reportYear, e.periodType === "ANNUAL" ? null : e.reportMonth, e.reportDate, e.epsActual, e.epsForecast, e.revenueActual, e.revenueForecast, e.periodType],
+    decimals: [
+      { index: 4, column: "earnings.eps_actual" },
+      { index: 5, column: "earnings.eps_forecast" },
+      { index: 6, column: "earnings.revenue_actual" },
+      { index: 7, column: "earnings.revenue_forecast" },
+    ],
+  }));
+  if (earnStmts.length) executeBatchSync(db, earnStmts, "earnings");
+
+  // forward calendar: next earnings date from investing
+  syncInvestingCalendar(db, instrument, snapshot.nextEarningsDate);
+  applyInvestingProfile(db, instrument.id, snapshot, config.primaryProvider);
+  return { observations: snapshot.financials.length, eligible: trusted.length };
+}
+
+function lookupInstrument(db: Db, symbol: string) {
+  return db.prepare("SELECT id,symbol,yahoo_symbol,investing_id FROM instruments WHERE symbol=?")
+    .get(symbol) as InstrumentRow | undefined;
+}
+
+function checkIdentity(db: Db, symbol: string, ticker: string, { identity }: InvestingSnapshot) {
+  const normalize = (value: string) => value.toUpperCase().replaceAll("-", ".");
+  if (!identity.ticker || normalize(identity.ticker) !== normalize(ticker) ||
+      !Number.isSafeInteger(identity.investingId) || identity.investingId <= 0)
+    throw new Error("Investing snapshot identity mismatch for " + symbol);
+  assertProviderIdentity(db, symbol, ticker, identity.investingId);
+}
+
+// Read the same durable input for initial projection and recovery. Hold the write
+// lock from the newest-version check through registration and every standard write.
+function projectInvestingSnapshot(db: Db, symbol: string, snapshotId: number) {
+  return withSqliteTransaction(db, () => {
+    const row = db.prepare(`SELECT id, observed_at, request_json, normalized_json FROM provider_snapshots
+      WHERE provider='investing' AND dataset='snapshot' AND scope=?
+      ORDER BY observed_at DESC, id DESC LIMIT 1`).get(symbol);
+    if (!row || row.id !== snapshotId) throw new Error("Only the newest Investing snapshot can be replayed for " + symbol);
+    const request = JSON.parse(String(row.request_json));
+    const snapshot: InvestingSnapshot = JSON.parse(String(row.normalized_json));
+    if (request.currencyPolicy !== "reported-only") {
+      for (const field of snapshot.financials) field.currency = "UNKNOWN";
+    }
+    checkIdentity(db, symbol, request.symbol, snapshot);
+    let current = lookupInstrument(db, symbol);
+    if (!current && request.register === true) {
+      db.prepare("INSERT INTO instruments(symbol) VALUES (?)").run(symbol);
+      current = lookupInstrument(db, symbol);
+      assertProviderIdentity(db, symbol, request.symbol, snapshot.identity.investingId);
+    }
+    if (!current || (request.instrumentId != null && current.id !== request.instrumentId))
+      throw new Error("Investing instrument ID changed for " + symbol);
+    const financialQuality = writeInvestingSnapshot(db, current, snapshot, new Date(Number(row.observed_at)).toISOString().slice(0, 10));
+    return {
+      symbol, snapshotId, financialQuality, status: "success" as const,
+      components: { investingSnapshot: { status: "ok" }, profile: { status: "ok" } } satisfies Record<string, SyncComponentResult>,
+      warnings: [] as string[],
+    };
+  });
+}
+
+export async function replayInvestingSnapshot(symbol: string, snapshotId: number) {
+  return projectInvestingSnapshot(await sqliteDatabase(), symbol, snapshotId);
+}
+
+export async function syncInvesting(
+  symbol: string, opts: { signal?: AbortSignal; register?: boolean } = {}
+) {
+  const db = await sqliteDatabase();
+  const previous = lookupInstrument(db, symbol);
+  const ticker = previous?.yahoo_symbol || symbol;
+  if (!previous && !opts.register) throw new Error("missing projected instrument: " + symbol);
+  let snapshotId: number | undefined;
+  try {
+    assertProviderIdentity(db, symbol, ticker);
+    const evidence: InvestingEvidence = { queries: [], responses: [] };
+    const snapshot = await investingSnapshot(ticker, evidence, opts.signal);
+    opts.signal?.throwIfAborted();
+    if (!snapshot) throw new Error("Missing Investing snapshot for " + symbol);
+    snapshotId = withSqliteTransaction(db, () => {
+      checkIdentity(db, symbol, ticker, snapshot);
+      const current = lookupInstrument(db, symbol);
+      if (previous && previous.id !== current?.id) throw new Error("Investing instrument ID changed for " + symbol);
+      return archiveSnapshot(db, "investing", "snapshot", symbol, {
+        symbol: ticker, queries: evidence.queries, currencyPolicy: "reported-only",
+        instrumentId: current?.id, register: !current && opts.register === true,
+      }, "[" + evidence.responses.join(",") + "]", snapshot);
     });
-  opts.signal?.throwIfAborted();
-  if (snapshot) {
-    try {
-      await saveFinancials(instrument.id, snapshot.financials);
-      await saveRatios(instrument.id, snapshot.ratios);
-      await saveDividends(instrument.id, snapshot.dividends);
-      const summaryKeep = priorityReplaceClause(config.primaryProvider, "dividends_summary", [
-        "dividend_yield", "payout_ratio", "annualized_payout", "five_year_growth", "next_dividend_date",
-      ]);
-      await execute(
-        {
-          sql:
-            `INSERT INTO dividends_summary (instrument_id, dividend_yield, payout_ratio, annualized_payout, five_year_growth, next_dividend_date, source)` +
-            ` VALUES (?, ?, ?, ?, ?, ?, 'investing')` +
-            ` ON CONFLICT (instrument_id) DO UPDATE SET ${summaryKeep.sql}`,
-          decimals: [
-            { index: 1, column: "dividends_summary.dividend_yield" },
-            { index: 2, column: "dividends_summary.payout_ratio" },
-            { index: 3, column: "dividends_summary.annualized_payout" },
-            { index: 4, column: "dividends_summary.five_year_growth" },
-          ],
-          params: [
-          instrument.id,
-          snapshot.dividendSummary.yield,
-          snapshot.dividendSummary.payoutRatio,
-          snapshot.dividendSummary.annualizedPayout,
-          snapshot.dividendSummary.fiveYearGrowth,
-            snapshot.dividendSummary.nextDividendDate,
-            ...summaryKeep.params,
-          ],
-        },
-        "dividends_summary"
-      );
-
-      if (snapshot.forecast) {
-        await saveAnalystForecast(instrument.id, snapshot.forecast);
-      }
-
-      const holderUpd = upsertUpdates(["shares_held", "percent_of_shares", "total_value"]);
-      const holderCols = "instrument_id, holding_date, owner_name, shares_held, percent_of_shares, percent_of_portfolio, shares_changed, total_value, source";
-      const holderStmts2 = snapshot.holders.map((h) => ({
-        sql: `INSERT INTO holders (${holderCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, holding_date, owner_name, source) DO UPDATE SET ${holderUpd}`,
-        params: [instrument.id, h.holdingDate, h.ownerName, h.sharesHeld, h.percentOfShares, h.percentOfPortfolio, h.sharesChanged, h.totalValue],
-        decimals: [
-          { index: 3, column: "holders.shares_held" },
-          { index: 4, column: "holders.percent_of_shares" },
-          { index: 5, column: "holders.percent_of_portfolio" },
-          { index: 6, column: "holders.shares_changed" },
-          { index: 7, column: "holders.total_value" },
-        ],
-      }));
-      if (holderStmts2.length) await executeBatch(holderStmts2, "holders");
-
-      if (snapshot.institutionalHoldings.percent != null) {
-        await saveRatios(instrument.id, [{
-          metric: "institutional_holdings_pct",
-          value: snapshot.institutionalHoldings.percent,
-          asOf: today,
-          source: "investing",
-        }]);
-      }
-
-      const earnUpd = upsertUpdates(["eps_actual", "eps_forecast", "revenue_actual", "revenue_forecast"]);
-      const earnCols =
-        "instrument_id, report_year, report_month, report_date, eps_actual, eps_forecast, revenue_actual, revenue_forecast, source";
-      const earnStmts = snapshot.earnings.map((e) => ({
-        sql: `INSERT INTO earnings (${earnCols}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'investing') ON CONFLICT (instrument_id, report_year, report_month, source) DO UPDATE SET ${earnUpd}`,
-        params: [instrument.id, e.reportYear, e.reportMonth, e.reportDate, e.epsActual, e.epsForecast, e.revenueActual, e.revenueForecast],
-        decimals: [
-          { index: 4, column: "earnings.eps_actual" },
-          { index: 5, column: "earnings.eps_forecast" },
-          { index: 6, column: "earnings.revenue_actual" },
-          { index: 7, column: "earnings.revenue_forecast" },
-        ],
-      }));
-      if (earnStmts.length) await executeBatch(earnStmts, "earnings");
-
-      // forward calendar: next earnings date from investing
-      await syncInvestingCalendar(instrument, snapshot.nextEarningsDate);
-      components.investingSnapshot = { status: "ok" };
-    } catch (e) {
-      failed("investingSnapshot", e);
-    }
+    return projectInvestingSnapshot(db, symbol, snapshotId);
+  } catch (error) {
+    opts.signal?.throwIfAborted();
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[${symbol}] investingSnapshot failed: ${message}`);
+    const components: Record<string, SyncComponentResult> = {
+      investingSnapshot: { status: "failed", error: message },
+      profile: snapshotId == null ? { status: "skipped" } : { status: "failed", error: message },
+    };
+    return { symbol, snapshotId, status: summarizeSyncStatus(components), components, warnings: [`investingSnapshot: ${message}`] };
   }
-
-  if (snapshot) {
-    try {
-      await applyInvestingProfile(instrument.id, snapshot, config.primaryProvider);
-      components.profile = { status: "ok" };
-    } catch (e) {
-      failed("profile", e);
-    }
-  }
-
-  const status = summarizeSyncStatus(components);
-  return {
-    symbol,
-    status,
-    components,
-    warnings,
-  };
 }
 
 export interface BatchSyncItemResult {

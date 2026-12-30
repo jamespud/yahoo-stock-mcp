@@ -510,3 +510,21 @@ export function integerOut(value: number | bigint | null | undefined): IntegerOu
   if (value <= asNumber && value >= -asNumber) return Number(value);
   return value.toString();
 }
+
+/** Exact subtraction of two provider decimal tokens, including scientific notation. */
+export function decimalDifference(left: string, right: string): string {
+  function parse(text: string) {
+    const parts = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+    if (!parts) throw Error("Invalid comparison decimal");
+    const [, sign, whole, fraction = "", exponent = "0"] = parts;
+    const scale = fraction.length - Number(exponent);
+    if (Math.abs(scale) > 10000 || text.length > 10000) throw Error("Comparison decimal out of bounds");
+    return { units: BigInt(sign + whole + fraction), scale };
+  }
+  const a = parse(left), b = parse(right);
+  const scale = Math.max(a.scale, b.scale, 0);
+  const delta = a.units * 10n ** BigInt(scale - a.scale) - b.units * 10n ** BigInt(scale - b.scale);
+  const digits = (delta < 0n ? -delta : delta).toString().padStart(scale + 1, "0");
+  const fraction = scale ? digits.slice(-scale).replace(/0+$/, "") : "";
+  return (delta < 0n ? "-" : "") + digits.slice(0, digits.length - scale) + (fraction ? "." + fraction : "");
+}

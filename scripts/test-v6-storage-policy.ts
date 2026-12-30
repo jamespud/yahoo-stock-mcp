@@ -358,3 +358,24 @@ test("unchanged rows cannot hide changed column defaults or generated expression
     db.close();
   }
 });
+
+test("provider upgrade verifies expected currency and period changes without masking changed values", async t => {
+  const { source, db, conn, args } = fixture(t);
+  conn.db.exec(`INSERT INTO earnings(instrument_id,report_year,report_month) VALUES (1,2025,12);
+    INSERT INTO financial_statements(instrument_id,statement_type,period_type,period_end,field_name,value)
+    VALUES(1,'INCOME','ANNUAL','2025-12-31','profit','123')`);
+  conn.close();
+  const result = await verifyV6([...split, ...args]);
+  assert.equal(result.exitCode, 0, result.gaps.join("\n"));
+  const target = new DatabaseSync(db);
+  try {
+    target.prepare("ATTACH DATABASE ? AS original").run(source);
+    target.exec("UPDATE earnings SET period_type='QUARTERLY'; UPDATE financial_statements SET value='124'");
+    const { fidelity } = storageChecks(target, 2, { archive: "complete", objects: 1, objectBytes: 0, leaves: 2 }, []);
+    assert.equal(fidelity.business.status, "failed");
+    assert.match(fidelity.business.reason, /earnings/);
+    assert.match(fidelity.business.reason, /financial_statements/);
+  } finally {
+    target.close();
+  }
+});

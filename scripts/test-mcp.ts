@@ -35,6 +35,7 @@ setup.db.exec(`
 setup.close();
 
 const EXPECTED_TOOLS = [
+  "get_yahoo_details", "sync_provider", "get_provider_data", "compare_providers",
   "search_symbol", "get_quote", "get_bars", "get_profile", "get_financials", "get_ratios",
   "get_dividends", "get_analyst_forecast", "get_earnings", "get_holders", "get_news",
   "get_options", "get_company_events", "get_insider_transactions", "get_analyst_actions",
@@ -131,6 +132,21 @@ try {
       assert.equal(typeof tool.description, "string", `${tool.name} description`);
       assert.ok(tool.inputSchema, `${tool.name} inputSchema`);
     }
+  });
+
+  const archived = await request("tools/call", {
+    name: "get_provider_data", arguments: { dataset: "snapshot", symbol: "ZZZ", view: "history" }
+  });
+  check("provider history uses local storage before the first snapshot", () => {
+    assert.ok(!archived.error && !archived.result.isError);
+    assert.deepEqual(JSON.parse(archived.result.content[0].text).rows, []);
+  });
+  const badRange = await request("tools/call", {
+    name: "sync_provider", arguments: { dataset: "splits", from: "2026-12-01", to: "2026-11-01" }
+  });
+  check("invalid supplement window fails before network access", () => {
+    assert.equal(badRange.result.isError, true);
+    assert.match(badRange.result.content[0].text, /from < to/);
   });
 
   const series = (args: unknown) => request("tools/call", { name: "get_yahoo_series", arguments: args });
@@ -270,6 +286,11 @@ try {
     assert.ok(unknown.error || unknown.result?.isError, "unknown tool must not look like a success");
   });
 
+  const unavailable = await request("tools/call", { name: "get_bars", arguments: { symbol: "ZZZ", source: "investing" } });
+  check("explicit Investing bars never silently return Yahoo", () => {
+    assert.equal(unavailable.result.isError, true);
+    assert.match(unavailable.result.content[0].text, /No matching Investing daily/);
+  });
   const bars = await request("tools/call", { name: "get_bars", arguments: { symbol: "ZZZ", limit: 1 } });
   check("argument values reach the tool", () => {
     const payload = JSON.parse(bars.result.content[0].text);

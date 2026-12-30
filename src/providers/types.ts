@@ -21,6 +21,7 @@ export interface Bar {
 export type FinancialValueBasis = "reported" | "restated" | "unknown";
 
 export interface FinancialField {
+  providerKey?: string;
   statementType: "INCOME" | "BALANCE" | "CASHFLOW";
   periodType: "ANNUAL" | "QUARTERLY" | "LTM";
   periodEnd: string; // YYYY-MM-DD
@@ -39,6 +40,7 @@ export interface RatioValue {
 }
 
 export interface Dividend {
+  splitAdjustedAmount?: number | null;
   exDate: string;
   amount: number;
   payDate: string | null;
@@ -61,8 +63,9 @@ export interface AnalystForecast {
 }
 
 export interface EarningsRecord {
+  periodType: "ANNUAL" | "QUARTERLY";
   reportYear: number;
-  reportMonth: number;
+  reportMonth: number | null; // Annual forecasts supply only the year.
   reportDate: string | null;
   epsActual: number | null;
   epsForecast: number | null;

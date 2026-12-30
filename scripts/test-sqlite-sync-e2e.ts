@@ -213,16 +213,15 @@ try {
     const counts = tables.map(count);
     assert.equal((await run()).exitCode, 0);
     assert.deepEqual(tables.map(count), counts);
-    for (const table of ["ratios", "holders", "financial_statements"]) {
+    for (const table of ["ratios", "holders"]) {
       assert.ok(db.prepare("SELECT count(*) n FROM " + table + " WHERE source='investing'").get().n > 0);
     }
     const div = db.prepare("SELECT amount,pay_date FROM dividends WHERE source='investing'").get();
     assert.equal(div.amount, "0.375000");
     assert.equal(div.pay_date, "2026-01-05");
-    assert.ok(
-      db.prepare("SELECT max(CAST(value AS REAL)) n FROM financial_statements WHERE source='investing'").get().n >=
-        1e12,
-    );
+    assert.equal(db.prepare("SELECT count(*) n FROM financial_statements WHERE source='investing'").get().n,0);
+    const archived = JSON.parse(db.prepare("SELECT normalized_json FROM provider_snapshots WHERE dataset='snapshot' ORDER BY id DESC LIMIT 1").get().normalized_json);
+    assert.ok(archived.financials.some((r:any)=>r.value >= 1e12 && r.currency === "UNKNOWN"));
     const eps = db.prepare("SELECT eps_actual FROM earnings WHERE source='investing' LIMIT 1").get();
     if (eps?.eps_actual) assert.equal(eps.eps_actual, "5.5000");
     const raw = {

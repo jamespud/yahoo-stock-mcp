@@ -1,6 +1,7 @@
+import { yahooIdentityResolver } from "../storage/provider-identity.js";
 import { quantizeForColumn } from "../storage/quantize.js";
 import { config } from "../config.js";
-import { priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
+import { financialReplacement, priorityMergeClause, priorityReplaceClause } from "../storage/upsert.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { withSqliteTransaction } from "../storage/sqlite.js";
 import { freezeInput, type InputManifest } from "../storage/yahoo-input.js";
@@ -55,26 +56,7 @@ function profileValue(column: string) {
 function bindInstruments(
   db: SqliteConnection["db"], scopes: Set<string>, expectedInstrumentId?: number
 ) {
-  // A local ticker is a Yahoo identifier only when it has no override.
-  // Keep both indexed lookups and the columns' NOCASE comparison.
-  const lookup = db.prepare(`
-    SELECT id FROM instruments
-    WHERE yahoo_symbol = ? OR (symbol = ? AND (yahoo_symbol IS NULL OR yahoo_symbol = ''))
-    LIMIT 2`);
-  const occupied = db.prepare("SELECT 1 FROM instruments WHERE symbol = ?");
-  function resolve(symbol: string, expected?: number) {
-    const matches = lookup.all(symbol, symbol);
-    if (matches.length > 1) throw new Error(`ambiguous Yahoo mapping for ${symbol}`);
-    const id = matches.length ? Number(matches[0].id) : undefined;
-    if (expected !== undefined && id !== expected) {
-      throw new Error(`Yahoo mapping mismatch for ${symbol}: expected instrument ${expected}, found ${id ?? "none"}`);
-    }
-    if (id === undefined && occupied.get(symbol)) {
-      throw new Error(`Yahoo mapping conflict: local symbol ${symbol} tracks a different Yahoo symbol`);
-    }
-    return id;
-  }
-
+  const resolve = yahooIdentityResolver(db);
   // Check the whole selection before writing, then recheck inside each
   // transaction after asynchronous body reads, including deferred statements.
   const targets = new Map<string, number | undefined>();
@@ -528,7 +510,7 @@ function collectFinancials(
 }
 
 function writeFinancials(db: SqliteConnection["db"], groups: StatementGroups, gaps: string[], instrument: ReturnType<typeof bindInstruments>) {
-  const keep = priorityReplaceClause(config.primaryProvider, "financial_statements", ["value", "currency", "value_basis", "yahoo_version_id"]);
+  const keep = financialReplacement(config.primaryProvider);
   const stmt = db.prepare(
     `INSERT INTO financial_statements
      (instrument_id,statement_type,period_type,period_end,field_name,value,currency,source,value_basis,yahoo_version_id)
