@@ -201,3 +201,15 @@ test("replay keeps original quote freshness and suppresses superseded unknown pe
   assert.equal(rows.find(row => row.period_type === "UNKNOWN")?.report_month, 3);
   assert.equal(db.prepare("SELECT count(*) n FROM earnings").get().n, 4);
 });
+
+test("a matching migration binding alone cannot authorize replay of a pre-policy snapshot", async (t) => {
+  const { db } = await executionFixture(t);
+  const first = await collect();
+  assert.ok(first.snapshotId);
+  db.exec(`UPDATE provider_snapshots SET request_json=json_remove(request_json,'$.bindingPolicy');
+    DELETE FROM instruments;
+    INSERT INTO instruments(id,symbol,exchange,investing_id) VALUES(1,'FIX','NYSE',77);
+    UPDATE provider_snapshot_bindings SET instrument_id=1`);
+  await assert.rejects(replay(first.snapshotId), /capture-time ownership/);
+  assert.ok((await readProvider({ dataset: "snapshot", symbol: "FIX", view: "raw" })).text);
+});

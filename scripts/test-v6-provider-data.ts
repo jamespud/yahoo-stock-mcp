@@ -501,3 +501,27 @@ test("previously accepted daily snapshots must still pass current session checks
   assert.deepEqual((await readProvider({ ...args, snapshotId })).rows, []);
   assert.equal((await readProvider({ ...args, view: "data" })).rows.length, 1);
 });
+
+test("daily and quote history filter every revision by venue before selecting winners", async (t) => {
+  const { db } = await executionFixture(t);
+  db.exec("INSERT INTO instruments(symbol,exchange,investing_id) VALUES ('FIX','NYQ',77)");
+  const save = (dataset: string, exchange: string, day: string) => {
+    const date = "2026-01-" + day;
+    return archiveSnapshot(db, "investing", dataset, "FIX", { symbol: "FIX" }, "{}", {
+      identity: { investingId: 77, exchange }, url: "same", quoteCheck: "match",
+      latestPriceAt: date + "T21:00:00Z", latestPrice: 11, bars: [{ date, close: 11 }],
+    });
+  };
+  for (const dataset of ["daily", "quote"]) {
+    save(dataset, "LSE", "05");
+    const good = save(dataset, "NYSE", "06");
+    if (dataset === "daily") save(dataset, "LSE", "07");
+    const args = { dataset, symbol: "FIX", view: dataset === "daily" ? "series" : "prices" };
+    const result = await readProvider(args);
+    assert.equal(result.snapshotId, good);
+    assert.equal(result.rows.length, 1);
+    assert.equal(result.rows[0].snapshotId, good);
+  }
+  const bars = await getBars("FIX", "1d", undefined, undefined, 10, "investing");
+  assert.deepEqual(bars.map((r: any) => r.trade_date), ["2026-01-06"]);
+});

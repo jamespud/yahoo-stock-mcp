@@ -471,6 +471,8 @@ function projectInvestingSnapshot(db: Db, symbol: string, snapshotId: number) {
       ORDER BY observed_at DESC, id DESC LIMIT 1`).get(symbol);
     if (!row || row.id !== snapshotId) throw new Error("Only the newest Investing snapshot can be replayed for " + symbol);
     const request = JSON.parse(String(row.request_json));
+    if (request.bindingPolicy !== "local-v1")
+      throw Error("Cannot replay a snapshot without capture-time ownership evidence. Sync a new snapshot for " + symbol);
     const snapshot: InvestingSnapshot = JSON.parse(String(row.normalized_json));
     if (request.currencyPolicy !== "reported-only") {
       for (const field of snapshot.financials) field.currency = "UNKNOWN";

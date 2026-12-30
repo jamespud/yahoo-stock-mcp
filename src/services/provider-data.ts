@@ -11,7 +11,7 @@ import { z } from "zod";
 import { isValidIsoDate } from "../validation.js";
 import type { SqliteConnection } from "../storage/database.js";
 import { sqliteDatabase, withSqliteTransaction } from "../storage/sqlite.js";
-import { archiveSnapshot, investingSeries, latestDailySnapshotId } from "../storage/provider-snapshots.js";
+import { archiveSnapshot, investingSeries, latestDailySnapshotId, registerSnapshotChecks } from "../storage/provider-snapshots.js";
 import {
   calendars,
   calendarRowsInWindow,
@@ -308,6 +308,7 @@ export async function readProvider(args: unknown) {
   if (dataset === "quote") {
     if (view === "data" || view === "quote") return { ...meta, ...data };
     if (view !== "prices") throw Error("Use data, quote, prices, raw or history for Investing quotes");
+    registerSnapshotChecks(db);
     // Preserve every capture, but expose only the last revision per source timestamp at the requested cutoff.
     const rows = db
       .prepare(
@@ -318,10 +319,11 @@ export async function readProvider(args: unknown) {
         row_number() OVER (PARTITION BY json_extract(normalized_json,'$.latestPriceAt') ORDER BY id DESC) AS revision
       FROM provider_snapshots WHERE provider='investing' AND dataset='quote' AND scope=? AND id<=?
         AND json_extract(normalized_json,'$.identity.investingId')=?
+        AND provider_venue(json_extract(normalized_json,'$.identity.exchange'))=provider_venue(?)
     ) SELECT snapshotId, observedAt, latestPriceAt, latestPrice FROM versions WHERE revision=1
       ORDER BY latestPriceAt DESC LIMIT ? OFFSET ?`,
       )
-      .all(scope, record.id, data.identity.investingId, limit + 1, offset);
+      .all(scope, record.id, data.identity.investingId, data.identity.exchange, limit + 1, offset);
     return {
       ...meta,
       identity: data.identity,
