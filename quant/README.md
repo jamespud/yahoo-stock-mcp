@@ -18,6 +18,10 @@ snapshots are observation-only and cannot satisfy historical quote
 admission. See [`docs/QUANT_ALPHA_RESEARCH.md`](../docs/QUANT_ALPHA_RESEARCH.md) and the
 [`research status`](../docs/QUANT_ALPHA_STATUS.md).
 
+## Local public data
+
+Use `python -m stock_quant.public_data --help` for standalone Parquet snapshots, offline verification and as-of reads. See the [local research guide (Chinese)](../docs/PUBLIC_DATA.zh-CN.md) for source coverage, publication assumptions and a read-only Yahoo join.
+
 ## Local setup
 
 From the repository root:
