@@ -125,9 +125,9 @@ def select_page(files, dataset, cutoff, start, end, filters, offset, limit):
         # Apply the mask after vintage selection so filters cannot revive an older vintage.
         frame["_matches"] = True
         for field, value in filters.items():
-            if field not in frame or frame[field].isna().all():
+            if field not in frame:
                 frame["_matches"] = False
-                break
+                continue
             frame["_matches"] &= match(frame[field], value).fillna(False)
         frames.append(frame[keep])
     frame = pd.concat(frames, ignore_index=True)

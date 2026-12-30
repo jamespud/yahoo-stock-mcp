@@ -199,3 +199,9 @@ def test_catalog_survives_unreadable_directory(sample, monkeypatch):
     result = access.catalog(sample.parent)
     assert result["invalidSnapshots"] == ["unreadable"]
     assert result["rows"][0]["snapshot"] == "sample"
+
+
+def test_invalid_numeric_filter_rejected_even_when_cutoff_excludes_every_row(sample):
+    with pytest.raises(ValueError):
+        access.query(sample.parent, snapshot="sample", dataset="alfred",
+                     asOf="2019-01-01", filters={"value": "abc"})
