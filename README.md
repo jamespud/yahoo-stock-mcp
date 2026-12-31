@@ -101,4 +101,6 @@ For setup and commands, continue with **[docs/USAGE.md](./docs/USAGE.md)**.
 
 ### Quant research platform
 
+Use `public-data` to sync and verify [public datasets](docs/PUBLIC_DATA.zh-CN.md). Set `YAHOO_STOCK_MCP_PUBLIC_DATA_DIR` to their parent directory to enable read-only MCP access independently of quant tools.
+
 An optional Python runtime provides typed DSL/DAG compilation, multi-timeframe point-in-time data, asynchronous shared-cash portfolio backtests, explicit corporate actions, performance analysis and immutable Parquet results. It also supports bounded grid optimization, walk-forward evaluation, cross-sectional screening, a constrained NumPy feature path, immutable Alpha datasets/factors, deterministic LightGBM model sets, Top-K portfolios, current option snapshots and licensed historical option backtests. See [Alpha research](docs/QUANT_ALPHA_RESEARCH.md). Python lifecycle strategies use an opt-in Docker sandbox with an operator-pinned image. Set `QUANT_ENABLED=1` to expose quant tools; see [setup, examples and research limits](quant/README.md). Local Yahoo OHLC defaults to an unverified price basis and requires an explicit raw-price assertion before broker execution.

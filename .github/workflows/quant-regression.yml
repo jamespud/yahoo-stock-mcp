@@ -7,6 +7,9 @@ on:
       - 'quant/**'
       - 'src/quant/**'
       - 'src/mcp/server.ts'
+      - 'src/cli.ts'
+      - 'src/services/public-data.ts'
+      - 'scripts/test-public-data.mjs'
       - 'tests/quant-eval/**'
       - 'scripts/test-quant-mcp.ts'
       - 'scripts/test-v6-warehouse.ts'
@@ -29,6 +32,9 @@ on:
       - 'quant/**'
       - 'src/quant/**'
       - 'src/mcp/server.ts'
+      - 'src/cli.ts'
+      - 'src/services/public-data.ts'
+      - 'scripts/test-public-data.mjs'
       - 'tests/quant-eval/**'
       - 'scripts/test-quant-mcp.ts'
       - 'scripts/test-v6-warehouse.ts'
@@ -83,6 +89,9 @@ jobs:
           python scripts/run-quant-regression.py | tee reports/alpha-data-validity/regression-output.txt
       - run: npm ci
       - run: npm run build
+      - run: npm run test:public-data
+        env:
+          YAHOO_STOCK_MCP_PYTHON: python
       - run: npm run test:v6-warehouse
       - run: npm run test:quant-mcp
         env:

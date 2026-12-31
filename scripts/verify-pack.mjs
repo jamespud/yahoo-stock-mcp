@@ -45,6 +45,7 @@ const shipped = new Set((entry?.files ?? []).map((f) => f.path));
 if (shipped.size === 0) throw new Error("npm pack reported no files");
 
 const publicDocs = [
+  "docs/PUBLIC_DATA.zh-CN.md",
   "docs/USAGE.md",
   "docs/USAGE.zh-CN.md",
   "docs/REFERENCE.md",
@@ -97,6 +98,7 @@ const required = new Set([
   "db/sqlite/migrations/0004_yahoo_full.sql",
   "db/sqlite/migrations/0005_yahoo_mode.sql",
   "dist/quant/bridge.js",
+  "dist/services/public-data.js",
   "dist/quant/tools.js",
   "quant/pyproject.toml",
   "quant/uv.lock",
